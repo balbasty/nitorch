@@ -184,6 +184,9 @@ usage:
                                     default checkpoint; a http(s):// URL opts into
                                     automatic download of that checkpoint instead,
                                     e.g. another published variant) [False]
+        --anatomix-vit [PATH|URL]   Compute anatomix-dev-vit (3D ViT) features, same
+                                    arguments as --anatomix. Combinable with --mind
+                                    and --anatomix (concatenated) [False]
     -c, --channels *C               Channels to load. Can be a range start:stop:step [:]
 
 @affine options:
@@ -632,6 +635,11 @@ file.add_option('anatomix', '--anatomix', nargs='?', default=None, convert=str,
                      'bare flag opts into automatic download of the default '
                      'checkpoint; a http(s):// URL opts into automatic '
                      'download of that checkpoint instead)')
+file.add_option('anatomix_vit', '--anatomix-vit', nargs='?', default=None, convert=str,
+                action=cli.Actions.store_value(True),
+                help='Compute anatomix-dev-vit (3D ViT) features (same '
+                     'arguments as --anatomix; requires the optional '
+                     'dynamic_network_architectures dependency)')
 file.add_option('channels', ('-c', '--channels'), nargs='1*', convert=parse_range, default=[slice(None)])
 fix = cli.Group('fix', '@@fix', n=1)
 fix.copy_from(file)

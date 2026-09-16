@@ -8,7 +8,9 @@ from nitorch.core.py import make_list
 from nitorch.core import utils
 from . import losses, objects, optim as opt
 from .pairwise_preproc import soft_quantize_image, discretize_image, preproc_image, auto_bins
-from nitorch._models.anatomix import AnatomixFeatureExtractor
+from nitorch._models.anatomix import (
+    AnatomixFeatureExtractor, AnatomixViTFeatureExtractor,
+)
 
 
 def _normalize_anatomix_config(anatomix):
@@ -44,6 +46,7 @@ def _normalize_anatomix_config(anatomix):
 def make_image(dat, mask=None, affine=None,
                pyramid=0, pyramid_method='gaussian',
                discretize=False, soft=False, mind=None, anatomix=None,
+               anatomix_vit=None,
                bound='zero', extrapolate=False, **kwargs):
     """Create an image pyramid (eventually with a single level)
 
@@ -82,9 +85,18 @@ def make_image(dat, mask=None, affine=None,
         `pooling`). Disabled by default (`None`). Each level's intensities
         are clipped at their (0.05, 99.5) percentiles and scaled to [0, 1]
         before extraction, so `rescale` does not change the features.
-        `mind` and `anatomix` may be enabled together: both are computed
-        from the same raw intensities (never from each other's output) and
-        their feature channels are concatenated.
+    anatomix_vit : bool or str or dict, optional
+        Compute anatomix-dev-vit (3D ViT) features at each pyramid level,
+        in place of raw intensities (`dat` must be single-channel). Same
+        shorthand and preprocessing as `anatomix`; the `dict` also accepts
+        sliding-window options `overlap`/`sw_batch`/`sigma`. Requires the
+        optional `dynamic_network_architectures` dependency (``pip install
+        nitorch[anatomix-vit]``).
+
+        `mind`, `anatomix` and `anatomix_vit` may be enabled together: all
+        are computed from the same raw intensities (never from each
+        other's output) and their feature channels are concatenated, in
+        that order.
     bound : [sequence of] str
         Boundary conditions
     extrapolate : bool, default=True
@@ -124,14 +136,17 @@ def make_image(dat, mask=None, affine=None,
     mind = [] if mind is False else [1, 2] if mind is True else mind
     mind = make_list(mind or [])
     anatomix = _normalize_anatomix_config(anatomix)
+    anatomix_vit = _normalize_anatomix_config(anatomix_vit)
 
-    if mind or anatomix is not None:
+    if mind or anatomix is not None or anatomix_vit is not None:
         # Both feature extractors read the *original* per-level intensities
         # (never each other's output) so they can be requested jointly: their
         # feature channels are concatenated into level.dat rather than one
         # silently overwriting the other's input.
         if anatomix is not None:
             extractor = AnatomixFeatureExtractor(**anatomix)
+        if anatomix_vit is not None:
+            extractor_vit = AnatomixViTFeatureExtractor(**anatomix_vit)
         for level in image:
             raw = level.dat
             level.preview = raw
@@ -151,6 +166,8 @@ def make_image(dat, mask=None, affine=None,
                         f"{raw.shape[0]} channels"
                     )
                 feats.append(extractor(raw[None], level.voxel_size.tolist())[0])
+            if anatomix_vit is not None:
+                feats.append(extractor_vit(raw[None], level.voxel_size.tolist())[0])
             level.dat = feats[0] if len(feats) == 1 else torch.cat(feats, dim=0)
 
     if discretize:
