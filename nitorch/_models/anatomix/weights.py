@@ -41,9 +41,14 @@ def _normalize_download_url(url):
     direct-download counterpart (`.../resolve/...`), unchanged otherwise.
 
     Lets a URL copy-pasted straight from the huggingface.co website (which
-    points at an HTML viewer page, not the raw file) work as-is.
+    points at an HTML viewer page, not the raw file) work as-is. Checks the
+    URL's actual host (not a substring match against the whole URL, which
+    would also (wrongly) rewrite e.g. `huggingface.co.evil.com` or
+    `example.com/huggingface.co/...`).
     """
-    if 'huggingface.co' in url and '/blob/' in url:
+    host = urllib.parse.urlparse(url).netloc.lower()
+    is_hf_host = host == 'huggingface.co' or host.endswith('.huggingface.co')
+    if is_hf_host and '/blob/' in url:
         return url.replace('/blob/', '/resolve/', 1)
     return url
 
