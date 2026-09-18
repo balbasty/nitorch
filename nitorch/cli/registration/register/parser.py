@@ -151,8 +151,11 @@ usage:
     -x, --missing *VAL              Values that should be considered missing [0]
         --no-missing                No value should be considered missing
         --mind  [FWHM=1 [RADIUS=0]] Compute MIND features
-        --anatomix [PATH]           Compute anatomix features (path to local weights;
-                                    bare flag opts into automatic download) [False]
+        --anatomix [PATH|URL]       Compute anatomix features (path to local weights;
+                                    bare flag opts into automatic download of the
+                                    default checkpoint; a http(s):// URL opts into
+                                    automatic download of that checkpoint instead,
+                                    e.g. another published variant) [False]
     -c, --channels *C               Channels to load. Can be a range start:stop:step [:]
 
 @affine options:
@@ -455,7 +458,9 @@ file.add_option('mind', '--mind', nargs='*2', default=[], convert=float,
 file.add_option('anatomix', '--anatomix', nargs='?', default=None, convert=str,
                 action=cli.Actions.store_value(True),
                 help='Compute anatomix features (path to local weights; '
-                     'bare flag opts into automatic download)')
+                     'bare flag opts into automatic download of the default '
+                     'checkpoint; a http(s):// URL opts into automatic '
+                     'download of that checkpoint instead)')
 file.add_option('channels', ('-c', '--channels'), nargs='1*', convert=parse_range, default=[slice(None)])
 fix = cli.Group('fix', '@@fix', n=1)
 fix.copy_from(file)

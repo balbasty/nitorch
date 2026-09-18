@@ -19,7 +19,9 @@ from math import ceil
 from nitorch.core.utils import pad
 
 from .unet import AnatomixUNet
-from .weights import AnatomixWeightsError, resolve_weights_path, load_state_dict_into
+from .weights import (
+    AnatomixWeightsError, resolve_weights_path, load_state_dict_into,
+)
 
 __all__ = ['AnatomixFeatureExtractor', 'extract_features', 'AnatomixWeightsError']
 
@@ -47,15 +49,33 @@ class AnatomixFeatureExtractor:
         Local path to a pretrained anatomix `.pth` checkpoint. Required
         unless `auto_download=True`.
     auto_download : bool, default=False
-        Opt in to downloading the checkpoint from the official anatomix
-        HuggingFace Hub distribution and caching it locally.
+        Opt in to downloading a checkpoint and caching it locally. With no
+        `url`, downloads the official, default `anatomix` checkpoint.
+    url : str, optional
+        Explicit URL to download a (possibly non-default) checkpoint from,
+        e.g. another published variant such as
+        `'https://huggingface.co/neeldey/anatomix/resolve/main/anatomix%2Bbrains.pth'`
+        for the brain-finetuned checkpoint (a huggingface.co "blob" web
+        viewer URL also works -- it's converted to its direct-download
+        form automatically). Implies `auto_download`. Ignored if
+        `weights_path` is given. The resolved local path (downloaded or
+        already-cached) is always printed, so it's clear which weights are
+        in use. Not every published checkpoint shares this package's U-Net
+        architecture -- verified for `anatomix+brains` (identical 115-key
+        state dict, strict load against `ARCHITECTURE_DEFAULTS`), but e.g.
+        `anatomix-dev` is a genuinely different, much larger architecture
+        and will fail to load with a clear `AnatomixWeightsError` rather
+        than silently mismatching; such a variant would need matching
+        `num_downs`/`ngf`/`output_nc`/... overrides (if expressible in this
+        architecture at all).
     cache_dir : str, optional
         Directory to cache downloaded weights in, if `auto_download=True`.
         Defaults to a nitorch-specific user cache directory.
     num_downs, ngf, output_nc, norm, interp, pooling
         Architecture parameters forwarded to `AnatomixUNet`. Default to
         `ARCHITECTURE_DEFAULTS`, matching the published checkpoint; only
-        override these when loading a non-default checkpoint variant.
+        override these when loading a checkpoint variant with a different
+        architecture.
 
     Raises
     ------
@@ -65,11 +85,11 @@ class AnatomixFeatureExtractor:
 
     """
 
-    def __init__(self, weights_path=None, auto_download=False, cache_dir=None,
-                 **architecture):
+    def __init__(self, weights_path=None, auto_download=False,
+                 url=None, cache_dir=None, **architecture):
         self.weights_path = resolve_weights_path(
             weights_path=weights_path, auto_download=auto_download,
-            cache_dir=cache_dir)
+            url=url, cache_dir=cache_dir)
         config = dict(ARCHITECTURE_DEFAULTS)
         config.update(architecture)
         self.architecture = config
@@ -116,7 +136,8 @@ class AnatomixFeatureExtractor:
         return volume
 
 
-def extract_features(volume, weights_path=None, auto_download=False, **architecture):
+def extract_features(volume, weights_path=None, auto_download=False,
+                      url=None, **architecture):
     """Extract anatomix modality-agnostic features from a 3D volume.
 
     Standalone entry point (spec.md User Story 2 / FR-007): usable
@@ -132,6 +153,9 @@ def extract_features(volume, weights_path=None, auto_download=False, **architect
         unless `auto_download=True`.
     auto_download : bool, default=False
         Opt in to downloading the checkpoint automatically.
+    url : str, optional
+        Explicit URL to download a (possibly non-default) checkpoint from.
+        See `AnatomixFeatureExtractor`.
     num_downs, ngf, output_nc, norm, interp, pooling
         Architecture overrides, see `AnatomixFeatureExtractor`.
 
@@ -147,5 +171,6 @@ def extract_features(volume, weights_path=None, auto_download=False, **architect
 
     """
     extractor = AnatomixFeatureExtractor(
-        weights_path=weights_path, auto_download=auto_download, **architecture)
+        weights_path=weights_path, auto_download=auto_download,
+        url=url, **architecture)
     return extractor(volume)

@@ -9,14 +9,14 @@ See ``specs/001-anatomix-registration-features/research.md`` (decision 3).
 
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import torch
 
-#: Official anatomix HuggingFace Hub repository.
-HF_REPO_ID = 'neeldey/anatomix'
-#: Default model variant (matches the published, 6M-parameter checkpoint).
-DEFAULT_VARIANT = 'anatomix'
+#: Direct-download URL for the default, official (6M-parameter) checkpoint.
+DEFAULT_URL = (
+    'https://huggingface.co/neeldey/anatomix/resolve/main/anatomix.pth')
 
 
 class AnatomixWeightsError(RuntimeError):
@@ -36,16 +36,34 @@ def _default_cache_dir():
         return os.path.join(os.path.expanduser('~'), '.cache', 'nitorch')
 
 
-def _download(variant, repo_id, cache_dir):
-    """Download a checkpoint from the anatomix HuggingFace Hub distribution.
+def _normalize_download_url(url):
+    """Convert a HuggingFace Hub *web viewer* URL (`.../blob/...`) into its
+    direct-download counterpart (`.../resolve/...`), unchanged otherwise.
 
-    Uses a plain HTTPS GET (no `huggingface_hub` dependency), matching
-    HuggingFace Hub's public file-resolution URL scheme.
+    Lets a URL copy-pasted straight from the huggingface.co website (which
+    points at an HTML viewer page, not the raw file) work as-is.
+    """
+    if 'huggingface.co' in url and '/blob/' in url:
+        return url.replace('/blob/', '/resolve/', 1)
+    return url
+
+
+def _cache_filename_for_url(url):
+    """Derive a local cache filename from a download URL's own basename
+    (URL-decoded, e.g. `anatomix%2Bbrains.pth` -> `anatomix+brains.pth`)."""
+    path = urllib.parse.urlparse(url).path
+    return urllib.parse.unquote(os.path.basename(path))
+
+
+def _download(url, cache_dir):
+    """Download a checkpoint from an explicit URL, caching it locally.
+
+    Plain HTTPS GET (no `huggingface_hub` dependency); works for any
+    direct-download URL, not just the official anatomix distribution.
 
     Parameters
     ----------
-    variant : str
-    repo_id : str
+    url : str
     cache_dir : str
 
     Returns
@@ -54,13 +72,16 @@ def _download(variant, repo_id, cache_dir):
         Local path to the downloaded (or already-cached) checkpoint.
 
     """
+    url = _normalize_download_url(url)
     os.makedirs(cache_dir, exist_ok=True)
-    filename = f'{variant}.pth'
+    filename = _cache_filename_for_url(url)
     local_path = os.path.join(cache_dir, filename)
     if os.path.isfile(local_path):
+        print(f"Using cached anatomix weights at {local_path!r} "
+              f"(downloaded from {url!r}).")
         return local_path
 
-    url = f'https://huggingface.co/{repo_id}/resolve/main/{filename}'
+    print(f"Downloading anatomix weights from {url!r} to {local_path!r} ...")
     tmp_path = local_path + '.part'
     try:
         urllib.request.urlretrieve(url, tmp_path)
@@ -70,29 +91,32 @@ def _download(variant, repo_id, cache_dir):
         raise AnatomixWeightsError(
             f"Failed to download anatomix weights from {url!r}: {e}. "
             f"Check your network connection, or supply a local checkpoint "
-            f"path via `weights_path` instead of `auto_download=True`."
+            f"path via `weights_path` instead."
         ) from e
     os.replace(tmp_path, local_path)
+    print("done.")
     return local_path
 
 
 def resolve_weights_path(weights_path=None, auto_download=False,
-                          variant=DEFAULT_VARIANT, repo_id=HF_REPO_ID,
-                          cache_dir=None):
+                          url=None, cache_dir=None):
     """Resolve a local filesystem path to a usable anatomix checkpoint.
 
     Parameters
     ----------
     weights_path : str, optional
-        Local path to a `.pth` checkpoint. Takes precedence over
-        `auto_download` if both are given.
+        Local path to a `.pth` checkpoint. Takes precedence over `url`/
+        `auto_download` if given.
     auto_download : bool, default=False
-        If `weights_path` is not given, opt into downloading the checkpoint
-        from the official anatomix HuggingFace Hub distribution.
-    variant : str, default='anatomix'
-        Which anatomix variant to download, if `auto_download=True`.
-    repo_id : str, default='neeldey/anatomix'
-        HuggingFace Hub repository to download from.
+        If `weights_path` is not given, opt into downloading a checkpoint.
+        With no `url`, downloads the official, default `anatomix.pth`
+        checkpoint (`DEFAULT_URL`).
+    url : str, optional
+        Explicit URL to download a (possibly non-default) checkpoint from
+        (e.g. another variant published in the same or a different
+        HuggingFace Hub repository). Implies `auto_download`. A
+        huggingface.co "blob" (web viewer) URL is automatically converted
+        to its direct-download "resolve" form.
     cache_dir : str, optional
         Directory to cache downloaded weights in. Defaults to a
         nitorch-specific user cache directory.
@@ -100,7 +124,9 @@ def resolve_weights_path(weights_path=None, auto_download=False,
     Returns
     -------
     str
-        A local filesystem path to a checkpoint file.
+        A local filesystem path to a checkpoint file. Always printed
+        (either "Using local anatomix weights at ..." or the download
+        message from `_download`) so it's clear which weights are in use.
 
     Raises
     ------
@@ -114,20 +140,22 @@ def resolve_weights_path(weights_path=None, auto_download=False,
             raise AnatomixWeightsError(
                 f"anatomix weights path {weights_path!r} does not exist or "
                 f"is not a file. Supply a valid local `.pth` checkpoint "
-                f"path, or set `auto_download=True` to fetch one "
-                f"automatically from the official anatomix distribution."
+                f"path, or set `auto_download=True` (optionally with `url=`) "
+                f"to fetch one automatically."
             )
+        print(f"Using local anatomix weights at {weights_path!r}.")
         return weights_path
 
-    if auto_download:
-        return _download(variant, repo_id, cache_dir or _default_cache_dir())
+    if url is not None or auto_download:
+        return _download(url or DEFAULT_URL, cache_dir or _default_cache_dir())
 
     raise AnatomixWeightsError(
         "No anatomix weights available: no `weights_path` was supplied and "
         "`auto_download` is False. Either pass a local path to a "
         "pretrained anatomix `.pth` checkpoint via `weights_path`, or set "
-        "`auto_download=True` to fetch one automatically from the official "
-        "anatomix distribution (requires network access)."
+        "`auto_download=True` (optionally with `url=` to fetch a specific "
+        "checkpoint) to download one automatically (requires network "
+        "access)."
     )
 
 

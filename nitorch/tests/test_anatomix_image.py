@@ -141,6 +141,55 @@ def test_make_image_anatomix_bad_path_raises_descriptive_error(tmp_path):
         make_image(dat, anatomix=bad_path)
 
 
+def test_make_image_anatomix_explicit_url_downloads_from_it(monkeypatch, tmp_path):
+    # An explicit `url=` (dict form) downloads from that exact URL rather
+    # than the default checkpoint.
+    import urllib.request
+
+    requested = {}
+
+    def _fake_urlretrieve(url, dest):
+        requested['url'] = url
+        open(dest, 'wb').close()
+
+    monkeypatch.setattr(urllib.request, 'urlretrieve', _fake_urlretrieve)
+    dat = torch.rand(1, 16, 16, 16)
+    other_url = (
+        'https://huggingface.co/neeldey/anatomix/resolve/main/anatomix%2Bbrains.pth')
+    with pytest.raises(AnatomixWeightsError):
+        # the "downloaded" file is empty, so loading it fails -- we only
+        # care that the *download* targeted the right URL
+        make_image(dat, anatomix=dict(
+            auto_download=True, url=other_url, cache_dir=str(tmp_path)))
+    assert requested['url'] == other_url
+
+
+def test_make_image_anatomix_url_string_shorthand(monkeypatch, tmp_path):
+    # the same, but through the `anatomix='https://...'` string shorthand
+    # (not an explicit dict), exercising _normalize_anatomix_config's
+    # http(s):// disambiguation
+    import urllib.request
+
+    requested = {}
+
+    def _fake_urlretrieve(url, dest):
+        requested['url'] = url
+        open(dest, 'wb').close()
+
+    monkeypatch.setattr(urllib.request, 'urlretrieve', _fake_urlretrieve)
+    monkeypatch.setattr(
+        'nitorch._models.anatomix.weights._default_cache_dir',
+        lambda: str(tmp_path))
+    dat = torch.rand(1, 16, 16, 16)
+    # a huggingface.co "blob" (web viewer) URL, as copy-pasted from the site
+    blob_url = (
+        'https://huggingface.co/neeldey/anatomix/blob/main/anatomix%2Bbrains.pth')
+    with pytest.raises(AnatomixWeightsError):
+        make_image(dat, anatomix=blob_url)
+    assert requested['url'] == (
+        'https://huggingface.co/neeldey/anatomix/resolve/main/anatomix%2Bbrains.pth')
+
+
 # --- mind + anatomix used jointly ---------------------------------------
 #
 # NOTE: these tests pass bound='dct2' explicitly. make_image()'s default

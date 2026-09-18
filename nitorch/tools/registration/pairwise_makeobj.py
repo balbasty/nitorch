@@ -16,9 +16,13 @@ def _normalize_anatomix_config(anatomix):
 
     Mirrors `mind`'s own True/explicit-value shorthand (see the `mind`
     handling just below): `None`/`False` disables the feature, `True` is
-    shorthand for opting into automatic weight download, a `str` is
-    shorthand for a local weights path, and a `dict` gives full control
-    (weights source plus architecture overrides). See
+    shorthand for opting into automatic download of the default checkpoint,
+    a `str` starting with `http://`/`https://` is shorthand for
+    auto-downloading a checkpoint from that exact URL (e.g. another
+    published variant), any other `str` is a local weights path (unchanged
+    whether or not it exists -- a bad path still errors as "does not
+    exist"), and a `dict` gives full control (weights source plus
+    architecture overrides). See
     ``specs/001-anatomix-registration-features/research.md`` (decision 5).
     """
     if anatomix is None or anatomix is False:
@@ -26,6 +30,8 @@ def _normalize_anatomix_config(anatomix):
     if anatomix is True:
         return {'auto_download': True}
     if isinstance(anatomix, str):
+        if anatomix.startswith(('http://', 'https://')):
+            return {'auto_download': True, 'url': anatomix}
         return {'weights_path': anatomix}
     if isinstance(anatomix, dict):
         return dict(anatomix)
