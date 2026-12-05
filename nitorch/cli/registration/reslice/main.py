@@ -104,10 +104,10 @@ def squeeze_to_nd(dat, dim=3, channels=1):
 def read_info(options):
     """Load affine transforms and space info of other volumes"""
 
-    def read_file(fname):
+    def read_file(fname, select_channels=True):
         f = io.map(fname)
         if isinstance(f, io.MappedArray):
-            return read_volume(fname, f)
+            return read_volume(fname, f, select_channels)
         elif isinstance(f, io.MappedStreamlines):
             return read_streamlines(fname, f)
         else:
@@ -128,7 +128,7 @@ def read_info(options):
         o.affine = f.affine.float()
         return o
 
-    def read_volume(fname, f=None):
+    def read_volume(fname, f=None, select_channels=True):
         o = struct.FileWithInfo()
         o.type = "volume"
         o.fname = fname
@@ -146,7 +146,8 @@ def read_info(options):
         o.shape = o.shape[:3]
         o.affine = f.affine.float()
 
-        if options.channels is not None:
+        # --channels picks volumes of the input images only, never of the target
+        if select_channels and options.channels is not None:
             o.channel_index = channel_index(options.channels, o.channels_in)
             o.channels = len(o.channel_index)
 
@@ -173,7 +174,7 @@ def read_info(options):
         else:
             trf.affine, trf.shape = read_field(trf.file)
     if options.target:
-        options.target = read_file(options.target)
+        options.target = read_file(options.target, select_channels=False)
         if options.voxel_size:
             options.voxel_size = utils.make_vector(options.voxel_size, 3,
                                                    dtype=options.target.affine.dtype)
