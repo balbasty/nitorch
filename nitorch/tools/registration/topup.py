@@ -1,10 +1,8 @@
-import copy
-
 from nitorch import spatial
-from nitorch.core import py, utils, linalg
+from nitorch.core import py, utils
+
 from . import optim as optm
 from .losses import make_loss
-
 
 BND = 'dct2'
 
@@ -42,6 +40,99 @@ def _exp_1d(vel, model='smalldef'):
     return phi, iphi, jac, ijac
 
 
+def _absdiv_1d(x):
+    """`|D|^T x`, with `D` the central finite difference (`_diff_1d`).
+
+    `|D|` is `D` with its weights replaced by their absolute values, so
+    that `|D|^T x = (x[i-1] + x[i+1]) / 2` (with the same boundary
+    condition as `D`). Written with forward and backward differences:
+    `x + (diff_f(x) - diff_b(x)) / 2`.
+    """
+    xf = spatial.diff1d(x, dim=-1, bound=BND, side='f')
+    xb = spatial.diff1d(x, dim=-1, bound=BND, side='b')
+    return xf.sub_(xb).mul_(0.5).add_(x)
+
+
+def _linearize(wrp, grd, jac, model, modulation):
+    """Linearize a (modulated) warped image wrt the 1D transformation.
+
+    A perturbation `dv` of the transformation changes the warped image
+    `W` by `a * dv + b * D(dv)`, where `D` is the central finite
+    difference (`_diff_1d`) and `b = 0` without modulation.
+
+    * 'smalldef': additive perturbation of the displacement,
+      `W(v) = w(x + v) * (1 + Dv)`, with `w` the image, so
+      `a = w'(x + v) * J` and `b = w(x + v)`.
+    * 'svf': right-composed perturbation, `phi <- phi o (x + dv)`
+      (the convention of `exp1d_backward`, as in DARTEL), so that
+      `W <- W(x + dv) * (1 + D(dv))`: `a = dW/dx` and `b = W`, where
+      `dW/dx = w'(phi) * J^2 + w(phi) * DJ` (and `w'(phi) * J` without
+      modulation, i.e., the "rotated" image gradient).
+
+    Parameters
+    ----------
+    wrp : (C, *spatial) tensor
+        Warped image (not modulated). Modulated in-place if `modulation`.
+    grd : (C, *spatial) tensor or None
+        Warped gradients (along the transformation direction).
+    jac : (*spatial) tensor
+        Jacobian of the transformation.
+
+    Returns
+    -------
+    wrp : (C, *spatial) tensor
+        Warped (modulated) image
+    a : (C, *spatial) tensor or None
+    b : (C, *spatial) tensor or None
+    """
+    if grd is None:
+        if modulation:
+            wrp = wrp.mul_(jac)
+        return wrp, None, None
+    if not modulation:
+        a = grd.mul_(jac) if model == 'svf' else grd
+        return wrp, a, None
+    if model == 'svf':
+        a = grd.mul_(jac.square())
+        a.addcmul_(wrp, _diff_1d(jac))
+        wrp = wrp.mul_(jac)
+        b = wrp.clone()
+    else:
+        a = grd.mul_(jac)
+        b = wrp.clone()
+        wrp = wrp.mul_(jac)
+    return wrp, a, b
+
+
+def _chain(g, h, a, b):
+    """Gradient and diagonal Hessian wrt the transformation.
+
+    Pulls the gradient `g` and (diagonal) Hessian `h` of the loss wrt the
+    warped image `W` back to the transformation, where
+    `dW = M(dv) = a * dv + b * D(dv)` (see `_linearize`).
+
+    The gradient is `M^T g = sum_c a * g + D^T(b * g)`.
+    The Gauss-Newton Hessian `M^T H M` is not diagonal when `b != 0`:
+    it is replaced by the diagonal majorizer `diag(|M|^T H |M| 1)`
+    (Jacobi-type bound: `|M|^T H |M| 1 - M^T H M` is positive
+    semi-definite), i.e.,
+    `|a| * w + |D|^T(|b| * w)`, with `w = h * (|a| + |b|)`.
+    Without modulation (`b = 0`), this is the usual `a^2 * h`.
+    """
+    gv = (g * a).sum(0)
+    if b is not None:
+        gv += _div_1d((g * b).sum(0))
+    if h is None:
+        return gv, None
+    if b is None:
+        return gv, (h * a.square()).sum(0)
+    a, b = a.abs(), b.abs()
+    w = h * (a + b)
+    hv = (w * a).sum(0)
+    hv += _absdiv_1d((w * b).sum(0))
+    return gv, hv
+
+
 class TopUpFlexiStep:
     """One step of TopUpFlexi
 
@@ -71,17 +162,13 @@ class TopUpFlexiStep:
         phi, iphi, jac, ijac = _exp_1d(vel, model=self.model)
 
         pos, grad_pos = _deform_1d(self.pos, phi, grad=grad)
-        del phi
-
         neg, grad_neg = _deform_1d(self.neg, iphi, grad=grad)
-        del iphi
-
-        if self.modulation:
-            pos *= jac
-            neg *= ijac
-            if grad and self.model == 'svf':
-                grad_pos *= jac
-                grad_neg *= ijac
+        del phi, iphi
+        pos, apos, bpos = _linearize(pos, grad_pos, jac, self.model,
+                                     self.modulation)
+        neg, aneg, bneg = _linearize(neg, grad_neg, ijac, self.model,
+                                     self.modulation)
+        del grad_pos, grad_neg, jac, ijac
 
         g = ig = h = ih = None
         state = self.loss.get_state()
@@ -97,77 +184,30 @@ class TopUpFlexiStep:
         if in_line_search:
             self.loss.set_state(state)
 
+        # Symmetric objective: ll = (L(pos, neg) + L(neg, pos)) / 2.
+        # Each call only differentiates wrt its first argument; the
+        # derivative wrt its second argument is taken from the other
+        # call (exact if L is symmetric, e.g. mse), so that the gradient
+        # of `ll` is `g - ig` (not `(g - ig) / 2`).
         ll += ill
         ll /= 2
         if grad:
-
-            if self.modulation:
-                pos /= jac
-                neg /= ijac
-
-            # move channel channels to the end so that we can use `dot`
-            g = utils.movedim(g, 0, -1)
-            ig = utils.movedim(ig, 0, -1)
-            pos = utils.movedim(pos, 0, -1)
-            neg = utils.movedim(neg, 0, -1)
-            grad_pos = utils.movedim(grad_pos, 0, -1)
-            grad_neg = utils.movedim(grad_neg, 0, -1)
-
-            g0, ig0 = g, ig
-
-            g = linalg.dot(g0, grad_pos)
-            if self.modulation:
-                g = g.mul_(jac)
-                g0 = linalg.dot(g0, pos)
-                if self.model == 'svf':
-                    g0.mul_(jac)
-                g += _div_1d(g0)
-            ig = linalg.dot(ig0, grad_neg)
-            if self.modulation:
-                ig = ig.mul_(ijac)
-                ig0 = linalg.dot(ig0, neg)
-                if self.model == 'svf':
-                    ig0.mul_(ijac)
-                ig += _div_1d(ig0)
-            del g0, ig0
-
-            if hess:
-                h = utils.movedim(h, 0, -1)
-                ih = utils.movedim(ih, 0, -1)
-                h0, ih0 = h, ih
-
-                grad_pos.square_()
-                grad_neg.square_()
-
-                h = linalg.dot(grad_pos, h0)
-                if self.modulation:
-                    jac.square_()
-                    h = h.mul_(jac)
-                    h0 = linalg.dot(pos, h0).square_()
-                    if self.model == 'svf':
-                        h0.mul_(jac)
-                    h += _div_1d(_div_1d(h0))
-                ih = linalg.dot(grad_neg, ih0)
-                if self.modulation:
-                    ijac.square_()
-                    ih = ih.mul_(ijac)
-                    ih0 = linalg.dot(neg, ih0).square_()
-                    if self.model == 'svf':
-                        ih0.mul_(ijac).mul_(ijac)
-                    ih += _div_1d(_div_1d(ih0))
-                del h0, ih0
+            g, h = _chain(g, h, apos, bpos)
+            ig, ih = _chain(ig, ih, aneg, bneg)
+            del apos, bpos, aneg, bneg
 
             if self.model == 'svf':
                 g, h = spatial.exp1d_backward(vel, g, h, bound=BND)
                 ig, ih = spatial.exp1d_backward(-vel, ig, ih, bound=BND)
 
-            g = g.sub_(ig).div_(2)
+            # the negative image is warped by the inverse transformation
+            g = g.sub_(ig)
             g = g[None]
             if hess:
-                h = h.add_(ih).div_(2)
+                h = h.add_(ih)
                 h = h[None]
 
-        del ig, ih, grad_pos, grad_neg, jac, ijac
+        del ig, ih
         vel = vel[None]
 
         # add regularization term
@@ -334,4 +374,3 @@ def topup_fit(pos, neg, dim=-1, loss='mse', lam=1, vx=1, ndim=3, mask=None,
 
     vel = utils.movedim(vel, -1, dim)
     return vel
-
