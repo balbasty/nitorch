@@ -11,7 +11,8 @@ import pytest
 
 from nitorch.tools.registration.losses.prod import (
     prod, normprod, squeezed_prod)
-from nitorch.tools.registration.losses.edt import edt, stack_distance
+from nitorch.tools.registration.losses.edt import (
+    edt, distance_map, grid_variance, EDTLoss)
 
 dt = torch.double
 
@@ -55,8 +56,7 @@ def test_prod_gradients(fn):
 
 @pytest.mark.parametrize('fn', [prod, normprod, squeezed_prod, edt])
 def test_hessian_shape_with_mask(fn):
-    nc = 2 if fn is edt else 1
-    moving, fixed = random_images(nc)
+    moving, fixed = random_images(1)
     mask = torch.rand([1, *moving.shape[1:]], dtype=dt)
     _, g, h = fn(moving, fixed, dim=3, mask=mask)
     assert g.shape == moving.shape
@@ -78,15 +78,13 @@ def test_edt_derivatives(sigma):
     labels, _ = random_images(2, seed=1)
     labels = (labels > 0.7).to(dt)
     _, dist = random_images(2, seed=2)
-    moving = torch.cat([torch.rand_like(labels), dist])
-    fixed = torch.cat([labels, torch.rand_like(dist)])
+    moving, fixed = dist, labels
     mask = torch.rand([1, *labels.shape[1:]], dtype=dt)
     _, g, h = edt(moving, fixed, dim=3, sigma=sigma, mask=mask)
     ga, ha = autograd_derivatives(edt, moving, fixed, dim=3,
                                   sigma=sigma, mask=mask)
     assert torch.allclose(g, ga)
     assert (h >= 0).all()
-    assert (h[:2] == 0).all() and (g[:2] == 0).all()   # label channels
     if sigma is None:
         assert torch.allclose(h, ha)    # quadratic: GN is exact
 
@@ -99,27 +97,63 @@ def test_edt_does_not_reward_shrinking():
     fix[:, 3, :] = 1
     mov = torch.zeros([1, *shape], dtype=dt)
     mov[:, 6, :] = 1
-    fix = stack_distance(fix, dim=3)
-    mov = stack_distance(mov, dim=3)
-    empty = torch.zeros_like(mov[:1])
-    assert prod(empty, fix[1:], dim=3, grad=False, hess=False) == 0
-    ll = edt(mov, fix, dim=3, grad=False, hess=False)
+    empty = torch.zeros_like(mov)
+    assert prod(empty, distance_map(fix, dim=3), dim=3,
+                grad=False, hess=False) == 0
+    ll = edt(distance_map(mov, dim=3), fix, dim=3, grad=False, hess=False)
     assert torch.allclose(ll, torch.as_tensor(0.5 * 3. ** 2, dtype=dt))
 
 
-def test_stack_distance():
+@pytest.mark.parametrize('sigma', [None, 1.5])
+def test_edt_weight(sigma):
+    labels, _ = random_images(2, seed=1)
+    labels = (labels > 0.7).to(dt)
+    _, dist = random_images(2, seed=2)
+    moving, fixed = dist, labels
+    # fixed weight: scales loss and derivatives
+    out1 = edt(moving, fixed, dim=3, sigma=sigma)
+    out3 = edt(moving, fixed, dim=3, sigma=sigma, lam=3)
+    for a, b in zip(out1, out3):
+        assert torch.allclose(3 * a, b)
+    # automatic weight: MAP precision per channel, held fixed in the
+    # derivatives, plus -log(lam)/2 (averaged over the labels)
+    s0, nu0 = 0.1, 4
+    irls = 1 if sigma is None else 1 / (1 + dist.square() / sigma ** 2)
+    nvox = labels.sum([1, 2, 3])
+    ssq = (labels * irls * dist.square()).sum([1, 2, 3])
+    lam = (nu0 + nvox) / (ssq + nu0 * s0)
+    ll, g, h = edt(moving, fixed, dim=3, sigma=sigma, lam=None,
+                   prior_variance=s0, prior_dof=nu0)
+    llf, gf, hf = edt(moving, fixed, dim=3, sigma=sigma, lam=lam)
+    lll = -0.5 * (nvox * lam.log()).sum() / nvox.sum()
+    assert torch.allclose(ll, llf + lll)
+    assert torch.allclose(g, gf) and torch.allclose(h, hf)
+    # perfect fit: finite precision (= prior)
+    moving = 1 - labels
+    ll = edt(moving, fixed, dim=3, lam=None, prior_variance=s0,
+             grad=False, hess=False)
+    assert torch.isfinite(ll)
+    # EDTLoss: automatic by default
+    assert EDTLoss().lam is None
+
+
+def test_grid_variance():
+    assert grid_variance([1, 1, 1]) == pytest.approx(0.25)
+    assert grid_variance([2, 1, 1]) == pytest.approx(0.5)
+
+
+def test_distance_map():
     labels = torch.zeros([1, 7, 6, 5])
     labels[0, 2, 3, 1] = 1
     labels[0, 5, 1, 4] = 0.8
-    out = stack_distance(labels, dim=3, vx=[1, 2, 1])
-    assert out.shape == (2, 7, 6, 5)
-    assert torch.equal(out[0], labels[0])
+    out = distance_map(labels, dim=3, vx=[1, 2, 1])
+    assert out.shape == (1, 7, 6, 5)
     grid = torch.stack(torch.meshgrid(
         *[torch.arange(s, dtype=torch.float) for s in labels.shape[1:]],
         indexing='ij'), -1) * torch.as_tensor([1., 2., 1.])
     pts = grid[labels[0] > 0.5]
     ref = (grid[..., None, :] - pts).norm(dim=-1).min(-1).values
-    assert torch.allclose(out[1], ref, atol=1e-4)
+    assert torch.allclose(out[0], ref, atol=1e-4)
 
 
 # ----------------------------------------------------------------------
@@ -144,30 +178,41 @@ def write(path, dat):
     return str(path)
 
 
-def test_cli_edt_builds_stacked_images(tmp_path):
+def test_cli_edt_images_by_role(tmp_path):
+    # forward: fixed labels vs moving distance map; backward: moving
+    # labels vs fixed distance map. No stacking.
     from nitorch.cli.registration.register.parser import parser
     from nitorch.cli.registration.register.cli import build_losses
     from nitorch.tools.registration import losses as L
     from nitorch.tools.registration.pairwise_pyramid import pyramid_levels
     fix = write(tmp_path / 'fix.nii.gz', tubes([16] * 3))
     mov = write(tmp_path / 'mov.nii.gz', tubes([16] * 3, 1))
-    options = parser.parse(['@loss', 'edt', '-s', '-r', '2',
+    options = parser.parse(['@loss', 'edt', '-s', '-r', '2', '-w', 'auto',
                             '@@fix', fix, '@@mov', mov,
                             '@affine', '@pyramid', '-l', '0'])
     levels = list(pyramid_levels([[1.] * 3] * 2, [[16] * 3] * 2,
                                  **options.pyramid))
     sims, _ = build_losses(options, [{'fix': levels[0], 'mov': levels[1]}],
                            torch.device('cpu'))
-    sims = sims[0]
-    assert len(sims) == 2                       # symmetric
-    loss = sims[0].loss
+    fwd, bwd = sims[0]                          # symmetric
+    assert not fwd.backward and bwd.backward
+    loss = fwd.loss
     assert isinstance(loss, L.EDTLoss) and loss.sigma == 2
-    fixdat = sims[0].fixed.dat
-    assert fixdat.shape[0] == 2
-    # integer labels are binarized despite the dequantization noise
-    ref = torch.as_tensor(tubes([16] * 3), dtype=fixdat.dtype)
-    assert torch.equal(fixdat[0], ref)
-    assert (fixdat[1][ref > 0] == 0).all() and (fixdat[1][ref == 0] >= 1).all()
+    assert loss.lam is None                     # auto by default
+    assert loss.prior_variance == pytest.approx(0.25)   # 1 mm voxels
+    for sim, (labfile, distfile) in ((fwd, ('fix', 'mov')),
+                                     (bwd, ('mov', 'fix'))):
+        lab, dist = sim.fixed.dat, sim.moving.dat
+        assert lab.shape == dist.shape == (1, 16, 16, 16)
+        assert sim.fixed.modulation is None
+        assert sim.moving.modulation == 'distance'
+        # integer labels are binarized despite the dequantization noise
+        ref = torch.as_tensor(tubes([16] * 3, labfile == 'mov'),
+                              dtype=lab.dtype)
+        assert torch.equal(lab[0], ref)
+        ref = torch.as_tensor(tubes([16] * 3, distfile == 'mov'),
+                              dtype=lab.dtype)
+        assert (dist[0][ref > 0] == 0).all() and (dist[0][ref == 0] >= 1).all()
 
 
 def test_cli_edt_recovers_translation(tmp_path):
@@ -195,19 +240,25 @@ def scipy_edt(lab, dtype='float32'):
     return ndi.distance_transform_edt(lab == 0).astype(dtype)
 
 
-def built_edt_images(tmp_path, movfile, *movargs):
+def built_edt_images(tmp_path, movfile, *movargs, symmetric=False):
+    """Moving distance map (forward term) and, if symmetric, moving labels
+    (backward term)"""
     from nitorch.cli.registration.register.parser import parser
     from nitorch.cli.registration.register.cli import build_losses
     from nitorch.tools.registration.pairwise_pyramid import pyramid_levels
     fix = write(tmp_path / 'fix.nii.gz', tubes([16] * 3))
-    options = parser.parse(['@loss', 'edt', '@@fix', fix,
+    sym = ['-s'] if symmetric else []
+    options = parser.parse(['@loss', 'edt', *sym, '@@fix', fix,
                             '@@mov', movfile, *movargs,
                             '@affine', '@pyramid', '-l', '0'])
     levels = list(pyramid_levels([[1.] * 3] * 2, [[16] * 3] * 2,
                                  **options.pyramid))
     sims, _ = build_losses(options, [{'fix': levels[0], 'mov': levels[1]}],
                            torch.device('cpu'))
-    return sims[0][0].moving.dat
+    sims = list(sims[0]) if symmetric else [sims[0]]
+    dist = sims[0].moving.dat
+    lab = sims[1].fixed.dat if symmetric else None
+    return dist, lab
 
 
 @pytest.mark.parametrize('dtype', ['float32', 'uint8'])
@@ -217,19 +268,32 @@ def test_cli_edt_precomputed_matches_computed(tmp_path, dtype):
     if dtype == 'uint8':   # loaded with dequantization noise in [x, x+1)
         dist = np.round(dist).astype(dtype)
     computed = built_edt_images(
-        tmp_path, write(tmp_path / 'mov.nii.gz', lab))
+        tmp_path, write(tmp_path / 'mov.nii.gz', lab), symmetric=True)
     given = built_edt_images(
-        tmp_path, write(tmp_path / 'movd.nii.gz', dist), '-e')
-    assert given.shape == computed.shape == (2, 16, 16, 16)
-    assert torch.equal(given[0], computed[0])              # labels
+        tmp_path, write(tmp_path / 'movd.nii.gz', dist), '-e', symmetric=True)
+    # the moving image is a single distance map: no label channel
+    assert given[0].shape == computed[0].shape == (1, 16, 16, 16)
     if dtype == 'float32':
-        assert torch.allclose(given[1], computed[1], atol=1e-4)
+        assert torch.allclose(given[0], computed[0], atol=1e-4)
+    # labels (zeros of the distance map) only for the backward term
+    assert torch.equal(given[1], computed[1])
+
+
+def test_cli_edt_precomputed_used_as_is(tmp_path):
+    # one-sided: the distance map is the moving image, unchanged, and
+    # labels are not needed (so the map does not need zeros)
+    dist = scipy_edt(tubes([16] * 3)) + 1
+    given, lab = built_edt_images(
+        tmp_path, write(tmp_path / 'movd.nii.gz', dist), '-e')
+    assert lab is None
+    assert torch.allclose(given[0], torch.as_tensor(dist).to(given))
 
 
 def test_cli_edt_precomputed_needs_zeros(tmp_path):
     dist = scipy_edt(tubes([16] * 3)) + 1
     with pytest.raises(ValueError, match='zero on the structures'):
-        built_edt_images(tmp_path, write(tmp_path / 'movd.nii.gz', dist), '-e')
+        built_edt_images(tmp_path, write(tmp_path / 'movd.nii.gz', dist),
+                         '-e', symmetric=True)
 
 
 @pytest.mark.parametrize('args, match', [

@@ -1,10 +1,10 @@
 """Euclidean distance transform (EDT) loss for registering sparse label
 maps (e.g., vessels).
 
-Each image is given as a stack of label maps and of their (precomputed)
-distance maps: `[labels_1, ..., labels_K, dist_1, ..., dist_K]`.
-The loss evaluates the distance map of the *warped* image at the
-labels of the *static* image:
+The *static* image is a label map (`K` channels) and the *moving* image
+is a distance map (`K` channels: distance to the structures of each label,
+in mm, zero on the structures). The loss evaluates the distance map of
+the warped image at the labels of the static image:
 
     L = sum_k sum_x f_k(x) * rho(D^m_k(phi(x))) / sum_k sum_x f_k(x)
 
@@ -17,24 +17,56 @@ Hessian is `f * grad(D) grad(D)^T`.
 Because the sum runs over the voxels of the *static* labels, warping
 cannot decrease the loss by shrinking the warped structures (which is
 what happens when warped labels are dotted with a static distance map).
-The `--symmetric` option adds the other half of the chamfer distance
-(moving labels vs warped fixed distance map) without that bias either.
+The symmetric version adds the other half of the chamfer distance: the
+moving labels (static) against the fixed distance map (warped by the
+inverse transform).
 
 The warped images must be extrapolated out of the field of view
 (`Image(..., extrapolate=True)`, the default of `nitorch register`):
 otherwise, out-of-bounds distances are zero, and pushing the structures
 out of the field of view is a perfect match.
+
+The distance maps of the warped image are in the units of the *moving*
+space: an affine that scales by `s` scales all residual distances by `s`,
+which biases the scale when some structures have no counterpart. In
+`nitorch register`, the distance maps are therefore modulated by the
+affine part of the transformation (`Image(..., modulation='distance')`,
+see `registration.modulation`).
+
+Weighting
+---------
+Distances are in mm and the loss is a mean over the static labels, so its
+value (mm^2) does not depend on the voxel size or pyramid level. With a
+fixed weight `lam`, the loss is the negative log-likelihood of a Gaussian
+distance error with precision `lam` (in 1/mm^2), i.e., `lam = 1` assumes
+a residual standard deviation of 1 mm whatever the resolution.
+With `lam=None` (`EDTLoss` default), the precision is instead MAP-estimated
+(per label channel) before each step, as in `MSE`, under a Gamma prior
+whose expected variance defaults to the quantization variance of the
+voxel grid (`sum(vx**2)/12`, see `grid_variance`).
 """
 import torch
 
-__all__ = ["edt", "EDTLoss", "stack_distance"]
+__all__ = ["edt", "EDTLoss", "distance_map", "grid_variance"]
 from nitorch.core import utils
 from nitorch import spatial
 from .base import OptimizationLoss
+from .mse import PRIOR_DOF
 
 
-def stack_distance(labels, dim=None, vx=1, threshold=0.5):
-    """Stack label maps with their Euclidean distance maps.
+def grid_variance(vx):
+    """Quantization variance of a voxel grid: `sum(vx**2) / 12`.
+
+    This is the expected squared distance between a point uniformly
+    distributed in a voxel and the voxel center, i.e., the residual
+    squared distance expected at perfect alignment.
+    """
+    vx = torch.as_tensor(vx, dtype=torch.double).flatten()
+    return float(vx.square().sum() / 12)
+
+
+def distance_map(labels, dim=None, vx=1, threshold=0.5):
+    """Euclidean distance maps of label maps.
 
     Parameters
     ----------
@@ -49,32 +81,28 @@ def stack_distance(labels, dim=None, vx=1, threshold=0.5):
 
     Returns
     -------
-    stacked : (..., 2*K, *spatial) tensor
-        `[labels, dist]`, where `dist` is the distance to the nearest
-        foreground voxel (zero on the foreground).
+    dist : (..., K, *spatial) tensor
+        Distance to the nearest foreground voxel (zero on the foreground).
     """
     dim = dim or (labels.dim() - 1)
     dtype = labels.dtype if labels.dtype.is_floating_point else torch.float32
-    labels = labels.to(dtype)
-    background = labels <= threshold
+    background = labels.to(dtype) <= threshold
     if background.all():
         raise ValueError('Cannot compute a distance map: empty label map')
     dist = spatial.euclidean_distance_transform(background, dim=dim, vx=vx)
-    return torch.cat([labels, dist.to(dtype)], -dim-1)
+    return dist.to(dtype)
 
 
-def edt(moving, fixed, dim=None, sigma=None, grad=True, hess=True,
-            mask=None):
-    """EDT loss between stacked [labels, distances] images.
+def edt(moving, fixed, dim=None, sigma=None, lam=1, grad=True, hess=True,
+        mask=None, prior_variance=1, prior_dof=PRIOR_DOF):
+    """EDT loss between a (warped) distance map and a (static) label map.
 
     Parameters
     ----------
-    moving : (..., 2*K, *spatial) tensor
-        Warped image: `K` label maps followed by their `K` distance maps.
-        Only the distance maps are used.
-    fixed : (..., 2*K, *spatial) tensor
-        Static image: `K` label maps followed by their `K` distance maps.
-        Only the label maps are used.
+    moving : (..., K, *spatial) tensor
+        Warped distance maps (one per label).
+    fixed : (..., K, *spatial) tensor
+        Static label maps (hard or soft, in [0, 1]).
     dim : int, default=`fixed.dim() - 1`
         Number of spatial dimensions.
     sigma : float, optional
@@ -83,81 +111,119 @@ def edt(moving, fixed, dim=None, sigma=None, grad=True, hess=True,
         Distances much larger than `sigma` (structures that are present
         in only one image) barely contribute.
         If None, use the quadratic penalty `rho(d) = d^2/2`.
+    lam : float or (K|1,) tensor_like or None, default=1
+        Weight (= precision of the distance error, in 1/distance^2).
+        If None, MAP-estimated per channel (treated as a constant in the
+        derivatives), and `-log(lam)/2` (averaged over the labels) is
+        added to the loss:
+            lam = (nu0 + N) / (nu0 * s0^2 + S)
+        with `N = sum(f)` and `S = sum(f * w * D^2)`, where `w` are the
+        IRLS weights (1 if quadratic).
     grad, hess : bool
         Compute and return the gradient and (diagonal) Hessian.
-    mask : (..., 1|K|2*K, *spatial) tensor, optional
+    mask : (..., 1|K, *spatial) tensor, optional
         Mask of voxels to include.
+    prior_variance : float, default=1
+        Prior expected variance s0^2 of the distances (if `lam=None`),
+        in distance units squared. See `grid_variance`.
+    prior_dof : float, default=4
+        Prior degrees of freedom nu0 (pseudo-voxels). 0 disables the prior.
 
     Returns
     -------
     ll : () tensor
         Mean penalized distance over the static labels.
-    g : (..., 2*K, *spatial) tensor, if `grad`
-        Gradient wrt `moving` (zero in the label channels).
-    h : (..., 2*K, *spatial) tensor, if `hess`
+    g : (..., K, *spatial) tensor, if `grad`
+        Gradient wrt `moving`.
+    h : (..., K, *spatial) tensor, if `hess`
         Diagonal Gauss-Newton (IRLS, if `sigma`) Hessian wrt `moving`.
     """
     dim = dim or (fixed.dim() - 1)
     nc = fixed.shape[-dim-1]
-    if nc % 2 or moving.shape[-dim-1] != nc:
+    if moving.shape[-dim-1] != nc:
         raise ValueError(
-            f'edt expects both images to stack K label maps and their '
-            f'K distance maps (2*K channels). Got {moving.shape[-dim-1]} '
-            f'(moving) and {nc} (fixed) channels.')
-    nk = nc // 2
+            f'edt expects as many distance maps (moving: '
+            f'{moving.shape[-dim-1]}) as label maps (fixed: {nc}).')
     sumspatial = list(range(-dim, 0))
 
-    lab = utils.slice_tensor(fixed, slice(nk), -dim-1).clamp(0, 1)
-    dist = utils.slice_tensor(moving, slice(nk, None), -dim-1)
+    lab = fixed.clamp(0, 1)
+    dist = moving
     if mask is not None:
-        mask = mask.to(lab)
-        if mask.shape[-dim-1] == nc:
-            mask = utils.slice_tensor(mask, slice(nk), -dim-1)
-        lab = lab * mask
-    norm = lab.sum(sumspatial + [-dim-1], keepdim=True).clamp_min_(1e-3)
-    lab = lab / norm
+        lab = lab * mask.to(lab)
+    nvox = lab.sum(sumspatial, keepdim=True)            # per channel
+    norm = nvox.sum(-dim-1, keepdim=True).clamp_min_(1e-3)
 
     if sigma:
         sigma2 = sigma * sigma
         z = dist.square() / sigma2
-        ll = 0.5 * sigma2 * (lab * z.log1p()).sum()
-        weight = lab / (1 + z)     # IRLS weights
+        rho = (0.5 * sigma2) * z.log1p()
+        irls = 1 / (1 + z)
     else:
-        ll = 0.5 * (lab * dist.square()).sum()
-        weight = lab
+        rho = 0.5 * dist.square()
+        irls = 1
+
+    lll = 0
+    if lam is None:
+        ssq = (lab * irls * dist.square()).sum(sumspatial, keepdim=True)
+        if prior_dof:
+            lam = (prior_dof + nvox) / (ssq + prior_dof * prior_variance)
+        else:
+            lam = nvox / ssq.clamp_min(torch.finfo(ssq.dtype).tiny)
+        lll = -0.5 * (nvox * lam.log()).sum() / norm.sum()
+    else:
+        lam = torch.as_tensor(lam, dtype=lab.dtype, device=lab.device)
+        if lam.dim() > 0:
+            lam = utils.unsqueeze(lam.flatten(), -1, dim)
+    lab = lab * (lam / norm)
+
+    ll = (lab * rho).sum() + lll
+    weight = lab * irls
     out = [ll]
 
-    if grad or hess:
-        zeros = torch.zeros_like(weight)
-        if grad:
-            out.append(torch.cat([zeros, weight * dist], -dim-1))
-        if hess:
-            out.append(torch.cat([zeros, weight], -dim-1))
+    if grad:
+        out.append(weight * dist)
+    if hess:
+        out.append(weight)
 
     return tuple(out) if len(out) > 1 else out[0]
 
 
 class EDTLoss(OptimizationLoss):
-    """Distance-map (EDT) loss between sparse label maps (see `edt`)"""
+    """Distance-map (EDT) loss between sparse label maps (see `edt`).
+
+    The moving image is a distance map and the fixed image a label map.
+    """
 
     order = 2  # Hessian defined
 
-    def __init__(self, sigma=None, dim=None):
+    def __init__(self, sigma=None, lam=None, dim=None, prior_variance=1,
+                 prior_dof=PRIOR_DOF):
         """
         Parameters
         ----------
         sigma : float, optional
             Scale of the robust (Cauchy) penalty. Default: quadratic.
+        lam : float or (K|1,) tensor_like, optional
+            Weight (= precision of the distances, in 1/distance^2).
+            If None, MAP-estimated (per channel) before each step.
         dim : int, default=`fixed.dim() - 1`
             Number of spatial dimensions
+        prior_variance : float, default=1
+            Prior expected variance of the distances (if `lam=None`).
+            `nitorch register` sets it to `grid_variance(vx)`.
+        prior_dof : float, default=4
+            Prior degrees of freedom (pseudo-voxels).
         """
         super().__init__()
         self.sigma = sigma
+        self.lam = lam
         self.dim = dim
+        self.prior_variance = prior_variance
+        self.prior_dof = prior_dof
 
     def _call(self, moving, fixed, grad, hess, **kwargs):
-        kwargs.setdefault('dim', self.dim)
-        kwargs.setdefault('sigma', self.sigma)
+        for key in ('dim', 'sigma', 'lam', 'prior_variance', 'prior_dof'):
+            kwargs.setdefault(key, getattr(self, key))
         return edt(moving, fixed, grad=grad, hess=hess, **kwargs)
 
     def loss(self, moving, fixed, **kwargs):

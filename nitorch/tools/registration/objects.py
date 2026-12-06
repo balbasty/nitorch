@@ -366,8 +366,12 @@ class SpatialTensor:
 
 class Image(SpatialTensor):
     """Data + Metadata (affine, boundary) of an Image"""
+    #: Jacobian modulation of the warped image (see `modulation`)
+    modulation = None
+
     def __init__(self, dat, affine=None, mask=None,
-                 bound='dct2', extrapolate=False, preview=None):
+                 bound='dct2', extrapolate=False, preview=None,
+                 modulation=None):
         """
         Parameters
         ----------
@@ -383,10 +387,14 @@ class Image(SpatialTensor):
             Whether to extrapolate out-of-bound data
         preview : (C|1, *spatial) tensor, optional
             Image used when plotting
+        modulation : [list of] {'none', 'density', 'distance'}, optional
+            Jacobian modulation of the image when it is warped
+            (one value, or one per channel). See `modulation`.
         """
         super().__init__(dat, affine)
         self.bound = bound
         self.extrapolate = extrapolate
+        self.modulation = modulation
         if mask is not None:
             while mask.dim() < self.dim + 1:
                 mask = mask[None]
@@ -610,6 +618,7 @@ class ImageSequence(Image):
     extrapolate = property(lambda self: self[0].extrapolate)
     voxel_size = property(lambda self: self[0].voxel_size)
     mask = property(lambda self: self[0].mask)
+    modulation = property(lambda self: self[0].modulation)
     preview = property(lambda self: self[0].preview)
 
     def to(self, *args, **kwargs):
@@ -647,7 +656,8 @@ class ImagePyramid(ImageSequence):
 
     def __init__(self, dat, levels=1, affine=None, dim=None,
                  mask=None, preview=None,
-                 bound='dct2', extrapolate=False, method='gauss', **backend):
+                 bound='dct2', extrapolate=False, method='gauss',
+                 modulation=None, **backend):
         """
 
         Parameters
@@ -674,6 +684,7 @@ class ImagePyramid(ImageSequence):
             preview = getattr(dat, '_preview', None)
             bound = dat.bound
             extrapolate = dat.extrapolate
+            modulation = modulation or dat.modulation
             dat = dat.dat
         if isinstance(dat, str):
             dat = io.map(dat)
@@ -706,6 +717,9 @@ class ImagePyramid(ImageSequence):
 
         if all(isinstance(d, Image) for d in dat):
             self._dat = dat
+            if modulation is not None:
+                for d in dat:
+                    d.modulation = modulation
             return
 
         dim = dim or (dat[0].dim() - 1)
@@ -718,7 +732,8 @@ class ImagePyramid(ImageSequence):
             shape = dat[0].shape[-dim:]
             affine = self._build_affine_pyramid(affine, shape, levels, method)
         self._dat = [Image(d, aff, mask=m, preview=p,
-                           bound=bound, extrapolate=extrapolate)
+                           bound=bound, extrapolate=extrapolate,
+                           modulation=modulation)
                      for d, m, p, aff in zip(dat, mask, preview, affine)]
 
     def _prm_as_str(self):

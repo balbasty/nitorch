@@ -147,7 +147,13 @@ usage:
                                         is already a distance map (@@fix/@@mov -e). Mean squared
                                         distance of the static labels to the warped
                                         structures; use -s for the symmetric version.
+                                        The distance maps are modulated by the affine part of the
+                                        transform (@@fix/@@mov --modulate distance, the default), so
+                                        that distances are measured in mm of the static space.
             -r, --robust SIGMA              Robust (Cauchy) scale, in distance units [quadratic]
+            -w, --weight VAL|auto           Weight (= precision of the distances, in 1/mm^2) [auto]
+                                            auto: estimated from the residual distances, with a
+                                            prior variance of sum(vx^2)/12 (voxel quantization)
     FACTOR must be a scalar value [1]
     Common options:
         -s, --symmetric                 Make loss symmetric [False]
@@ -174,6 +180,11 @@ usage:
                                     zero on the structures (`@loss edt` only) [False]:
                                     labels are derived from its zeros instead of computing it
     -m, --mask FILE                 Path to a mask of voxels to *include* [all]
+        --modulate KIND             Jacobian modulation of the image when it is warped
+                                    (affine part of the transform): [none], density, distance.
+                                    density: x |det J| (conserved signal);
+                                    distance: distance map, rescaled to fixed-space mm.
+                                    Default with `@loss edt`: distance (on the distance maps)
         --name NAME                 A name to use with `@nonlin --fov`
     -x, --missing *VAL              Values that should be considered missing [0]
         --no-missing                No value should be considered missing
@@ -545,6 +556,7 @@ loss.add_suboption('sqz', 'weight', ('-w', '--weight'), nargs='1',
 loss.add_suboption('edt', 'sigma', ('-r', '--robust'), nargs='1',
                    default=None, convert=float,
                    help='Scale of the robust (Cauchy) penalty [quadratic]')
+loss.add_suboption('edt', weight_option)
 loss.add_suboption('mad', joint_option)
 loss.add_suboption('tuk', joint_option)
 loss.add_suboption('dice', 'weight', ('-w', '--weight'), nargs='*', default=False,
@@ -610,6 +622,10 @@ file.add_option('edt', ('-e', '--edt'), nargs=0, default=False,
                 help='The file is a distance map (`@loss edt` only)')
 file.add_option('mask', ('-m', '--mask'), nargs=1, default=None,
                 help='Path to a mask of voxels to include')
+file.add_option('modulate', ('--modulate',), nargs=1, default=None,
+                validation=cli.Validations.choice(['none', 'density',
+                                                   'distance']),
+                help='Jacobian modulation of the warped image')
 file.add_option('missing', ('-x', '--missing'), nargs='+', convert=float,
                 default=[0], help='Missing values')
 file.add_option('missing', '--no-missing', nargs=0,
