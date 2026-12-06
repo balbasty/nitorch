@@ -5,7 +5,7 @@ from .parser import (
     parser, help, default_momentum, default_affine_momentum
 )
 from nitorch.tools.registration import objects
-from nitorch.tools.registration.losses import stack_distance
+from nitorch.tools.registration.losses import distance_map, grid_variance
 from nitorch.tools.registration.pairwise_preproc import (
     map_image, load_image, preproc_image
 )
@@ -410,30 +410,62 @@ def get_spaces(fnames):
     return vxs, shapes
 
 
-def _stack_distance(dat, mask, affine, files, label=False, edt=False):
-    """Stack label maps and distance maps, for the edt loss.
+def _edt_images(dat, mask, affine, files, label=False, edt=False,
+                labels=True, distances=True):
+    """Label and/or distance maps of an image, for the edt loss.
 
-    If `edt`, the input is a distance map and the labels are its zeros.
+    If `edt`, the input is a distance map, and the labels are its zeros.
     Otherwise, the input is a label map (binarized unless loaded
-    with `-l`) and its distance map is computed.
+    with `-l`) and its distance map (in mm) is computed.
+
+    Returns
+    -------
+    labels : (dat, mask, affine) or None
+        If `labels`
+    distances : (dat, mask, affine) or None
+        If `distances`
     """
     # integer files are loaded with dequantization noise in [x, x+1)
     integer = not any(dtypes.dtype(io.map(f).dtype).is_floating_point
                       for f in py.make_list(files))
+    lab = dist = None
     if edt:
-        labels = (dat < 1) if integer else (dat <= 0)
-        if not labels.any():
-            raise ValueError(f'{files}: a distance map (-e/--edt) must be '
-                             f'zero on the structures, but it has no zero')
-        dat = torch.cat([labels.to(dat.dtype), dat], -dat.dim())
-        return dat, mask, affine
-    if label is False:
-        # integer files: thresholding at 1 recovers the nonzero labels.
-        # floating point files are (hard or soft) labels in [0, 1].
-        dat = (dat >= 1 if integer else dat > 0.5).to(dat.dtype)
-    vx = spatial.voxel_size(affine).tolist()
-    dat = stack_distance(dat, dim=dat.dim() - 1, vx=vx)
-    return dat, mask, affine
+        dist = dat
+        if labels:
+            lab = (dat < 1) if integer else (dat <= 0)
+            if not lab.any():
+                raise ValueError(f'{files}: a distance map (-e/--edt) must '
+                                 f'be zero on the structures, but it has '
+                                 f'no zero')
+            lab = lab.to(dat.dtype)
+    else:
+        lab = dat
+        if label is False:
+            # integer files: thresholding at 1 recovers the nonzero labels.
+            # floating point files are (hard or soft) labels in [0, 1].
+            lab = (dat >= 1 if integer else dat > 0.5).to(dat.dtype)
+        if distances:
+            vx = spatial.voxel_size(affine).tolist()
+            dist = distance_map(lab, dim=lab.dim() - 1, vx=vx)
+    lab = (lab, mask, affine) if labels else None
+    dist = (dist, mask, affine) if distances else None
+    return lab, dist
+
+
+def _modulation(opt, distance=False):
+    """Jacobian modulation of an image (`--modulate`).
+
+    Distance maps (`@loss edt`) are modulated as distances by default.
+    """
+    kind = getattr(opt, 'modulate', None)
+    if distance:
+        return kind or 'distance'
+    return kind
+
+
+def _edt_prior_variance(affine):
+    """Prior variance of the edt distances: quantization of the grid"""
+    return grid_variance(spatial.voxel_size(affine))
 
 
 def build_losses(options, pyramids, device):
@@ -492,12 +524,35 @@ def build_losses(options, pyramids, device):
         fix = preproc_image(loss.fix.files, **include(loss.fix, loadkeys), dim=dim, device=device)
         mov = preproc_image(loss.mov.files, **include(loss.mov, loadkeys), dim=dim, device=device)
         if loss.name == 'edt':
-            # stack the label maps with their distance maps (in mm)
-            fix, mov = [_stack_distance(*img, opt.files, label=opt.label,
-                                        edt=opt.edt)
-                        for img, opt in ((fix, loss.fix), (mov, loss.mov))]
-        fix = make_image(*fix, **include(loss.fix, imagekeys))
-        mov = make_image(*mov, **include(loss.mov, imagekeys))
+            # forward: fixed labels vs warped moving distance map.
+            # backward (symmetric): moving labels vs warped fixed
+            # distance map.
+            sym = loss.symmetric
+            fix_lab, fix_dist = _edt_images(
+                *fix, loss.fix.files, label=loss.fix.label, edt=loss.fix.edt,
+                labels=True, distances=sym)
+            mov_lab, mov_dist = _edt_images(
+                *mov, loss.mov.files, label=loss.mov.label, edt=loss.mov.edt,
+                labels=sym, distances=True)
+            # prior on the (automatic) precision: residual expected at
+            # perfect alignment, given the static image's voxel grid
+            lossobj.prior_variance = _edt_prior_variance(fix[2])
+            bwd_prior_variance = _edt_prior_variance(mov[2])
+            fix = make_image(*fix_lab, **include(loss.fix, imagekeys))
+            mov = make_image(*mov_dist, **include(loss.mov, imagekeys),
+                             modulation=_modulation(loss.mov, distance=True))
+            if sym:
+                bwd_fix = make_image(*mov_lab, **include(loss.mov, imagekeys))
+                bwd_mov = make_image(*fix_dist, **include(loss.fix, imagekeys),
+                                     modulation=_modulation(loss.fix,
+                                                            distance=True))
+            del fix_lab, fix_dist, mov_lab, mov_dist
+        else:
+            fix = make_image(*fix, **include(loss.fix, imagekeys),
+                             modulation=_modulation(loss.fix))
+            mov = make_image(*mov, **include(loss.mov, imagekeys),
+                             modulation=_modulation(loss.mov))
+            bwd_fix, bwd_mov = mov, fix
         image_dict[loss.fix.name or loss.fix.files[0]] = fix
         image_dict[loss.mov.name or loss.mov.files[0]] = mov
 
@@ -511,7 +566,8 @@ def build_losses(options, pyramids, device):
         # with the inverse transform (the images swap roles)
         if loss.symmetric:
             lossobj = make_loss(loss.name, **include(loss, losskeys))
-            bwd_fix, bwd_mov = mov, fix
+            if loss.name == 'edt':
+                lossobj.prior_variance = bwd_prior_variance
             if loss.name == 'emmi':
                 # emmi preprocesses fixed and moving differently:
                 # reload both images with their roles swapped

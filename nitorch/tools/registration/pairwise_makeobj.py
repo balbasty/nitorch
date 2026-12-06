@@ -13,7 +13,7 @@ from .pairwise_preproc import soft_quantize_image, discretize_image, preproc_ima
 def make_image(dat, mask=None, affine=None,
                pyramid=0, pyramid_method='gaussian',
                discretize=False, soft=False, mind=None,
-               bound='zero', extrapolate=False, **kwargs):
+               bound='zero', extrapolate=False, modulation=None, **kwargs):
     """Create an image pyramid (eventually with a single level)
 
     Parameters
@@ -44,6 +44,9 @@ def make_image(dat, mask=None, affine=None,
         Boundary conditions
     extrapolate : bool, default=True
         Extrapolate input data when sampling out-of-bound
+    modulation : [list of] {'none', 'density', 'distance'}, optional
+        Jacobian modulation of the warped image (one value, or one per
+        channel). See `nitorch.tools.registration.modulation`.
 
     Returns
     -------
@@ -73,7 +76,8 @@ def make_image(dat, mask=None, affine=None,
         bound=bound,
         mask=mask,
         extrapolate=extrapolate,
-        method=pyramid_method
+        method=pyramid_method,
+        modulation=modulation,
     )
 
     mind = [] if mind is False else [1, 2] if mind is True else mind
@@ -681,7 +685,8 @@ def make_loss(loss, slicewise=False, **kwargs):
             kwargs['lam'] = weight
         lossobj = losses.SqueezedProdLoss(**kwargs)
     elif loss == 'edt':
-        lossobj = losses.EDTLoss(sigma=kwargs.pop('sigma', None))
+        lossobj = losses.EDTLoss(sigma=kwargs.pop('sigma', None),
+                                 lam=kwargs.pop('weight', None))
     elif loss == 'emmi':
         lossobj = losses.EMMI(**kwargs)
     elif loss == 'extra':
