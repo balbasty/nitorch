@@ -42,16 +42,47 @@ distance error with precision `lam` (in 1/mm^2), i.e., `lam = 1` assumes
 a residual standard deviation of 1 mm whatever the resolution.
 With `lam=None` (`EDTLoss` default), the precision is instead MAP-estimated
 (per label channel) before each step, as in `MSE`, under a Gamma prior
-whose expected variance defaults to the quantization variance of the
-voxel grid (`sum(vx**2)/12`, see `grid_variance`).
+`Gamma(nu0/2 + 1, nu0 s0/2)` (mode `1/s0`) whose expected variance `s0`
+defaults to the quantization variance of the voxel grid (`sum(vx**2)/12`,
+see `grid_variance`).
+
+Probabilistic model
+-------------------
+The returned value is the full negative log-likelihood of the distances
+(which are >= 0, hence a *half*-normal or *half*-Student-t model), plus
+the negative log-prior of the precision when it is estimated, divided by
+the (weighted) number of static label voxels `W = sum_k N_k`:
+
+    gaussian: F = sum_k [ lam_k S_k / 2
+                          + N_k (1/2 log(pi/2) - 1/2 log lam_k)
+                          + [-log Gamma(lam_k)] ] / W
+    student:  F = sum_k [ (nu+1)/2 sum f log(1 + lam_k d^2 / nu)
+                          + N_k (c(nu) - 1/2 log lam_k)
+                          + [-log Gamma(lam_k)] ] / W
+
+where `c(nu)` is the half-Student-t normaliser (`nu=1`: half-Cauchy),
+with scale `1/sqrt(lam)`. With `lam=None`, `lam_k` is the MAP estimate
+(closed form for the Gaussian, IRLS fixed point for the Student-t), so
+the value is the profiled MAP objective and the gradient computed with
+`lam` held fixed is exact. The Student-t gradient/Hessian are in IRLS
+(Gauss-Newton) form, with weights `(nu+1)/(nu + lam d^2)`.
+
+.. note:: Before, the robust option was a Cauchy penalty with a *fixed*
+   scale `sigma` (mm), and `lam` was estimated from the IRLS-weighted
+   sum of squares, which was not the stationary point of the returned
+   value. `sigma` is deprecated: it now selects the half-Cauchy model
+   (`nu=1`), whose scale is `1/sqrt(lam)` (estimated if `lam=None`).
 """
+import math
+import warnings
 import torch
 
 __all__ = ["edt", "EDTLoss", "distance_map", "grid_variance"]
 from nitorch.core import utils
 from nitorch import spatial
 from .base import OptimizationLoss
-from .mse import PRIOR_DOF
+from .mse import (PRIOR_DOF, HALFNORMAL_CONST, halft_const, gamma_nlp,
+                  map_precision)
 
 
 def grid_variance(vx):
@@ -93,9 +124,25 @@ def distance_map(labels, dim=None, vx=1, threshold=0.5):
     return dist.to(dtype)
 
 
-def edt(moving, fixed, dim=None, sigma=None, lam=1, grad=True, hess=True,
-        mask=None, prior_variance=1, prior_dof=PRIOR_DOF):
+def _sigma_to_nu(sigma, nu):
+    if sigma:
+        warnings.warn('edt: `sigma` (fixed Cauchy scale) is deprecated. '
+                      'It now selects the half-Cauchy model (nu=1), whose '
+                      'scale 1/sqrt(lam) is MAP-estimated if lam=None; the '
+                      'value of sigma is ignored. Use `nu=1` instead.',
+                      DeprecationWarning, stacklevel=3)
+        if nu is None:
+            nu = 1
+    return nu
+
+
+def edt(moving, fixed, dim=None, nu=None, lam=1, grad=True, hess=True,
+        mask=None, prior_variance=1, prior_dof=PRIOR_DOF, sigma=None,
+        max_iter=256, tol=1e-6):
     """EDT loss between a (warped) distance map and a (static) label map.
+
+    Full negative log-likelihood (+ log-prior if `lam=None`) of the
+    distances, see the module docstring.
 
     Parameters
     ----------
@@ -105,39 +152,39 @@ def edt(moving, fixed, dim=None, sigma=None, lam=1, grad=True, hess=True,
         Static label maps (hard or soft, in [0, 1]).
     dim : int, default=`fixed.dim() - 1`
         Number of spatial dimensions.
-    sigma : float, optional
-        Scale of the robust (Cauchy) penalty, in the units of the distance
-        maps: `rho(d) = sigma^2/2 * log(1 + d^2/sigma^2)`.
-        Distances much larger than `sigma` (structures that are present
-        in only one image) barely contribute.
-        If None, use the quadratic penalty `rho(d) = d^2/2`.
+    nu : float, optional
+        Degrees of freedom of the robust half-Student-t model
+        (`nu=1`: half-Cauchy). Distances much larger than `1/sqrt(lam)`
+        (structures present in only one image) barely contribute.
+        If None, half-normal model (quadratic penalty).
     lam : float or (K|1,) tensor_like or None, default=1
-        Weight (= precision of the distance error, in 1/distance^2).
-        If None, MAP-estimated per channel (treated as a constant in the
-        derivatives), and `-log(lam)/2` (averaged over the labels) is
-        added to the loss:
-            lam = (nu0 + N) / (nu0 * s0^2 + S)
-        with `N = sum(f)` and `S = sum(f * w * D^2)`, where `w` are the
-        IRLS weights (1 if quadratic).
+        Precision of the distances (in 1/distance^2): inverse squared
+        scale. If None, MAP-estimated per channel (closed form, or IRLS
+        if `nu`) and treated as a constant in the derivatives.
     grad, hess : bool
         Compute and return the gradient and (diagonal) Hessian.
     mask : (..., 1|K, *spatial) tensor, optional
         Mask of voxels to include.
     prior_variance : float, default=1
-        Prior expected variance s0^2 of the distances (if `lam=None`),
+        Mode s0 of the prior on the variance `1/lam` (if `lam=None`),
         in distance units squared. See `grid_variance`.
     prior_dof : float, default=4
         Prior degrees of freedom nu0 (pseudo-voxels). 0 disables the prior.
+    sigma : float, optional
+        Deprecated: same as `nu=1` (the value is ignored).
+    max_iter, tol
+        IRLS options for the Student-t precision.
 
     Returns
     -------
     ll : () tensor
-        Mean penalized distance over the static labels.
+        Negative log-posterior, divided by the number of static labels.
     g : (..., K, *spatial) tensor, if `grad`
         Gradient wrt `moving`.
     h : (..., K, *spatial) tensor, if `hess`
-        Diagonal Gauss-Newton (IRLS, if `sigma`) Hessian wrt `moving`.
+        Diagonal Gauss-Newton (IRLS, if `nu`) Hessian wrt `moving`.
     """
+    nu = _sigma_to_nu(sigma, nu)
     dim = dim or (fixed.dim() - 1)
     nc = fixed.shape[-dim-1]
     if moving.shape[-dim-1] != nc:
@@ -152,34 +199,49 @@ def edt(moving, fixed, dim=None, sigma=None, lam=1, grad=True, hess=True,
         lab = lab * mask.to(lab)
     nvox = lab.sum(sumspatial, keepdim=True)            # per channel
     norm = nvox.sum(-dim-1, keepdim=True).clamp_min_(1e-3)
+    d2 = dist.square()
+    nu0 = prior_dof or 0
 
-    if sigma:
-        sigma2 = sigma * sigma
-        z = dist.square() / sigma2
-        rho = (0.5 * sigma2) * z.log1p()
-        irls = 1 / (1 + z)
-    else:
-        rho = 0.5 * dist.square()
-        irls = 1
-
-    lll = 0
-    if lam is None:
-        ssq = (lab * irls * dist.square()).sum(sumspatial, keepdim=True)
-        if prior_dof:
-            lam = (prior_dof + nvox) / (ssq + prior_dof * prior_variance)
-        else:
-            lam = nvox / ssq.clamp_min(torch.finfo(ssq.dtype).tiny)
-        lll = -0.5 * (nvox * lam.log()).sum() / norm.sum()
+    est_lam = lam is None
+    if est_lam:
+        ssq = (lab * d2).sum(sumspatial, keepdim=True)
+        lam = map_precision(ssq.detach(), nvox.detach(), 1, nu0,
+                            prior_variance)
     else:
         lam = torch.as_tensor(lam, dtype=lab.dtype, device=lab.device)
         if lam.dim() > 0:
             lam = utils.unsqueeze(lam.flatten(), -1, dim)
-    lab = lab * (lam / norm)
 
-    ll = (lab * rho).sum() + lll
-    weight = lab * irls
+    if nu:
+        nu = float(nu)
+
+        def weight(lam):
+            return (nu + 1) / (nu + lam * d2)
+
+        if est_lam:
+            labd2 = (lab * d2).detach()
+            for _ in range(max_iter):
+                prev = lam
+                ssq = (labd2 * weight(lam).detach()).sum(sumspatial,
+                                                         keepdim=True)
+                lam = map_precision(ssq, nvox.detach(), 1, nu0,
+                                    prior_variance)
+                if (lam / prev).log().abs().max() < tol:
+                    break
+        irls = weight(lam)
+        nll = (0.5 * (nu + 1)) * (lab * (lam * d2 / nu).log1p()).sum()
+        const = halft_const(nu)
+    else:
+        irls = 1
+        nll = 0.5 * (lab * lam * d2).sum()
+        const = HALFNORMAL_CONST
+    nll = nll + (nvox * (const - 0.5 * lam.log())).sum()
+    if est_lam and nu0:
+        nll = nll + gamma_nlp(lam, 1, nu0, prior_variance).sum()
+    ll = nll / norm.sum()
+
+    weight = lab * irls * (lam / norm)
     out = [ll]
-
     if grad:
         out.append(weight * dist)
     if hess:
@@ -197,14 +259,14 @@ class EDTLoss(OptimizationLoss):
     order = 2  # Hessian defined
 
     def __init__(self, sigma=None, lam=None, dim=None, prior_variance=1,
-                 prior_dof=PRIOR_DOF):
+                 prior_dof=PRIOR_DOF, nu=None):
         """
         Parameters
         ----------
         sigma : float, optional
-            Scale of the robust (Cauchy) penalty. Default: quadratic.
+            Deprecated (value ignored): same as `nu=1` (half-Cauchy).
         lam : float or (K|1,) tensor_like, optional
-            Weight (= precision of the distances, in 1/distance^2).
+            Precision of the distances (in 1/distance^2).
             If None, MAP-estimated (per channel) before each step.
         dim : int, default=`fixed.dim() - 1`
             Number of spatial dimensions
@@ -213,8 +275,12 @@ class EDTLoss(OptimizationLoss):
             `nitorch register` sets it to `grid_variance(vx)`.
         prior_dof : float, default=4
             Prior degrees of freedom (pseudo-voxels).
+        nu : float, optional
+            Degrees of freedom of the robust half-Student-t model
+            (1: half-Cauchy). Default: half-normal.
         """
         super().__init__()
+        self.nu = _sigma_to_nu(sigma, nu)
         self.sigma = sigma
         self.lam = lam
         self.dim = dim
@@ -222,7 +288,7 @@ class EDTLoss(OptimizationLoss):
         self.prior_dof = prior_dof
 
     def _call(self, moving, fixed, grad, hess, **kwargs):
-        for key in ('dim', 'sigma', 'lam', 'prior_variance', 'prior_dof'):
+        for key in ('dim', 'nu', 'lam', 'prior_variance', 'prior_dof'):
             kwargs.setdefault(key, getattr(self, key))
         return edt(moving, fixed, grad=grad, hess=hess, **kwargs)
 

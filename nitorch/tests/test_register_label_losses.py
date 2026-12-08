@@ -5,6 +5,7 @@
   registration loop does)
 - `edt` in `nitorch register`: distance maps computed internally
 """
+import math
 import numpy as np
 import torch
 import pytest
@@ -13,6 +14,7 @@ from nitorch.tools.registration.losses.prod import (
     prod, normprod, squeezed_prod)
 from nitorch.tools.registration.losses.edt import (
     edt, distance_map, grid_variance, EDTLoss)
+from nitorch.tools.registration.losses.mse import gamma_nlp
 
 dt = torch.double
 
@@ -73,19 +75,19 @@ def test_normprod_perfect_fit_is_finite():
     assert out[0] == 0
 
 
-@pytest.mark.parametrize('sigma', [None, 1.5])
-def test_edt_derivatives(sigma):
+@pytest.mark.parametrize('nu', [None, 1])
+def test_edt_derivatives(nu):
     labels, _ = random_images(2, seed=1)
     labels = (labels > 0.7).to(dt)
     _, dist = random_images(2, seed=2)
     moving, fixed = dist, labels
     mask = torch.rand([1, *labels.shape[1:]], dtype=dt)
-    _, g, h = edt(moving, fixed, dim=3, sigma=sigma, mask=mask)
+    _, g, h = edt(moving, fixed, dim=3, nu=nu, mask=mask)
     ga, ha = autograd_derivatives(edt, moving, fixed, dim=3,
-                                  sigma=sigma, mask=mask)
+                                  nu=nu, mask=mask)
     assert torch.allclose(g, ga)
     assert (h >= 0).all()
-    if sigma is None:
+    if nu is None:
         assert torch.allclose(h, ha)    # quadratic: GN is exact
 
 
@@ -101,33 +103,39 @@ def test_edt_does_not_reward_shrinking():
     assert prod(empty, distance_map(fix, dim=3), dim=3,
                 grad=False, hess=False) == 0
     ll = edt(distance_map(mov, dim=3), fix, dim=3, grad=False, hess=False)
-    assert torch.allclose(ll, torch.as_tensor(0.5 * 3. ** 2, dtype=dt))
+    # half-normal NLL with lam = 1: d^2/2 + log(pi/2)/2
+    ref = 0.5 * 3. ** 2 + 0.5 * math.log(math.pi / 2)
+    assert torch.allclose(ll, torch.as_tensor(ref, dtype=dt))
 
 
-@pytest.mark.parametrize('sigma', [None, 1.5])
-def test_edt_weight(sigma):
+@pytest.mark.parametrize('nu', [None, 1])
+def test_edt_weight(nu):
     labels, _ = random_images(2, seed=1)
     labels = (labels > 0.7).to(dt)
     _, dist = random_images(2, seed=2)
     moving, fixed = dist, labels
-    # fixed weight: scales loss and derivatives
-    out1 = edt(moving, fixed, dim=3, sigma=sigma)
-    out3 = edt(moving, fixed, dim=3, sigma=sigma, lam=3)
-    for a, b in zip(out1, out3):
-        assert torch.allclose(3 * a, b)
+    # gaussian, fixed weight: derivatives scale with lam
+    if nu is None:
+        out1 = edt(moving, fixed, dim=3)
+        out3 = edt(moving, fixed, dim=3, lam=3)
+        for a, b in zip(out1[1:], out3[1:]):
+            assert torch.allclose(3 * a, b)
     # automatic weight: MAP precision per channel, held fixed in the
-    # derivatives, plus -log(lam)/2 (averaged over the labels)
+    # derivatives, plus the log-prior
     s0, nu0 = 0.1, 4
-    irls = 1 if sigma is None else 1 / (1 + dist.square() / sigma ** 2)
-    nvox = labels.sum([1, 2, 3])
-    ssq = (labels * irls * dist.square()).sum([1, 2, 3])
-    lam = (nu0 + nvox) / (ssq + nu0 * s0)
-    ll, g, h = edt(moving, fixed, dim=3, sigma=sigma, lam=None,
+    ll, g, h = edt(moving, fixed, dim=3, nu=nu, lam=None,
                    prior_variance=s0, prior_dof=nu0)
-    llf, gf, hf = edt(moving, fixed, dim=3, sigma=sigma, lam=lam)
-    lll = -0.5 * (nvox * lam.log()).sum() / nvox.sum()
-    assert torch.allclose(ll, llf + lll)
-    assert torch.allclose(g, gf) and torch.allclose(h, hf)
+    nvox = labels.sum([1, 2, 3])
+    if nu is None:
+        ssq = (labels * dist.square()).sum([1, 2, 3])
+        lam = (nu0 + nvox) / (ssq + nu0 * s0)
+    else:
+        lam = None  # IRLS fixed point: see test_registration_map_objective
+    if lam is not None:
+        llf, gf, hf = edt(moving, fixed, dim=3, lam=lam)
+        nlp = gamma_nlp(lam, 1, nu0, s0).sum() / nvox.sum()
+        assert torch.allclose(ll, llf + nlp)
+        assert torch.allclose(g, gf) and torch.allclose(h, hf)
     # perfect fit: finite precision (= prior)
     moving = 1 - labels
     ll = edt(moving, fixed, dim=3, lam=None, prior_variance=s0,
@@ -197,7 +205,7 @@ def test_cli_edt_images_by_role(tmp_path):
     fwd, bwd = sims[0]                          # symmetric
     assert not fwd.backward and bwd.backward
     loss = fwd.loss
-    assert isinstance(loss, L.EDTLoss) and loss.sigma == 2
+    assert isinstance(loss, L.EDTLoss) and loss.nu == 1
     assert loss.lam is None                     # auto by default
     assert loss.prior_variance == pytest.approx(0.25)   # 1 mm voxels
     for sim, (labfile, distfile) in ((fwd, ('fix', 'mov')),
