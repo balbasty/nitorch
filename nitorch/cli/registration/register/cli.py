@@ -10,13 +10,15 @@ from nitorch.tools.registration.pairwise_preproc import (
     map_image, load_image, preproc_image
 )
 from nitorch.tools.registration.pairwise_postproc import (
-    warp_images
+    warp_images, warp_point_files
 )
+from nitorch.tools.registration.pairwise_points import PointSimilarity
+from nitorch.tools.registration.losses.points import point_spacing
 from nitorch.tools.registration.pairwise_pyramid import (
     pyramid_levels, concurrent_pyramid, sequential_pyramid
 )
 from nitorch.tools.registration.pairwise_makeobj import (
-    make_image, make_loss,
+    make_image, make_loss, make_point_loss, make_points,
     make_affine, make_affine_2d, make_affine_optim,
     make_nonlin, make_nonlin_2d, make_nonlin_optim
 )
@@ -64,6 +66,9 @@ def _cli(args):
     if options.help:
         print(help[options.help])
         return
+    # `@loss` and `@points` are optional groups (but one is required)
+    options.loss = [x for x in (options.loss or []) if x is not None]
+    options.points = [x for x in (options.points or []) if x is not None]
 
     if options.verbose > 3:
         print(options)
@@ -97,6 +102,18 @@ def check_options(options):
                          f'registered as single-slice volumes; use -2d in '
                          f'@affine/@nonlin for in-plane transforms.')
     filekeys = dict(dir='', base='', ext='')
+    options.loss = [x for x in (options.loss or []) if x is not None]
+    options.points = [x for x in (getattr(options, 'points', None) or [])
+                      if x is not None]
+    if not options.loss and not options.points:
+        raise ParseError('At least one @loss or @points is required')
+    for loss in options.loss:
+        loss.space = _term_space(loss, '@loss ' + loss.name)
+    for term in options.points:
+        term.space = _term_space(term, '@points ' + term.name)
+        for side in ('fix', 'mov'):
+            _check_template(getattr(term, side).output,
+                            f'@points @@{side} -o/--output', **filekeys)
     for loss in options.loss:
         if loss.name == 'sqz' and getattr(loss, 'weight', None) == 'auto':
             raise ParseError('@loss sqz -w/--weight: `auto` is not '
@@ -127,6 +144,104 @@ def check_options(options):
                         dir='', name='')
 
 
+def _term_space(term, what='@loss'):
+    """Space of a @loss/@points term: --space, or `both` with -s"""
+    space = getattr(term, 'space', None)
+    if getattr(term, 'symmetric', False):
+        if space not in (None, 'both'):
+            raise ParseError(f'{what}: -s/--symmetric (= --space both) '
+                             f'conflicts with --space {space}')
+        space = 'both'
+    return space or 'fixed'
+
+
+def _initial_affine(affine):
+    """Forward (fixed-to-moving) world affine of an affine model's
+    initial parameters (identity if none)"""
+    if not affine or affine.parameters() is None:
+        return torch.eye(4, dtype=torch.double)
+    aff = affine.exp(recompute=True).double().cpu()
+    if affine.position[0] == 's':
+        aff = aff.matmul(aff)
+    return aff
+
+
+def _nonlin_inputs(options, image_dict, point_dict, affine):
+    """Images and point sets that define the mean space of @nonlin
+
+    Images only, unless there is no image or point clouds are selected
+    by name (`@nonlin --fov`). Moving clouds are mapped to fixed space
+    by the initial affine; the spacing of each cloud (its voxel size)
+    is clamped by `@pyramid --min-vx/--max-vx`.
+    """
+    fov = getattr(options.nonlin, 'fov', None) or []
+    if fov:
+        unknown = [k for k in fov if k not in image_dict and k not in point_dict]
+        if unknown:
+            raise ValueError(f'@nonlin --fov: unknown input names {unknown} '
+                             f'(available: {list(image_dict)} '
+                             f'{list(point_dict)})')
+        images = [image_dict[k] for k in fov if k in image_dict]
+        clouds = [point_dict[k] for k in fov if k in point_dict]
+    elif image_dict:
+        images, clouds = list(image_dict.values()), []
+    else:
+        images, clouds = [], list(point_dict.values())
+    if not clouds:
+        return images
+    iaff = torch.linalg.inv(_initial_affine(affine))
+    min_vx = getattr(options.pyramid, 'min_vx', None)
+    max_vx = getattr(options.pyramid, 'max_vx', None)
+    pointsets = []
+    for ps, role in clouds:
+        h = point_spacing(ps.dat)
+        if min_vx:
+            h = max(h, min_vx)
+        if max_vx:
+            h = min(h, max_vx)
+        if role == 'mov':
+            ps = ps.transform(iaff)
+        else:
+            ps = ps.to()
+        ps.spacing = h
+        pointsets.append(ps)
+    return images + pointsets
+
+
+def _point_levels(options, image_levels, point_terms, nonlin):
+    """Add the point terms to the (image) pyramid levels
+
+    Returns the levels (sequential pyramid) or the loss (concurrent)."""
+    concurrent = options.pyramid.concurrent
+    if not point_terms:
+        return image_levels
+    if image_levels:
+        nb_levels = 1 if concurrent else len(image_levels)
+    elif nonlin and not concurrent:
+        # pure points: the @pyramid levels applied to the lattice
+        vx = nonlin.voxel_size.tolist()
+        nb_levels = len(pyramid_levels([vx], [list(nonlin.shape)],
+                                       **options.pyramid)[0])
+    else:
+        nb_levels = 1
+    levels = []
+    for i in range(nb_levels):
+        level = []
+        for term, factors in point_terms:
+            k = min(i, len(factors) - 1)
+            level.append(term.copy_level() * (factors[k] / factors[-1]))
+        levels.append(level)
+    if concurrent:
+        terms = [term for term, _ in point_terms]
+        if image_levels:
+            return objects.SumSimilarity.sum([image_levels, *terms])
+        return objects.SumSimilarity.sum(terms)
+    if not image_levels:
+        return [objects.SumSimilarity.sum(level) for level in levels]
+    return [objects.SumSimilarity.sum([image_level, *level])
+            for image_level, level in zip(image_levels, levels)]
+
+
 def _main(options):
     device = setup_device(*options.device)
     dim = options.dim or 3  # only 3 is supported (see `check_options`)
@@ -134,25 +249,34 @@ def _main(options):
     if options.odir:
         os.makedirs(options.odir, exist_ok=True)
 
+    options.points = getattr(options, 'points', None) or []
+
     # ------------------------------------------------------------------
     #                       COMPUTE PYRAMID
     # ------------------------------------------------------------------
-    vxs, shapes = get_spaces([file.files[0] for loss in options.loss
-                              for file in (loss.fix, loss.mov)])
-    pyramids = pyramid_levels(vxs, shapes, **options.pyramid)
-
-    # refold as loss/image/level
-    pyramids0 = list(pyramids)
+    # (image files only: point clouds are not downsampled)
     pyramid_per_loss = []
-    for _ in options.loss:
-        pyramid_per_image = {'fix': pyramids0[0], 'mov': pyramids0[1]}
-        pyramid_per_loss.append(pyramid_per_image)
-        pyramids0 = pyramids0[2:]
+    if options.loss:
+        vxs, shapes = get_spaces([file.files[0] for loss in options.loss
+                                  for file in (loss.fix, loss.mov)])
+        pyramids = pyramid_levels(vxs, shapes, **options.pyramid)
+
+        # refold as loss/image/level
+        pyramids0 = list(pyramids)
+        for _ in options.loss:
+            pyramid_per_image = {'fix': pyramids0[0], 'mov': pyramids0[1]}
+            pyramid_per_loss.append(pyramid_per_image)
+            pyramids0 = pyramids0[2:]
 
     # ------------------------------------------------------------------
     #                       BUILD LOSSES
     # ------------------------------------------------------------------
-    losses, image_dict = build_losses(options, pyramid_per_loss, device)
+    if options.loss:
+        losses, image_dict = build_losses(options, pyramid_per_loss, device)
+    else:
+        losses, image_dict = [], {}
+    point_terms, point_dict = build_points(options, device)
+    first_image = _first_fixed_image(losses, options.pyramid.concurrent)
 
     # ------------------------------------------------------------------
     #                           BUILD AFFINE
@@ -174,12 +298,22 @@ def _main(options):
                     for loss in loss_sum:
                         fix = getattr(loss.fixed, get_center)()
                         mov = getattr(loss.moving, get_center)()
+                        if loss.backward:
+                            # the images swap roles in the inverse term
+                            fix, mov = mov, fix
                         wgt = 0.5 * (
                             torch.Size(loss.fixed.shape).numel() +
                             torch.Size(loss.moving.shape).numel()
                         )
-                        num += (mov - fix) * wgt
+                        num += (mov - fix).cpu().double() * wgt
                         den += wgt
+                for term, _ in point_terms:
+                    # (PointSimilarity keeps the original roles)
+                    fix = getattr(term.fixed, get_center)()
+                    mov = getattr(term.moving, get_center)()
+                    wgt = 0.5 * (len(term.fixed) + len(term.moving))
+                    num += (mov - fix).cpu().double() * wgt
+                    den += wgt
                 shift = num / den
                 affine_init = torch.eye(4)
                 affine_init[:-1, -1] = shift
@@ -204,10 +338,9 @@ def _main(options):
 
         # build affine object
         if options.affine.is2d is not False:
-            if isinstance(losses[0], objects.SumSimilarity):
-                affine0 = losses[0][0].fixed.affine
-            else:
-                affine0 = losses[0].fixed.affine
+            if first_image is None:
+                raise ValueError('@affine -2d requires an image term')
+            affine0 = first_image.affine
             affine = make_affine_2d(options.affine.is2d, affine0,
                                     options.affine.name, options.affine.position,
                                     penalty=affine_penalty, init=affine_init,
@@ -220,7 +353,6 @@ def _main(options):
     # ------------------------------------------------------------------
     #                           BUILD DENSE
     # ------------------------------------------------------------------
-    images = [image_dict[key] for key in (getattr(options.nonlin, 'fov', None) or image_dict)]
     nonlin = None
     if options.nonlin:
         options.nonlin.penalty = dict(
@@ -233,11 +365,11 @@ def _main(options):
         if 'exact' in nonlin_options:
             # `@nonlin shoot --exact` -> `ShootModel(fast=False)`
             nonlin_options['fast'] = not nonlin_options.pop('exact')
+        images = _nonlin_inputs(options, image_dict, point_dict, affine)
         if options.nonlin.is2d is not False:
-            if isinstance(losses[0], objects.SumSimilarity):
-                affine0 = losses[0][0].fixed.affine
-            else:
-                affine0 = losses[0].fixed.affine
+            if first_image is None:
+                raise ValueError('@nonlin -2d requires an image term')
+            affine0 = first_image.affine
             nonlin = make_nonlin_2d(options.nonlin.is2d, affine0,
                                     images, options.nonlin.name, **nonlin_options)
         else:
@@ -245,6 +377,9 @@ def _main(options):
 
     if not affine and not nonlin:
         raise ValueError('At least one of @affine or @nonlin must be used.')
+
+    # point terms at each level of the pyramid
+    losses = _point_levels(options, losses, point_terms, nonlin)
 
     # ------------------------------------------------------------------
     #                           BUILD OPTIM
@@ -319,7 +454,9 @@ def _main(options):
     # ------------------------------------------------------------------
     #                           WRITE RESULTS
     # ------------------------------------------------------------------
-    odir = options.odir or py.fileparts(options.loss[0].fix.files[0])[0] or '.'
+    first_file = (options.loss[0].fix.files[0] if options.loss else
+                  options.points[0].fix.files[0])
+    odir = options.odir or py.fileparts(first_file)[0] or '.'
 
     if affine:
         if options.affine.output:
@@ -393,6 +530,10 @@ def _main(options):
         warp_images(loss.fix, loss.mov, affine=affine, nonlin=nonlin,
                     dim=dim, device=device, odir=options.odir,
                     verbose=options.verbose)
+    for term in options.points:
+        warp_point_files(term.fix, term.mov, affine=affine, nonlin=nonlin,
+                         device=device, odir=options.odir,
+                         verbose=options.verbose)
 
 
 def setup_device(device='cpu', ndevice=0):
@@ -487,6 +628,11 @@ def build_losses(options, pyramids, device):
         if not lossobj:
             # not a proper loss
             continue
+        # fixed space: the moving image is warped (forward term);
+        # moving space: the fixed image is warped (backward term)
+        space = _term_space(loss)
+        fwd, bwd = space in ('fixed', 'both'), space in ('moving', 'both')
+        _warn_modulation(loss, fwd, bwd)
         if not loss.fix.rescale[-1]:
             loss.fix.rescale = (0, 0)
         if not loss.mov.rescale[-1]:
@@ -524,28 +670,32 @@ def build_losses(options, pyramids, device):
         fix = preproc_image(loss.fix.files, **include(loss.fix, loadkeys), dim=dim, device=device)
         mov = preproc_image(loss.mov.files, **include(loss.mov, loadkeys), dim=dim, device=device)
         if loss.name == 'edt':
-            # forward: fixed labels vs warped moving distance map.
-            # backward (symmetric): moving labels vs warped fixed
-            # distance map.
-            sym = loss.symmetric
+            # forward (fixed space): fixed labels vs warped moving
+            # distance map. backward (moving space): moving labels vs
+            # warped fixed distance map.
             fix_lab, fix_dist = _edt_images(
                 *fix, loss.fix.files, label=loss.fix.label, edt=loss.fix.edt,
-                labels=True, distances=sym)
+                labels=fwd, distances=bwd)
             mov_lab, mov_dist = _edt_images(
                 *mov, loss.mov.files, label=loss.mov.label, edt=loss.mov.edt,
-                labels=sym, distances=True)
+                labels=bwd, distances=fwd)
             # prior on the (automatic) precision: residual expected at
             # perfect alignment, given the static image's voxel grid
             lossobj.prior_variance = _edt_prior_variance(fix[2])
             bwd_prior_variance = _edt_prior_variance(mov[2])
-            fix = make_image(*fix_lab, **include(loss.fix, imagekeys))
-            mov = make_image(*mov_dist, **include(loss.mov, imagekeys),
-                             modulation=_modulation(loss.mov, distance=True))
-            if sym:
+            fix = mov = None
+            if fwd:
+                fix = make_image(*fix_lab, **include(loss.fix, imagekeys))
+                mov = make_image(*mov_dist, **include(loss.mov, imagekeys),
+                                 modulation=_modulation(loss.mov,
+                                                        distance=True))
+            if bwd:
                 bwd_fix = make_image(*mov_lab, **include(loss.mov, imagekeys))
                 bwd_mov = make_image(*fix_dist, **include(loss.fix, imagekeys),
                                      modulation=_modulation(loss.fix,
                                                             distance=True))
+                if not fwd:
+                    fix, mov = bwd_mov, bwd_fix
             del fix_lab, fix_dist, mov_lab, mov_dist
         else:
             fix = make_image(*fix, **include(loss.fix, imagekeys),
@@ -558,13 +708,14 @@ def build_losses(options, pyramids, device):
 
         # Forward loss
         loss.factor = py.ensure_list(loss.factor, len(pyramid))[::-1]
-        factor = loss.factor[-1] / (2 if loss.symmetric else 1)
-        sumloss = sumloss + factor * objects.Similarity(lossobj, mov, fix)
-        owners.append(n)
+        factor = loss.factor[-1] / (2 if fwd and bwd else 1)
+        if fwd:
+            sumloss = sumloss + factor * objects.Similarity(lossobj, mov, fix)
+            owners.append(n)
 
         # Backward loss: the fixed image is warped to the moving image
         # with the inverse transform (the images swap roles)
-        if loss.symmetric:
+        if bwd:
             lossobj = make_loss(loss.name, **include(loss, losskeys))
             if loss.name == 'edt':
                 lossobj.prior_variance = bwd_prior_variance
@@ -620,6 +771,69 @@ def build_losses(options, pyramids, device):
         loss_list = new_list
 
     return loss_list, image_dict
+
+
+def _warn_modulation(loss, fwd, bwd):
+    """Jacobian modulation applies to the image that is warped: the
+    moving image in fixed space, the fixed image in moving space."""
+    for side, used, space in (('fix', bwd, 'fixed'), ('mov', fwd, 'moving')):
+        kind = getattr(getattr(loss, side), 'modulate', None)
+        if kind not in (None, 'none') and not used:
+            warnings.warn(f'@loss {loss.name} @@{side} --modulate {kind} is '
+                          f'unused: the {"fixed" if side == "fix" else "moving"}'
+                          f' image is not warped in {space} space.')
+
+
+def build_points(options, device):
+    """Build the point terms (`@points`)
+
+    Returns
+    -------
+    terms : list[(PointSimilarity, list[float])]
+        Point terms and their factors (one per level, coarse to fine)
+    clouds : dict[str, (PointSet, {'fix', 'mov'})]
+        Point sets, by name (`--name`, else first file name), for
+        `@nonlin --fov`.
+    """
+    terms, all_clouds = [], {}
+    for term in getattr(options, 'points', None) or []:
+        clouds_ = {}
+        for side in ('fix', 'mov'):
+            opt = getattr(term, side)
+            ps = make_points(opt.files, affine=opt.affine, mask=opt.mask,
+                             label=opt.label, name=opt.name, device=device)
+            clouds_[side] = ps
+            key = opt.name or opt.files[0]
+            all_clouds.setdefault(key, (ps, side))
+        lossopt = dict(weight=getattr(term, 'weight', None),
+                       sigma=getattr(term, 'sigma', None),
+                       outliers=getattr(term, 'outliers', None),
+                       truncate=getattr(term, 'truncate', False),
+                       prior_variance=getattr(term, 'prior_variance', None),
+                       match=getattr(term, 'match', 'static'),
+                       rho=getattr(term, 'rho', None))
+        space = _term_space(term, '@points ' + term.name)
+        spaces = ['fixed', 'moving'] if space == 'both' else [space]
+        factors = py.ensure_list(term.factor)[::-1]
+        for sp in spaces:
+            sim = PointSimilarity(
+                make_point_loss(term.name, **lossopt),
+                clouds_['mov'], clouds_['fix'], factor=1., space=sp,
+                shared_noise=getattr(term, 'shared_noise', False),
+                spacing=getattr(term, 'spacing', 'nn'))
+            sim = sim * (factors[-1] / len(spaces))
+            terms.append((sim, factors))
+    return terms, all_clouds
+
+
+def _first_fixed_image(losses, concurrent=False):
+    """Fixed image of the first image term (of the coarsest level)"""
+    if not losses:
+        return None
+    level = losses if concurrent else losses[0]
+    for term in level:
+        return term.fixed
+    return None
 
 
 def include(dict_like, keys):
