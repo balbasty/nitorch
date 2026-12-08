@@ -416,6 +416,10 @@ class PointSimilarity(BaseSimilarity):
         new.loss = _PointLosses(term.loss for term in new._terms)
         return new
 
+    def __deepcopy__(self, memo):
+        # deep copies (e.g., of a pyramid level) share the point sets
+        return self.copy_level()
+
     def get_state(self):
         return self.loss.get_state()
 
