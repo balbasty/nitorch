@@ -5,6 +5,7 @@ from .pairwise_impl import PairwiseRegister
 from .pairwise_makeobj import make_affine, make_affine_optim, make_nonlin, make_nonlin_optim
 from .optim import InterleavedOptimIterator, Optim
 from . import objects
+from .pairwise_points import PointSimilarity
 from nitorch.core.py import make_list
 from functools import partial
 import torch
@@ -101,6 +102,11 @@ def run(
         affine = make_affine(affine)
     if not isinstance(nonlin, objects.NonLinModel) and nonlin:
         images = list(last_level.images())
+        if not images:
+            # points only: mean space of the point sets
+            for term in objects.SumSimilarity([last_level]):
+                if isinstance(term, PointSimilarity):
+                    images += [term.fixed, term.moving]
         nonlin = make_nonlin(images, nonlin)
 
     # --- prepare optimizers if not provided ---
@@ -340,6 +346,8 @@ def run_pyramid(
         torch.cuda.empty_cache()
         register.fit()
         figure = register.figure
+        if losses:
+            _carry_point_states(loss_level, losses[0])
 
         if n_level:
             n_level -= 1
@@ -359,6 +367,21 @@ def run_pyramid(
         _set_reg_factor(nonlin, factor0)
 
     return affine, nonlin, figure
+
+
+def _carry_point_states(src, dst):
+    """Copy the state (noise parameters) of the point terms of a pyramid
+    level into the same terms of the next level (their data are the
+    same at all levels)."""
+    def point_terms(level):
+        if isinstance(level, PointSimilarity):
+            return [level]
+        if isinstance(level, (objects.SumSimilarity, list, tuple)):
+            return [term for term in level
+                    if isinstance(term, PointSimilarity)]
+        return []
+    for src_term, dst_term in zip(point_terms(src), point_terms(dst)):
+        dst_term.set_state(src_term.get_state())
 
 
 def _voxel_size_ratio(vx, vx0, shape0):

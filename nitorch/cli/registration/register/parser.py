@@ -7,6 +7,7 @@ help1 = r"""[nitorch] register
 usage:
     nitorch register [options]
                      @loss [NAME] [FACTOR] @@fix *FILE @@mov *FILE ...
+                     @points [NAME] [FACTOR] @@fix *FILE @@mov *FILE ...
                      @affine [NAME] [FACTOR] @@optim [NAME] ...
                      @nonlin [NAME] [FACTOR] @@optim [NAME] ...
                      @optim [NAME] ...
@@ -24,6 +25,7 @@ help2 = r"""[nitorch] register
 usage:
     nitorch register [options]
                      @loss    [NAME] [FACTOR] @@fix *FILE @@mov *FILE ...
+                     @points  [NAME] [FACTOR] @@fix *FILE @@mov *FILE ...
                      @affine  [NAME] [FACTOR] @@optim [NAME] ...
                      @nonlin  [NAME] [FACTOR] @@optim [NAME] ...
                      @optim   [NAME] ...
@@ -46,6 +48,15 @@ usage:
         ndot                            Normalized dot product
         sqz, squeezed                   Squeezed product (can be weighted)
         edt                             Distance-map loss between sparse labels (e.g., vessels)
+
+@points options:
+    NAME can take values:
+        mse                             Paired points (landmarks): Gaussian
+        robust                          Paired points: robust (--rho)
+        student, cauchy, laplace, tukey Paired points: robust
+       [chamfer]                        Unpaired points: closest point
+        gmm, cpd                        Unpaired points: Gaussian mixture (CPD)
+        kc                              Unpaired points: kernel correlation
 
 @affine options:
     NAME can take values:
@@ -94,6 +105,9 @@ usage:
                     @loss [NAME] [FACTOR] ...
                         @@fix *FILE [-o *FILE] [-r *FILE] [-p *LVL] ...
                         @@mov *FILE [-o *FILE] [-r *FILE] [-p *LVL] ...
+                    @points [NAME] [FACTOR] ...
+                        @@fix *FILE [-o [FILE]] [-a *FILE] [-m KEY] [-l [KEY]] ...
+                        @@mov *FILE [-o [FILE]] [-a *FILE] [-m KEY] [-l [KEY]] ...
                     @affine [NAME] [FACTOR] [-i *FILE] ...
                         @@optim [NAME] ...
                     @nonlin [NAME] [FACTOR] [-i *FILE] ...
@@ -156,8 +170,14 @@ usage:
                                             prior variance of sum(vx^2)/12 (voxel quantization)
     FACTOR must be a scalar value [1]
     Common options:
-        -s, --symmetric                 Make loss symmetric [False]
+            --space SPACE               Space in which the loss is evaluated: [fixed], moving, both
+                                        fixed: the moving image is warped to the fixed image;
+                                        moving: the fixed image is warped (with the inverse
+                                        transform) to the moving image; both: mean of the two.
+        -s, --symmetric                 Make loss symmetric (= --space both) [False]
         -z, --slicewise [AXIS=-1]       Make loss slice-wise [False]
+    Jacobian modulation (--modulate) applies to the image that is warped:
+    @@mov in fixed space, @@fix in moving space.
 
 @@fix/mov options:
     *FILES must be one or several filenames, which will be concatenated
@@ -190,6 +210,62 @@ usage:
         --no-missing                No value should be considered missing
         --mind  [FWHM=1 [RADIUS=2]] Compute MIND features
     -c, --channels *C               Channels to load. Can be a range start:stop:step [:]
+
+@points options:
+    Point clouds (or landmarks), in world (RAS, mm) coordinates, read from
+    text (.txt, .csv, .tsv, .xyz), NIfTI or GIFTI point sets. Several files are
+    concatenated, with the file index as label. Terms are evaluated in fixed
+    space by default: the moving points are warped by the inverse transform
+    (moving space: the fixed points are warped by the forward transform).
+    Unless fixed with -w/--sigma, the noise parameters are estimated (MAP), with
+    a prior variance D h^2/12 from the spacing h of the points (unpaired losses)
+    or 1 mm^2 (paired losses). Labelled points are only matched within their
+    label, with one noise model per label (or --shared-noise).
+    NAME can take values (with specific sub-options):
+        mse                             Paired points (landmarks): Gaussian NLL
+            -w, --weight VAL|auto           Precision (1/mm^2) [auto]
+        robust                          Paired points: robust NLL (IRLS)
+            -w, --weight VAL|auto           Precision (1/mm^2) [auto]
+                --rho NAME                  Penalty: [student], cauchy, laplace, tukey
+        student, cauchy, laplace, tukey Paired points: robust NLL with this penalty
+            -w, --weight VAL|auto           Precision (1/mm^2) [auto]
+       [chamfer]                        Unpaired points: closest-point NLL
+            -w, --weight VAL|auto           Precision of the distances (1/mm^2) [auto]
+                --truncate                  Mixture with uniform outliers [false]
+                --outliers W                Fixed outlier fraction (implies --truncate) [auto]
+                --match SIDE                Nearest-neighbour direction: [static], warped, both
+                                            static: from each static point to the warped cloud
+                                            warped: from each warped point to the static cloud
+                --spacing METHOD            Point spacing (prior variance): [nn], bbox
+                                            (bbox overestimates the spacing of curves and
+                                            surfaces, whose points do not fill their box)
+        gmm, cpd                        Unpaired points: Gaussian mixture NLL (CPD)
+                --sigma VAL                 Width of the Gaussians (mm) [auto: EM]
+                --outliers W                Weight of the uniform component [auto: EM]
+                --match SIDE                static: the static points are samples of the
+                                            mixture centred on the warped points [static],
+                                            warped, both
+                --spacing METHOD            Point spacing (prior variance): [nn], bbox
+        kc                              Unpaired points: kernel correlation (GMM-L2, not a likelihood)
+                --sigma VAL                 Width of the Gaussians (mm) [1]
+            -w, --weight VAL                Weight of the loss [1]
+    FACTOR must be a scalar value [1]
+    Common options:
+            --space SPACE               Space in which the term is evaluated: [fixed], moving, both
+        -s, --symmetric                 Same as --space both [False]
+            --prior-variance VAL        Prior variance of the residuals, in mm^2
+                                        [paired: 1, unpaired: from the point spacing] (not kc)
+            --shared-noise              One noise model for all labels [false] (not kc)
+
+@@fix/mov options (@points):
+    *FILES must be one or several point-cloud files, which are concatenated.
+    -o, --output [PATH]             Path to the points warped to the other space:
+                                    [False], True={base}.moved{ext}
+    -a, --affine *PATH              Path to one or more affine transforms to apply
+    -m, --mask KEY                  Scalar column of non-negative point weights [none]
+    -l, --label [KEY]               Scalar column of integer labels [none]
+                                    (without KEY: the only scalar column, or "label")
+        --name NAME                 A name to use with `@nonlin --fov`
 
 @affine options:
     NAME can take values:
@@ -235,7 +311,11 @@ usage:
         -b, --bending                   Penalty on bending energy (2nd) [0.2]
         -l, --lame                      Penalty on linear elastic energy [0.05, 0.2]
         -v, --voxel-size VAL [UNIT]     Voxel size and unit [100 %]
-        -f, --fov *NAMES                Name of inputs used to compute mean space [all]
+        -f, --fov *NAMES                Name of inputs used to compute mean space [all images]
+                                        Point clouds are used only if named here (@points
+                                        @@fix/@@mov --name), or if there is no image.
+                                        A cloud counts as a RAS-aligned image whose voxel
+                                        size is its point spacing.
         -p, --pad VAL [UNIT]            Pad field of view by some amount [0 %]
         -2d [AXIS=2]                    Force transform to be 2d about AXIS
         --inversion {default,push,newton}
@@ -476,6 +556,12 @@ class _LossGroup(cli.NamedGroup):
                 # (e.g. `@loss foo`): report it as an invalid loss name
                 raise self.switch._invalid_value(args[0])
             self._stray(results.name, options, before, args)
+        if (args and args[0] not in stops and args[0] not in options.tags
+                and args[0] not in self.groups.tags):
+            # an option of another loss (e.g. `@points mse --match`)
+            raise cli.ParseError(f'{self.tags[0]} {results.name}: option '
+                                 f'{args[0]} is not available for this '
+                                 f'loss')
         results.merge(self.groups.parse(args, all_stops))
         return results
 
@@ -501,10 +587,16 @@ class _LossGroup(cli.NamedGroup):
         raise cli.ParseError(msg)
 
 
-loss = _LossGroup('loss', loss_choices, '@loss', n='+',
-                      help='A loss between two images')
+loss = _LossGroup('loss', loss_choices, '@loss', n='*', make_default=False,
+                  help='A loss between two images')
 loss.add_positional('factor', nargs='*', default=[1.], convert=float,
                     help='Weight it this component in the global loss')
+space_option = cli.Option('space', '--space', nargs=1, default=None,
+                          validation=cli.Validations.choice(
+                              ['fixed', 'moving', 'both']),
+                          help='Space in which the term is evaluated '
+                               '[fixed]')
+loss.add_option(space_option)
 loss.add_option('symmetric', ('-s', '--symmetric'), nargs=0, default=False,
                 help='Make the loss symmetric')
 loss.add_option('slicewise', ('-z', '--slicewise'), nargs='?', default=False,
@@ -639,6 +731,102 @@ mov = cli.Group('mov', '@@mov', n=1)
 mov.copy_from(file)
 loss.add_group(fix)
 loss.add_group(mov)
+
+# ----------------------------------------------------------------------
+#   @points group: its own namespace of names, options and files
+# ----------------------------------------------------------------------
+points_aliases = {'cpd': 'gmm'}
+points_names = ['mse', 'robust', 'student', 'cauchy', 'laplace', 'tukey',
+                'chamfer', 'gmm', 'kc']
+points_choices = cli.Positional(
+    'name', nargs='?', default='chamfer',
+    validation=cli.Validations.choice(points_names),
+    convert=lambda x: points_aliases.get(x, x),
+    help='Name of the point loss')
+points = _LossGroup('points', points_choices, '@points', n='*',
+                    make_default=False,
+                    help='A loss between two point clouds')
+points.add_positional('factor', nargs='*', default=[1.], convert=float,
+                      help='Weight it this component in the global loss')
+points.add_option(space_option)
+points.add_option('symmetric', ('-s', '--symmetric'), nargs=0, default=False,
+                  help='Same as --space both')
+_paired = ['mse', 'robust', 'student', 'cauchy', 'laplace', 'tukey']
+_unpaired = ['chamfer', 'gmm']
+for _name in _paired + ['chamfer']:
+    points.add_suboption(_name, weight_option)
+for _name in _paired + _unpaired:
+    points.add_suboption(_name, 'prior_variance', '--prior-variance',
+                         nargs=1, default=None, convert=float,
+                         help='Prior variance of the residuals (mm^2)')
+    points.add_suboption(_name, 'shared_noise', '--shared-noise', nargs=0,
+                         default=False, action=cli.Actions.store_true,
+                         help='One noise model shared by all labels')
+for _name in _unpaired:
+    points.add_suboption(_name, 'match', '--match', nargs=1,
+                         default='static',
+                         validation=cli.Validations.choice(
+                             ['static', 'warped', 'both']),
+                         help='Nearest-neighbour direction')
+    points.add_suboption(_name, 'outliers', '--outliers', nargs=1,
+                         default=None, convert=float,
+                         help='Fixed outlier fraction')
+    points.add_suboption(_name, 'spacing', '--spacing', nargs=1,
+                         default='nn',
+                         validation=cli.Validations.choice(['nn', 'bbox']),
+                         help='Estimator of the point spacing')
+for _name in ('gmm', 'kc'):
+    points.add_suboption(_name, 'sigma', '--sigma', nargs=1, default=None,
+                         convert=float, help='Width of the Gaussians (mm)')
+points.add_suboption('kc', 'weight', ('-w', '--weight'), nargs=1,
+                     default=None, convert=float, help='Weight of the loss')
+points.add_suboption('chamfer', 'truncate', '--truncate', nargs=0,
+                     default=False, action=cli.Actions.store_true,
+                     help='Mixture with uniform outliers')
+points.add_suboption('robust', 'rho', '--rho', nargs=1, default='student',
+                     validation=cli.Validations.choice(
+                         ['student', 'cauchy', 'laplace', 'tukey']),
+                     help='Robust penalty')
+
+
+class _PointFileGroup(cli.Group):
+    """@@fix/@@mov of @points: reports image-only options (which do not
+    exist for point clouds) instead of reading them as file names."""
+
+    def parse(self, args, stops=tuple()):
+        results = super().parse(args, stops)
+        if args and cli.istag(args[0]) and args[0] not in stops:
+            raise cli.ParseError(
+                f'{self.tags[0]} (@points): option {args[0]} is not '
+                f'available for point clouds (available: '
+                f'{", ".join(self.options.tags)})')
+        return results
+
+
+def _not_a_tag(x):
+    return not cli.istag(x)
+
+
+for _tag in ('fix', 'mov'):
+    _group = _PointFileGroup(_tag, '@@' + _tag, n=1)
+    _group.add_positional('files', nargs='1*', validation=_not_a_tag,
+                          help='File names')
+    _group.add_option('output', ('-o', '--output'), nargs='?',
+                      default=False, convert=path_or_bool(default_moved),
+                      action=cli.Actions.store_value(default_moved),
+                      help='Path to the points warped to the other space')
+    _group.add_option('affine', ('-a', '--affine'), nargs='+', default=[],
+                      help='Path to one or more world-to-world affine '
+                           'transforms to apply')
+    _group.add_option('mask', ('-m', '--mask'), nargs=1, default=None,
+                      help='Scalar column of point weights')
+    _group.add_option('label', ('-l', '--label'), nargs='?', default=False,
+                      action=cli.Actions.store_value(True),
+                      help='Scalar column of integer labels')
+    _group.add_option('name', '--name', nargs=1,
+                      help='A name to use with `@nonlin --fov`')
+    points.add_group(_group)
+
 
 # optim subgroup
 optim_aliases = {'gauss-newton': 'gn',
@@ -907,6 +1095,7 @@ pyr.add_option('reg_modulation', ('-m', '--reg-modulation'), nargs=1, convert=fl
 
 # register groups
 parser.add_group(loss)
+parser.add_group(points)
 parser.add_group(affine)
 parser.add_group(nonlin)
 parser.add_group(joptim)

@@ -306,3 +306,64 @@ def warp_one_image(image, target, shape=None, affine=None, nonlin=None,
     else:
         warped = utils.movedim(warped, 0, -1)
     return warped
+
+
+def warp_point_files(fix, mov, affine=None, nonlin=None, device=None,
+                     odir=None, verbose=True):
+    """Warp and save the point clouds of a point term (`@points`)
+
+    The moving points are mapped to fixed space (inverse transform) and
+    the fixed points to moving space (forward transform), with the same
+    warp as in the registration (`pairwise_points.transform_points`).
+    Each file is written in its own format, with its scalars.
+
+    Parameters
+    ----------
+    fix, mov : dict or Structure with fields
+        files : [list of] str
+            Path to input point clouds
+        output : str or False
+            Path (template) of the output: keys `dir`, `base`, `ext`,
+            `sep`.
+        affine : [sequence of] (D+1, D+1) tensor or str, optional
+            Affine transforms applied to the points before registration.
+    affine : objects.AffineModel, optional
+    nonlin : objects.NonlinModel, optional
+    device : torch.device, optional
+    odir : str, optional
+        Output directory (default: that of the input file)
+    verbose : bool, optional
+    """
+    from .pairwise_points import transform_points
+
+    def get(opt, key, default=None):
+        return (opt.get(key, default) if isinstance(opt, dict)
+                else getattr(opt, key, default))
+
+    if affine and device is not None:
+        affine.to_(device)
+    if nonlin and device is not None:
+        nonlin.to_(device)
+    for opt, inverse in ((mov, True), (fix, False)):
+        output = get(opt, 'output')
+        if not output:
+            continue
+        transforms = []
+        for transform in make_list(get(opt, 'affine') or []):
+            if isinstance(transform, str):
+                transform = io.transforms.map(transform).fdata().squeeze()
+            transforms.append(torch.as_tensor(transform, dtype=torch.double))
+        for fname in make_list(get(opt, 'files')):
+            cloud = io.pointclouds.map(fname)
+            points = cloud.fdata(dtype=torch.double, device=device)
+            for transform in transforms:
+                points = spatial.affine_matvec(
+                    torch.linalg.inv(transform).to(points), points)
+            points = transform_points(points, affine, nonlin, inverse=inverse)
+            idir, base, ext = fileparts(fname)
+            fout = output.format(dir=odir or idir or '.', base=base, ext=ext,
+                                 sep=os.path.sep)
+            cloud.set_fdata(points.detach().double().cpu().numpy())
+            cloud.save(fout)
+            if verbose:
+                print(f'{"Moving" if inverse else "Fixed"} points -> {fout}')
