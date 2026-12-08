@@ -17,6 +17,7 @@ python run.py topcow affine --shard $S 2 --threads 1 \
     --methods edt edt_nomod edt_sym edt_c dice mi cham_skel cpd
 python run.py topcow main --shard $S 2 --threads 1   # cases downloaded late
 # Lung250M-4B, after TopCoW: affine only (all methods), then affine + SVF
-# for edt, cham_skel and cpd
+# for edt, cham_skel and cpd. The SVF step was stopped after one run
+# (20 min, diverged with default regularisation): no CPU time left.
 python run_lung.py affine --shard $S 2 --threads 1
 python run_lung.py main --shard $S 2 --threads 1 --methods edt cham_skel cpd

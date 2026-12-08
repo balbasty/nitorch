@@ -2,7 +2,8 @@
 
     python run_lung.py TASK [--cases ...] [--methods ...] [--shard I N]
         TASK: affine (affine only, all methods, 10 cases)
-              main   (affine + SVF on an 8 mm lattice, 5 cases)
+              main   (affine + SVF on an 8 mm lattice; stopped after one
+                      run: ~20 min per run on 1 CPU thread)
               tune   (regularisation sweep; not run: CPU time)
 
 Fixed = case_XXX_1, moving = case_XXX_2 (see preprocess_lung.py).
@@ -128,13 +129,21 @@ def evaluate(cid, affine, nonlin):
     return out
 
 
-def run(task, methods, cases, shard, factors=None):
+def run(task, methods, cases, shard, factors=None, reverse=False):
     sp = json.load(open(f'{PREP}/split.json'))
     ids = cases.split(',') if cases else (
         sp['tune'] if task == 'tune' else
         sp['test'][:CFG['n_test_affine' if task == 'affine' else 'n_test']])
     sfx = f'_{shard[0]}of{shard[1]}' if shard[1] > 1 else ''
     out = Writer(f'{RES}/lung_{task}{sfx}.csv')
+    # rows done by any shard (re-sharding after a restart)
+    import glob
+    import csv
+
+    def refresh():
+        for f in glob.glob(f'{RES}/lung_{task}_*of*.csv'):
+            with open(f) as fh:
+                out.done |= {r['key'] for r in csv.DictReader(fh)}
     jobs = []
     for cid in ids:
         for m in methods:
@@ -144,9 +153,12 @@ def run(task, methods, cases, shard, factors=None):
             else:
                 jobs.append((cid, m, FACTOR[m]))
     jobs = [j for i, j in enumerate(jobs) if i % shard[1] == shard[0]]
+    if reverse:          # helper process: same shard, from the end
+        jobs = jobs[::-1]
     t0 = time.time()
     for cid, meth, fac in jobs:
         key = f'{cid}|{meth}|{fac}'
+        refresh()
         if key in out.done:
             continue
         meta = json.load(open(f'{PREP}/{cid}/meta.json'))
@@ -184,6 +196,7 @@ if __name__ == '__main__':
     p.add_argument('--factors', nargs='*', type=float)
     p.add_argument('--shard', nargs=2, type=int, default=[0, 1])
     p.add_argument('--threads', type=int, default=2)
+    p.add_argument('--reverse', action='store_true')
     a = p.parse_args()
     C.setup_threads(a.threads)
-    run(a.task, a.methods, a.cases, a.shard, a.factors)
+    run(a.task, a.methods, a.cases, a.shard, a.factors, a.reverse)
