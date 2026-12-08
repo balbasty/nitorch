@@ -40,8 +40,9 @@ that the MAP estimate is
 
 which is `mse.weighted_precision`'s estimate. There is no voxel grid
 here, so `prior_variance` (s0, mm^2) defaults to 1 mm^2; in `nitorch
-register`, it should be set to the fixed image's `grid_variance(vx)`,
-as for `edt`. Outlier fractions have a Beta prior with mode
+register`, the unpaired losses set it from the density of the points,
+`spacing_variance(point_spacing(...)) = D h^2 / 12` (as `edt` uses
+`grid_variance(vx)` of its grid). Outlier fractions have a Beta prior with mode
 `outlier_prior` (default 0.1) and `outlier_dof` pseudo-points (default
 `PRIOR_DOF`): `Beta(1 + n pi0, 1 + n (1 - pi0))`. With n -> 0, it is flat
 (maximum likelihood).
@@ -98,7 +99,7 @@ from .mse import PRIOR_DOF
 from .robust import _tukey_kappa_joint, _tukey_c
 
 __all__ = [
-    'nearest_neighbours', 'point_mse', 'point_robust', 'chamfer', 'gmm',
+    'nearest_neighbours', 'point_spacing', 'spacing_variance', 'point_mse', 'point_robust', 'chamfer', 'gmm',
     'gmm_sigma2_init', 'kernel_correlation',
     'PointLoss', 'PointMSE', 'PointRobust', 'PointMAD', 'PointTukey',
     'PointCauchy', 'PointStudent', 'PointChamfer', 'PointGMM', 'PointKC',
@@ -207,10 +208,12 @@ def _tiny(x):
     return torch.finfo(x.dtype).tiny
 
 
-def _nn_index(src, tgt, chunk_size=None):
+def _nn_index(src, tgt, chunk_size=None, src_labels=None, tgt_labels=None):
     """Index of the nearest target point for each source point (chunked)
 
     src (B, S, D), tgt (B, T, D) -> (B, S) long
+    If labels (S,) and (T,) are given, each source point is matched to
+    the nearest target point *with the same label*.
     """
     B, S, _ = src.shape
     T = tgt.shape[-2]
@@ -220,8 +223,35 @@ def _nn_index(src, tgt, chunk_size=None):
     t2 = tgt.square().sum(-1)
     idx = torch.empty([B, S], dtype=torch.long, device=src.device)
     for i in range(0, S, chunk):
-        idx[:, i:i + chunk] = _sqdist(src[:, i:i + chunk], tgt, t2).argmin(-1)
+        d = _sqdist(src[:, i:i + chunk], tgt, t2)
+        if src_labels is not None:
+            d.masked_fill_(_label_mismatch(src_labels[i:i + chunk],
+                                           tgt_labels), float('inf'))
+        idx[:, i:i + chunk] = d.argmin(-1)
     return idx
+
+
+def _label_mismatch(src_labels, tgt_labels):
+    """(c,), (T,) labels -> (1, c, T) bool mask of different labels"""
+    return (src_labels.unsqueeze(-1) != tgt_labels.unsqueeze(-2)).unsqueeze(0)
+
+
+def _prepare_labels(labels, fixed_labels, N, M, device):
+    """Check (N,) and (M,) labels (shared across batch elements)"""
+    if labels is None and fixed_labels is None:
+        return None, None
+    if labels is None or fixed_labels is None:
+        raise ValueError('Labels must be given for both point sets')
+    labels = torch.as_tensor(labels, device=device).reshape(-1)
+    fixed_labels = torch.as_tensor(fixed_labels, device=device).reshape(-1)
+    if len(labels) != N or len(fixed_labels) != M:
+        raise ValueError('Labels must have shape (N,) and (M,) (one label '
+                         'per point, shared across batch elements)')
+    missing = set(labels.unique().tolist()) ^ set(fixed_labels.unique().tolist())
+    if missing:
+        raise ValueError(f'Labels {sorted(missing)} are not present in '
+                         f'both point sets')
+    return labels, fixed_labels
 
 
 def _gather(points, idx):
@@ -253,6 +283,79 @@ def nearest_neighbours(source, target, chunk_size=None):
     d2 = (src - _gather(tgt, idx)).square().sum(-1)
     S = src.shape[-2]
     return idx.reshape(*batch, S), d2.reshape(*batch, S)
+
+
+def point_spacing(points, method='nn', nsamples=1024, q=0.5,
+                  generator=None, chunk_size=None):
+    """Typical spacing between the points of a cloud (mm).
+
+    Parameters
+    ----------
+    points : (N, D) tensor
+    method : {'nn', 'bbox'}, default='nn'
+        'nn' : the `q`-quantile of the distance from `nsamples` randomly
+               drawn points to their nearest neighbour (excluding
+               themselves) in the full cloud. Exact, chunked:
+               O(nsamples * N) time, O(chunk * N) memory.
+        'bbox' : `(prod(extent of the bounding box) / N) ** (1/D)`.
+               O(N), but it overestimates the spacing of structures of
+               lower dimension than the space (vessels, surfaces) by up
+               to an order of magnitude, since their points do not fill
+               the box.
+    nsamples : int, default=1024
+        Number of query points ('nn'). All points if N <= nsamples.
+    q : float, default=0.5
+        Quantile of the nearest-neighbour distances ('nn').
+    generator : torch.Generator, optional
+        Random generator used to draw the queries (default: seeded, so
+        that the result is reproducible).
+
+    Returns
+    -------
+    h : float
+        Spacing, in the units of the points. 0 if there are fewer than
+        two (distinct) points.
+    """
+    points = torch.as_tensor(points)
+    if not points.dtype.is_floating_point:
+        points = points.to(torch.get_default_dtype())
+    points = points.reshape(-1, points.shape[-1]).detach()
+    N, D = points.shape
+    if N < 2:
+        return 0.
+    if method == 'bbox':
+        ext = points.max(0).values - points.min(0).values
+        return float((ext.double().prod() / N) ** (1 / D))
+    if method != 'nn':
+        raise ValueError(f'Unknown spacing method {method}')
+    points = points - points.mean(0)
+    if N > nsamples:
+        if generator is None:
+            generator = torch.Generator().manual_seed(0)
+        query = torch.randperm(N, generator=generator)[:nsamples]
+        query = query.to(points.device)
+    else:
+        query = torch.arange(N, device=points.device)
+    src = points[query][None]
+    tgt = points[None]
+    t2 = tgt.square().sum(-1)
+    chunk = _chunk(chunk_size, 1, N)
+    d2 = []
+    for i in range(0, len(query), chunk):
+        d = _sqdist(src[:, i:i + chunk], tgt, t2)[0]
+        rows = torch.arange(len(d), device=d.device)
+        d[rows, query[i:i + chunk]] = float('inf')      # exclude self
+        d2.append(d.min(-1).values)
+    d = torch.cat(d2).sqrt()
+    return float(torch.quantile(d.double(), q))
+
+
+def spacing_variance(h, dim=3):
+    """Prior variance of point residuals for a cloud of spacing h:
+    `dim * h^2 / 12`, the expected squared distance between a point
+    uniformly distributed in a cube of side h and its centre (as
+    `edt.grid_variance` for an isotropic grid of voxel size h)."""
+    return dim * float(h) ** 2 / 12
 
 
 # ----------------------------------------------------------------------
@@ -579,7 +682,8 @@ def _outlier_range(y, s0):
 
 def _chamfer_side(src, tgt, a, batch, model, lam, outlier, nu, L,
                   prior_variance, prior_dof, outlier_prior, outlier_dof,
-                  chunk_size, max_iter, tol):
+                  chunk_size, max_iter, tol, src_labels=None,
+                  tgt_labels=None):
     """One-sided chamfer NLL: distances from `src` to its NN in `tgt`
 
     Returns ll (B,), residuals r = src - nn(src) (B, S, D), nn index
@@ -587,7 +691,7 @@ def _chamfer_side(src, tgt, a, batch, model, lam, outlier, nu, L,
     Hessian = coef) and the parameters.
     """
     B, S, _ = src.shape
-    idx = _nn_index(src, tgt, chunk_size)
+    idx = _nn_index(src, tgt, chunk_size, src_labels, tgt_labels)
     r = src - _gather(tgt, idx)
     d2 = r.square().sum(-1)
     a = _ones_if_none(a, src)
@@ -685,7 +789,7 @@ def chamfer(moving, fixed, side='forward', model='gaussian', lam=None,
             outlier_range=None, prior_variance=1., prior_dof=PRIOR_DOF,
             outlier_prior=OUTLIER_PRIOR, outlier_dof=PRIOR_DOF,
             chunk_size=None, max_iter=256, tol=1e-8, grad=True, hess=True,
-            return_params=False):
+            return_params=False, labels=None, fixed_labels=None):
     """Chamfer (closest point) NLL between unpaired point sets.
 
     forward : distances d_n from the moving points to their nearest fixed
@@ -745,6 +849,12 @@ def chamfer(moving, fixed, side='forward', model='gaussian', lam=None,
     max_iter, tol : EM / IRLS iterations (cheap: the distances are fixed)
     return_params : bool
         Also return a dict {side: {'lam', ['outlier'], ...}}.
+    labels, fixed_labels : (N,) and (M,) tensor, optional
+        Integer labels of the points (shared across batch elements).
+        Each point is matched to the nearest point *with the same label*
+        in the other set, and all labels share the noise parameters
+        (lam, outlier fraction). Every label must be present in both
+        sets.
 
     Returns
     -------
@@ -758,6 +868,7 @@ def chamfer(moving, fixed, side='forward', model='gaussian', lam=None,
     """
     x, y, a, b, batch = _prepare(moving, fixed, weights, fixed_weights)
     B, N, D = x.shape
+    lx, ly = _prepare_labels(labels, fixed_labels, N, y.shape[-2], x.device)
     if side not in ('forward', 'reverse', 'symmetric'):
         raise ValueError(f'Unknown side {side}')
     if model not in _CHAMFER_MODELS:
@@ -782,14 +893,14 @@ def chamfer(moving, fixed, side='forward', model='gaussian', lam=None,
     half = 0.5 if side == 'symmetric' else 1.
     params = {}
     if side in ('forward', 'symmetric'):
-        llf, r, _, coef, params['forward'] = _chamfer_side(x, y, a, batch,
-                                                           **opt)
+        llf, r, _, coef, params['forward'] = _chamfer_side(
+            x, y, a, batch, **opt, src_labels=lx, tgt_labels=ly)
         ll += half * llf.sum()
         g += (half * coef).unsqueeze(-1) * r
         h += half * coef
     if side in ('reverse', 'symmetric'):
-        llr, r, idx, coef, params['reverse'] = _chamfer_side(y, x, b, batch,
-                                                             **opt)
+        llr, r, idx, coef, params['reverse'] = _chamfer_side(
+            y, x, b, batch, **opt, src_labels=ly, tgt_labels=lx)
         ll += half * llr.sum()
         # r = y_m - x_n(m): d/dx_n(m) = -coef r
         g.scatter_add_(1, idx.unsqueeze(-1).expand(-1, -1, D),
@@ -837,7 +948,7 @@ def _bbox_volume(y, s0):
 
 
 def _gmm_side(src, tgt, a, b, sigma2, w_out, volume, src_moving, chunk_size,
-              need_grad=True):
+              need_grad=True, src_labels=None, tgt_labels=None):
     """NLL of `src` under the GMM with centroids `tgt` (+ uniform outliers)
 
         sum_s a_s -log[(1-w) sum_t b~_t N(src_s; tgt_t, sigma2 I) + w/V]
@@ -845,14 +956,22 @@ def _gmm_side(src, tgt, a, b, sigma2, w_out, volume, src_moving, chunk_size,
     Returns (unnormalised sums) nll (B,), gradient and EM Hessian wrt the
     moving set (src if `src_moving`, else tgt), sum a P d^2, sum a P and
     sum a, with P the responsibilities of the Gaussian components.
+
+    With labels, a source point of label l is a sample of the mixture of
+    the target points of label l only (whose weights b~ are normalised
+    within the label).
     """
     B, S, D = src.shape
     T = tgt.shape[-2]
     a = _ones_if_none(a, src)
-    if b is None:
-        logpi = src.new_full([B, T], -math.log(T))
+    b_ = torch.ones_like(tgt[..., 0]) if b is None else b
+    if tgt_labels is None:
+        logpi = (b_ / b_.sum(-1, keepdim=True)).log()
     else:
-        logpi = (b / b.sum(-1, keepdim=True)).log()
+        _, inv = tgt_labels.unique(return_inverse=True)
+        sums = b_.new_zeros([B, int(inv.max()) + 1])
+        sums.index_add_(1, inv, b_)
+        logpi = (b_ / sums[:, inv]).log()
     s2 = sigma2.reshape(B, 1, 1)
     lognorm = -0.5 * D * (2 * math.pi * sigma2).log()   # (B,)
     logpi = logpi + lognorm.unsqueeze(-1) + (-w_out).log1p().unsqueeze(-1)
@@ -876,6 +995,9 @@ def _gmm_side(src, tgt, a, b, sigma2, w_out, volume, src_moving, chunk_size,
         ac = a[:, i:i + chunk]
         d2 = _sqdist(sc, tgt, t2)                       # (B, c, T)
         logits = d2.div(-2 * s2).add_(logpi.unsqueeze(-2))
+        if src_labels is not None:
+            logits.masked_fill_(_label_mismatch(src_labels[i:i + chunk],
+                                                tgt_labels), -float('inf'))
         lse = logits.logsumexp(-1)                      # (B, c)
         lse = torch.logaddexp(lse, logout.expand_as(lse))
         aP = logits.sub_(lse.unsqueeze(-1)).exp_()      # responsibilities
@@ -908,7 +1030,7 @@ def gmm(moving, fixed, sigma=None, w=None, side='reverse', volume=None,
         prior_dof=PRIOR_DOF, outlier_prior=OUTLIER_PRIOR,
         outlier_dof=PRIOR_DOF, sigma_init=None, w_init=None, max_iter=64,
         tol=1e-6, chunk_size=None, grad=True, hess=True,
-        return_params=False):
+        return_params=False, labels=None, fixed_labels=None):
     """Gaussian mixture (soft-assignment) negative log-likelihood.
 
     reverse (default, CPD: Myronenko & Song) : the fixed points are
@@ -963,6 +1085,12 @@ def gmm(moving, fixed, sigma=None, w=None, side='reverse', volume=None,
     return_params : bool
         Also return the EM update of (sigma^2, w), computed in the
         evaluation pass (the next iterate).
+    labels, fixed_labels : (N,) and (M,) tensor, optional
+        Integer labels of the points (shared across batch elements).
+        A data point of label l is a sample of the mixture of the
+        components of label l only (plus the outlier component); all
+        labels share sigma and w. Every label must be present in both
+        sets.
 
     Returns
     -------
@@ -977,6 +1105,7 @@ def gmm(moving, fixed, sigma=None, w=None, side='reverse', volume=None,
     """
     x, y, a, b, batch = _prepare(moving, fixed, weights, fixed_weights)
     B, N, D = x.shape
+    lx, ly = _prepare_labels(labels, fixed_labels, N, y.shape[-2], x.device)
     if side not in ('forward', 'reverse', 'symmetric'):
         raise ValueError(f'Unknown side {side}')
     nu0, s0 = prior_dof or 0, prior_variance
@@ -1002,19 +1131,19 @@ def gmm(moving, fixed, sigma=None, w=None, side='reverse', volume=None,
     half = 0.5 if side == 'symmetric' else 1.
     sides = []
     if side in ('forward', 'symmetric'):
-        sides.append((x, y, a, b, True))
+        sides.append((x, y, a, b, True, lx, ly))
     if side in ('reverse', 'symmetric'):
-        sides.append((y, x, b, a, False))
+        sides.append((y, x, b, a, False, ly, lx))
 
     def run(s2, w_, need_grad):
         ll = 0
         g = torch.zeros_like(x) if need_grad else None
         h = torch.zeros_like(x[..., 0]) if need_grad else None
         num = n_in = mass = cprior = 0
-        for src, tgt, aw, bw, src_moving in sides:
+        for src, tgt, aw, bw, src_moving, lsrc, ltgt in sides:
             nll, gs, hs, ns, ds, Ws = _gmm_side(
                 src, tgt, aw, bw, s2, w_, volume, src_moving, chunk_size,
-                need_grad)
+                need_grad, lsrc, ltgt)
             c = half / Ws
             ll = ll + c * nll
             num, n_in = num + c * ns, n_in + c * ds
