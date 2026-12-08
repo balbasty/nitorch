@@ -1303,7 +1303,8 @@ class PairwiseRegisterStep:
         """Evaluate a point term at the warped points `x` (the state of
         its losses is restored in line searches)"""
         state = loss.loss.get_state()
-        out = loss.evaluate(x, grad=grad or hess, hess=hess)
+        out = loss.evaluate(x, grad=grad or hess, hess=hess,
+                            update=not in_line_search)
         if in_line_search:
             loss.loss.set_state(state)
         if not (grad or hess):

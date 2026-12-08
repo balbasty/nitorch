@@ -39,7 +39,7 @@ import math
 import warnings
 import torch
 from nitorch import spatial
-from nitorch.core import utils
+from nitorch.core import utils, py
 from . import utils as regutils
 from .losses import points as plosses
 from .objects import BaseSimilarity, Space
@@ -428,7 +428,7 @@ class PointSimilarity(BaseSimilarity):
 
     # --- evaluation ---------------------------------------------------
 
-    def evaluate(self, warped, grad=False, hess=False):
+    def evaluate(self, warped, grad=False, hess=False, update=True):
         """Evaluate the loss of the warped cloud
 
         Parameters
@@ -436,6 +436,11 @@ class PointSimilarity(BaseSimilarity):
         warped : (N, D) tensor
             Coordinates of the warped cloud (`warped_set`), after warping.
         grad, hess : bool
+        update : bool
+            If False, losses whose parameters are updated by EM along
+            the registration (`PointGMM`) are evaluated at their current
+            parameters, even with `grad` (e.g., in a line search, which
+            must see the function of the evaluation that started it).
 
         Returns
         -------
@@ -443,6 +448,19 @@ class PointSimilarity(BaseSimilarity):
         g : (N, D) tensor, if `grad`
         h : (N, D) tensor, if `hess` (diagonal of the per-point blocks)
         """
+        frozen = []
+        if not update:
+            for term in self._terms:
+                if getattr(term.loss, 'em_iter', 0):
+                    frozen.append((term.loss, term.loss.em_iter))
+                    term.loss.em_iter = 0
+        try:
+            return self._evaluate(warped, grad, hess)
+        finally:
+            for loss, em_iter in frozen:
+                loss.em_iter = em_iter
+
+    def _evaluate(self, warped, grad, hess):
         static = self.static_set
         wset = self.warped_set
         ydat = static.dat.to(warped)
@@ -768,6 +786,8 @@ def mean_space(images=(), pointsets=(), voxel_size=None, vx_unit='mm',
                          'points')
     dim = mats[0].shape[-1] - 1
     shapes = [list(s) + [1] * (dim - len(s)) for s in shapes]
+    if voxel_size is not None:
+        voxel_size = py.make_list(voxel_size, dim)
     mat, shape = spatial.mean_space(torch.stack(mats), shapes,
                                     voxel_size=voxel_size, vx_unit=vx_unit,
                                     pad=pad, pad_unit=pad_unit)
