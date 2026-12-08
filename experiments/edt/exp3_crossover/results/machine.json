@@ -1,0 +1,40 @@
+{
+ "machine": "Linux-6.18.44-fc-v1362-x86_64-with-glibc2.39",
+ "cpu": "x86_64",
+ "ncpu": 4,
+ "threads": 1,
+ "torch": "2.15.0+cu132",
+ "scipy": "1.18.1",
+ "python": "3.13.18",
+ "config": {
+  "seed": 1234,
+  "V": [
+   128,
+   256,
+   512
+  ],
+  "N": [
+   1000,
+   10000,
+   100000,
+   1000000
+  ],
+  "K": [
+   1,
+   4
+  ],
+  "reps": 3,
+  "call_cap_s": 60.0,
+  "mem_budget_gb": 5.0,
+  "schedule": {
+   "levels": 3,
+   "iters": 20
+  },
+  "lam": 1.0,
+  "cpd_sigma": 2.0,
+  "cpd_w": 0.1,
+  "edt_pre_npoints": 100000
+ },
+ "wall_s": 987.1679418087006,
+ "note": "4 cores shared with 2 other experiment agents; nitorch non-compiled (TorchScript) backend"
+}
