@@ -21,7 +21,8 @@ RES = f'{HERE}/results'
 
 
 def load(pattern):
-    files = sorted(glob.glob(f'{RES}/{pattern}'))
+    files = sorted(f for f in glob.glob(f'{RES}/{pattern}')
+                   if not any(k in f for k in ('_stats', '_success', 'norecentre')))
     if not files:
         return None
     df = pd.concat([pd.read_csv(f) for f in files], ignore_index=True)

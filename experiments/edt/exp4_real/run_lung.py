@@ -30,7 +30,7 @@ RES = f'{HERE}/results'
 
 CFG = dict(
     nonlin_vx=8.,          # SVF lattice (mm), same for all methods (CPU time)
-    n_test=5,              # affine+SVF: first N test cases (~5 min per run)
+    n_test=3,              # affine+SVF: first N test cases (~5-10 min per run)
     n_test_affine=10,      # affine only: all 10 test cases
     nonlin_factor=1.,      # global regularisation factor (tuned per family)
     n_vox=20000,           # voxel-cloud subsample for chamfer (CPU)
