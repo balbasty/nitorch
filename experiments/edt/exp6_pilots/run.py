@@ -3,7 +3,7 @@
 Pilots (each writes results/<pilot>.csv; resumable):
 
 beads      Fiducial beads: 120 random points (balls of radius 1 mm, at
-           least 4 mm apart, in a 24 mm ball; 64^3 at 1 mm), a fraction
+           least 4 mm apart, in a 21 mm ball; 64^3 at 1 mm), a fraction
            m in {0, 1, 5, 10}% missing independently in each image, under
            an anisotropic affine (singular values 1.3/1.0/0.8).
            `@affine affine`. TRE at all beads.
@@ -75,7 +75,7 @@ TREE = dict(depth=5, root_length=12., length_ratio=0.78, angle=(25., 50.),
 NEURON = dict(TREE, depth=6, root_length=11., length_ratio=0.8,
               max_radius=26.)
 CFG = dict(
-    beads=dict(seeds=[0, 1], n=120, radius=1.0, missing=[0., 0.01, 0.05,
+    beads=dict(seeds=[0, 1], n=120, radius=1.0, ball=21., missing=[0., 0.01, 0.05,
                                                          0.10],
                methods=['edt', 'edt_c', 'edt_sym', 'edt_nomod', 'dice',
                         'cat', 'cham', 'cham_sym', 'robust']),
@@ -247,7 +247,7 @@ def beads_cases(cfg):
         for miss in cfg['missing']:
             def build(seed=seed, miss=miss):
                 grid = raster.Grid((64,) * 3, 1.)
-                beads = shapes.landmarks(3, cfg['n'], 24., 4., seed=seed)
+                beads = shapes.landmarks(3, cfg['n'], cfg['ball'], 4., seed=seed)
                 beads = beads.points
                 psi = anisotropic(seed)
                 rng = np.random.default_rng(300 + seed)
@@ -445,7 +445,7 @@ def plots():
         ax.legend(fontsize=6, ncol=2)
 
     if os.path.exists(P('beads.csv')):
-        d = pd.read_csv(P('beads.csv'))
+        d = pd.read_csv(P('beads.csv')).drop_duplicates('key')
         fig, ax = plt.subplots(figsize=(9, 3.8))
         bars(ax, d, 'missing', CFG['beads']['methods'],
              'beads: TRE vs fraction missing in each image')
@@ -453,7 +453,7 @@ def plots():
         fig.savefig(P('beads.png'), dpi=110)
         plt.close(fig)
     if os.path.exists(P('sparse.csv')):
-        d = pd.read_csv(P('sparse.csv'))
+        d = pd.read_csv(P('sparse.csv')).drop_duplicates('key')
         fig, axes = plt.subplots(1, 2, figsize=(11, 3.8))
         for ax, shp in zip(axes, ['tree', 'ellipsoids']):
             bars(ax, d[d['shape'] == shp], 'annotation',
@@ -462,7 +462,7 @@ def plots():
         fig.savefig(P('sparse.png'), dpi=110)
         plt.close(fig)
     if os.path.exists(P('filaments.csv')):
-        d = pd.read_csv(P('filaments.csv'))
+        d = pd.read_csv(P('filaments.csv')).drop_duplicates('key')
         d['all'] = 'filaments'
         fig, ax = plt.subplots(figsize=(6, 3.8))
         bars(ax, d, 'all', CFG['filaments']['methods'],
@@ -471,13 +471,33 @@ def plots():
         fig.savefig(P('filaments.png'), dpi=110)
         plt.close(fig)
     if os.path.exists(P('surface.csv')):
-        d = pd.read_csv(P('surface.csv'))
+        d = pd.read_csv(P('surface.csv')).drop_duplicates('key')
         fig, ax = plt.subplots(figsize=(9, 3.8))
         bars(ax, d, 'crop', CFG['surface']['methods'],
              'partially covered ellipsoid surface: TRE on the full surface')
         fig.tight_layout()
         fig.savefig(P('surface.png'), dpi=110)
         plt.close(fig)
+    # summary: mean over seeds per pilot / condition / method
+    conds = dict(beads=['missing'], sparse=['shape', 'annotation'],
+                 filaments=[], surface=['crop'])
+    rows = []
+    for pilot, keys in conds.items():
+        if not os.path.exists(P(f'{pilot}.csv')):
+            continue
+        d = pd.read_csv(P(f'{pilot}.csv')).drop_duplicates('key')
+        d['n_fail'] = d['tre'].isna().astype(int)
+        g = d.groupby(keys + ['method']).agg(
+            n=('key', 'size'), n_fail=('n_fail', 'sum'),
+            tre=('tre', 'mean'), tre_sd=('tre', 'std'),
+            tre_max=('tre_max', 'max'), tre0=('tre0', 'mean'),
+            frac_gt2=('frac_gt2', 'mean'), time_s=('time_s', 'mean'))
+        g = g.reset_index()
+        g.insert(0, 'pilot', pilot)
+        rows.append(g)
+    if rows:
+        pd.concat(rows).to_csv(P('summary.csv'), index=False,
+                               float_format='%.4g')
 
 
 def main():

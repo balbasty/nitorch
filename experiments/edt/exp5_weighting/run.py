@@ -484,9 +484,10 @@ def plots():
         vxs = m[(m.sweep == 'voxel') & m.step.isin(['affine_only'])].copy()
         vxs['lev'] = vxs.level.map(lambda s: eval(s)[0])
         for (pen, vx), q in vxs.groupby(['penalty', 'vx']):
-            axes[2].plot(q.lev * vx, q['lam'], marker='o', ls='-' if pen ==
+            axes[2].plot(FOV_MM / q.lev, q['lam'], marker='o', ls='-' if pen ==
                          'quadratic' else '--', label=f'{pen} vx={vx:g}')
-        axes[2].set_xlabel('level size x full-res voxel (mm)')
+        axes[2].set_xlabel('voxel size of the pyramid level (mm)')
+        axes[2].set_xscale('log', base=2)
         axes[2].set_ylabel('auto lambda at end of level (mm^-2)')
         axes[2].set_yscale('log')
         axes[2].legend(fontsize=6)
