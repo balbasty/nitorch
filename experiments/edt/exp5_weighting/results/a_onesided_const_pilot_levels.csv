@@ -1,0 +1,19 @@
+key,level,step,n_iter,llx,llv,lla,lam,msd,fit
+lambda|s0|quadratic|w0.1|vx1|nl|dofNone,"(18, 18, 18)",affine_only,2,2.06978,0,0,0.1,13.8538,0.692692
+lambda|s0|quadratic|w0.1|vx1|nl|dofNone,"(36, 36, 36)",affine_only,8,1.72586,0,0,0.1,6.97555,0.348778
+lambda|s0|quadratic|w0.1|vx1|nl|dofNone,"(72, 72, 72)",affine_only,4,1.64427,0,0,0.1,5.34375,0.267188
+lambda|s0|quadratic|w0.1|vx1|nl|dofNone,"(18, 18, 18)",affine,45,1.5085,0.0145478,0,0.1,2.62837,0.131418
+lambda|s0|quadratic|w0.1|vx1|nl|dofNone,"(36, 36, 36)",affine,29,1.41043,0.00940981,0,0.1,0.666968,0.0333484
+lambda|s0|quadratic|w0.1|vx1|nl|dofNone,"(72, 72, 72)",affine,23,1.38196,0.00720276,0,0.1,0.0975688,0.00487844
+lambda|s0|quadratic|w0.1|vx1|nl|dofNone,"(18, 18, 18)",nonlin,55,1.49181,0.0162356,0,0.1,2.29444,0.114722
+lambda|s0|quadratic|w0.1|vx1|nl|dofNone,"(36, 36, 36)",nonlin,34,1.40973,0.0092595,0,0.1,0.652871,0.0326435
+lambda|s0|quadratic|w0.1|vx1|nl|dofNone,"(72, 72, 72)",nonlin,26,1.38177,0.00722356,0,0.1,0.093817,0.00469085
+lambda|s0|quadratic|w1|vx1|nl|dofNone,"(18, 18, 18)",affine_only,2,7.15271,0,0,1,13.8538,6.92692
+lambda|s0|quadratic|w1|vx1|nl|dofNone,"(36, 36, 36)",affine_only,16,3.7103,0,0,1,6.96902,3.48451
+lambda|s0|quadratic|w1|vx1|nl|dofNone,"(72, 72, 72)",affine_only,6,2.89686,0,0,1,5.34214,2.67107
+lambda|s0|quadratic|w1|vx1|nl|dofNone,"(18, 18, 18)",affine,60,1.39574,0.0307723,0,1,2.3399,1.16995
+lambda|s0|quadratic|w1|vx1|nl|dofNone,"(36, 36, 36)",affine,58,0.543569,0.0253754,0,1,0.635555,0.317777
+lambda|s0|quadratic|w1|vx1|nl|dofNone,"(72, 72, 72)",affine,37,0.262647,0.0173988,0,1,0.0737105,0.0368553
+lambda|s0|quadratic|w1|vx1|nl|dofNone,"(18, 18, 18)",nonlin,71,1.2405,0.0362765,0,1,2.02942,1.01471
+lambda|s0|quadratic|w1|vx1|nl|dofNone,"(36, 36, 36)",nonlin,68,0.533835,0.0244663,0,1,0.616087,0.308043
+lambda|s0|quadratic|w1|vx1|nl|dofNone,"(72, 72, 72)",nonlin,42,0.261383,0.0175411,0,1,0.0711829,0.0355914
