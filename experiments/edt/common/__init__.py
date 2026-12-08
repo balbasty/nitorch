@@ -24,6 +24,14 @@ estimators
     library, point-to-plane, finite differences) and a point-to-plane
     `Modulation` that can be patched into `nitorch register`
     (`use_point_to_plane`). Point-to-plane is experiment-only.
+local_jacobian
+    Distance modulation by the full local Jacobian of the warp in the
+    nonlinear steps (`use_local_jacobian`; experiment-only, Exp 5b).
+register
+    In-process `nitorch register` driver returning the fitted objects,
+    mapping of world points with the fitted transform, a `Recorder` of
+    the objective terms / EDT precision per pyramid level, and patches
+    for the EDT prior dof and `DISTANCE_EPS`.
 
 Checks: `pytest experiments/edt/common`.
 """
