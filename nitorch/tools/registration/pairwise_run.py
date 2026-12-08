@@ -374,8 +374,12 @@ def _carry_point_states(src, dst):
     level into the same terms of the next level (their data are the
     same at all levels)."""
     def point_terms(level):
-        return [term for term in objects.SumSimilarity([level])
-                if isinstance(term, PointSimilarity)]
+        if isinstance(level, PointSimilarity):
+            return [level]
+        if isinstance(level, (objects.SumSimilarity, list, tuple)):
+            return [term for term in level
+                    if isinstance(term, PointSimilarity)]
+        return []
     for src_term, dst_term in zip(point_terms(src), point_terms(dst)):
         dst_term.set_state(src_term.get_state())
 
