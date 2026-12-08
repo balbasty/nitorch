@@ -41,12 +41,12 @@ CFG = dict(
     seed=0,
     edt_mi_factor=1.0,       # weight of MI in EDT + MI (tuned)
     capture_levels=[(10, 7.5), (20, 15.), (30, 22.5), (40, 30.)],
-    capture_draws=5,         # handoff: 20 per level; reduced for CPU time
-    capture_cases=5,         # first N test cases
+    capture_draws=4,         # handoff: 20 per level; reduced for CPU time
+    capture_cases=3,         # first N test cases
     branch_levels=[0.1, 0.2, 0.3, 0.4, 0.5],
     branch_draws=1,
     noise_levels=[(0.25, 0.1), (0.5, 0.2), (1.0, 0.3)],  # (FP volume, boundary flips)
-    stress_cases=6,          # first N test cases for branch / noise
+    stress_cases=5,          # first N test cases for branch / noise
 )
 
 IMAGE_METHODS = ['edt', 'edt_sym', 'edt_c', 'dice', 'mi', 'edt_mi']

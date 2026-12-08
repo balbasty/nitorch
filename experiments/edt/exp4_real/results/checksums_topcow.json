@@ -1,0 +1,973 @@
+{
+ "record": 15692630,
+ "file": "TopCoW2024_Data_Release.zip",
+ "zip_md5": "md5:d248a932166316c6c906644b22296d6c",
+ "zip_size": 10512833650,
+ "seed": 0,
+ "split": {
+  "tune": [
+   "149",
+   "050",
+   "138"
+  ],
+  "test": [
+   "154",
+   "054",
+   "006",
+   "034",
+   "164",
+   "066",
+   "063",
+   "052",
+   "158",
+   "141",
+   "147",
+   "039",
+   "062",
+   "046",
+   "075",
+   "155",
+   "157"
+  ],
+  "all_paired": [
+   "001",
+   "002",
+   "003",
+   "004",
+   "005",
+   "006",
+   "007",
+   "008",
+   "009",
+   "010",
+   "011",
+   "012",
+   "013",
+   "014",
+   "015",
+   "016",
+   "017",
+   "018",
+   "019",
+   "020",
+   "021",
+   "022",
+   "023",
+   "024",
+   "025",
+   "026",
+   "027",
+   "028",
+   "029",
+   "030",
+   "031",
+   "032",
+   "033",
+   "034",
+   "035",
+   "036",
+   "037",
+   "038",
+   "039",
+   "040",
+   "041",
+   "042",
+   "043",
+   "044",
+   "045",
+   "046",
+   "047",
+   "048",
+   "049",
+   "050",
+   "051",
+   "052",
+   "053",
+   "054",
+   "055",
+   "056",
+   "057",
+   "058",
+   "059",
+   "060",
+   "061",
+   "062",
+   "063",
+   "064",
+   "065",
+   "066",
+   "067",
+   "068",
+   "069",
+   "070",
+   "071",
+   "072",
+   "073",
+   "074",
+   "075",
+   "076",
+   "077",
+   "078",
+   "079",
+   "080",
+   "081",
+   "082",
+   "083",
+   "084",
+   "085",
+   "086",
+   "087",
+   "088",
+   "089",
+   "090",
+   "131",
+   "132",
+   "133",
+   "134",
+   "135",
+   "136",
+   "137",
+   "138",
+   "139",
+   "140",
+   "141",
+   "142",
+   "143",
+   "144",
+   "145",
+   "146",
+   "147",
+   "148",
+   "149",
+   "150",
+   "151",
+   "152",
+   "153",
+   "154",
+   "155",
+   "156",
+   "157",
+   "158",
+   "159",
+   "160",
+   "161",
+   "162",
+   "163",
+   "164",
+   "165"
+  ]
+ },
+ "licence": "TopCoW training data: \"Open use. Must provide the source. Use for commercial purposes requires permission of the data owner.\" (OpenData Swiss); see License.txt",
+ "members": {
+  "License.txt": {
+   "sha256": "6b527078226cc70d90f6938b55002961e8b311aa57fb720e0d4cc8f180919690",
+   "size": 876,
+   "crc32": "11a329d0"
+  },
+  "README.txt": {
+   "sha256": "bb14e6adb16e83aa7c56ac212459376672cd8866c4b1dbbd90ca389f4a2c034d",
+   "size": 5330,
+   "crc32": "7b718177"
+  },
+  "imagesTr/topcow_ct_149_0000.nii.gz": {
+   "sha256": "8dbbdf44720e58c9a721f2dd3a5a3825d511813347bc4e4f9866a51b0a60c93d",
+   "size": 18530286,
+   "crc32": "383ed53d"
+  },
+  "cow_seg_labelsTr/topcow_ct_149.nii.gz": {
+   "sha256": "4b57fbdcdc85b7b427177ab96163d783ebdb2b155187efb77ee40b224d2c9791",
+   "size": 64272,
+   "crc32": "74154959"
+  },
+  "roi_loc_labelsTr/topcow_ct_149.txt": {
+   "sha256": "338258bb88ce48b39fae6976074a2c42211a382cd42acc523aefded8c9040674",
+   "size": 75,
+   "crc32": "e5273818"
+  },
+  "antpos_edges_labelsTr/topcow_ct_149.yml": {
+   "sha256": "f6d71518c795b675cbb3cd778a417ece21747fe60770e7c786d202cec7fadc64",
+   "size": 141,
+   "crc32": "152f1410"
+  },
+  "imagesTr/topcow_mr_149_0000.nii.gz": {
+   "sha256": "941def98676d942598d60c63a8e9569b06346dfe186bb3b14106f26f802793b9",
+   "size": 40404143,
+   "crc32": "226377bc"
+  },
+  "cow_seg_labelsTr/topcow_mr_149.nii.gz": {
+   "sha256": "7e23ae4517e179a7f6c8b9142dadfbb7306940ed24ee154e9c240eaa2082e2e3",
+   "size": 227003,
+   "crc32": "5fbaf17b"
+  },
+  "roi_loc_labelsTr/topcow_mr_149.txt": {
+   "sha256": "d9e2573c1821dbd4e381ccc68954c69991f285da727c8bc80ef2ca4c792c1faa",
+   "size": 78,
+   "crc32": "192ff4e1"
+  },
+  "antpos_edges_labelsTr/topcow_mr_149.yml": {
+   "sha256": "f6d71518c795b675cbb3cd778a417ece21747fe60770e7c786d202cec7fadc64",
+   "size": 141,
+   "crc32": "152f1410"
+  },
+  "imagesTr/topcow_ct_050_0000.nii.gz": {
+   "sha256": "0c88efbc80c46a919a2029e398916fda73c94922f530859d347a6a8946aa2ce2",
+   "size": 31038172,
+   "crc32": "a20368f9"
+  },
+  "cow_seg_labelsTr/topcow_ct_050.nii.gz": {
+   "sha256": "7293b3aaa624fc279783167525636e179bb0e139539d217c366c864fad150da2",
+   "size": 116500,
+   "crc32": "fde4e59d"
+  },
+  "roi_loc_labelsTr/topcow_ct_050.txt": {
+   "sha256": "4473e0dc0ae392a2977797ef49e62e1bc20959428c34bb03cdb56152e0626acd",
+   "size": 77,
+   "crc32": "62d7794e"
+  },
+  "antpos_edges_labelsTr/topcow_ct_050.yml": {
+   "sha256": "7822c8478093b0492ed69e5851af482883bf46aab086b9635a8fddbb3ebd924d",
+   "size": 141,
+   "crc32": "7c561f75"
+  },
+  "imagesTr/topcow_mr_050_0000.nii.gz": {
+   "sha256": "77f1c7e9a4a494c07c92c308bcf9421f3099992e86feae33acc14c771deccae2",
+   "size": 48629860,
+   "crc32": "d95b16f4"
+  },
+  "cow_seg_labelsTr/topcow_mr_050.nii.gz": {
+   "sha256": "6c67a1b171dba16d1330d2395d40a6a3a037d6f38c54a607d0a60cc560c49194",
+   "size": 258842,
+   "crc32": "6df270f3"
+  },
+  "roi_loc_labelsTr/topcow_mr_050.txt": {
+   "sha256": "53f3eb5cef524d69d2df1a4e6adbe8397f51632f6d8c02abffb97f5d5e5e7b0a",
+   "size": 79,
+   "crc32": "cdcaffcb"
+  },
+  "antpos_edges_labelsTr/topcow_mr_050.yml": {
+   "sha256": "7822c8478093b0492ed69e5851af482883bf46aab086b9635a8fddbb3ebd924d",
+   "size": 141,
+   "crc32": "7c561f75"
+  },
+  "imagesTr/topcow_ct_138_0000.nii.gz": {
+   "sha256": "3409743500ab4208008866ffdb766c665c60babe473c755b39ae9534379ab2a8",
+   "size": 46627587,
+   "crc32": "329b9751"
+  },
+  "cow_seg_labelsTr/topcow_ct_138.nii.gz": {
+   "sha256": "c8397f25067540686dae2c785efd6bfebd3b9f2ff5650d2ea1a420871acfd1a9",
+   "size": 172476,
+   "crc32": "35f4d03e"
+  },
+  "roi_loc_labelsTr/topcow_ct_138.txt": {
+   "sha256": "669436282c4914f8635971aff21b0c4783981057ccfa3c334c96f1aa685bc421",
+   "size": 77,
+   "crc32": "539e5002"
+  },
+  "antpos_edges_labelsTr/topcow_ct_138.yml": {
+   "sha256": "e10890badc2498189197c8c11af7bd160991bb28ab76d21db343852017a31f31",
+   "size": 141,
+   "crc32": "1df4c1db"
+  },
+  "imagesTr/topcow_mr_138_0000.nii.gz": {
+   "sha256": "3e5d5ea4457a77d0938b2ec44ffccac2511e5fdfb5ad22e5ff9aa1652d303f7e",
+   "size": 48656604,
+   "crc32": "bb56e498"
+  },
+  "cow_seg_labelsTr/topcow_mr_138.nii.gz": {
+   "sha256": "b76cd134075ab6ba043c7919057269201f998e2ed90c37a7ed82b340255cc20c",
+   "size": 245983,
+   "crc32": "bc75afea"
+  },
+  "roi_loc_labelsTr/topcow_mr_138.txt": {
+   "sha256": "07d61f9e2236353bf7fc1e00e5fcfa4147b76a94f77ec66237fc7f5015980693",
+   "size": 78,
+   "crc32": "ad4ece51"
+  },
+  "antpos_edges_labelsTr/topcow_mr_138.yml": {
+   "sha256": "e10890badc2498189197c8c11af7bd160991bb28ab76d21db343852017a31f31",
+   "size": 141,
+   "crc32": "1df4c1db"
+  },
+  "imagesTr/topcow_ct_154_0000.nii.gz": {
+   "sha256": "a7a06c618cd2c7a0bab733b17cb0e98d5bb6dc8aacc8edd5538807f0c529ef3a",
+   "size": 37528855,
+   "crc32": "f4b5184d"
+  },
+  "cow_seg_labelsTr/topcow_ct_154.nii.gz": {
+   "sha256": "811d1408d2d3420e2c70c9365759eddd819db5334fa033dd5c23764925259ce8",
+   "size": 132153,
+   "crc32": "ed252e21"
+  },
+  "roi_loc_labelsTr/topcow_ct_154.txt": {
+   "sha256": "db29491571e93342048a00424f58a08db7f39cef991230fa553f5c230277afcb",
+   "size": 77,
+   "crc32": "d7a58b85"
+  },
+  "antpos_edges_labelsTr/topcow_ct_154.yml": {
+   "sha256": "e10890badc2498189197c8c11af7bd160991bb28ab76d21db343852017a31f31",
+   "size": 141,
+   "crc32": "1df4c1db"
+  },
+  "imagesTr/topcow_mr_154_0000.nii.gz": {
+   "sha256": "5f9d0f68329b3f858f284e999635141ce000f41d7ef66eb39101289d58e0dfc4",
+   "size": 55937752,
+   "crc32": "40393b74"
+  },
+  "cow_seg_labelsTr/topcow_mr_154.nii.gz": {
+   "sha256": "2726060ea2c224de0772069682f425e5fb3a1a608bd811bf95db24e8b1ea503f",
+   "size": 315422,
+   "crc32": "77015155"
+  },
+  "roi_loc_labelsTr/topcow_mr_154.txt": {
+   "sha256": "d2f707781d337b0b12eeb204d1286e3d40585dbdf339715ae03122fb1b75a5b3",
+   "size": 78,
+   "crc32": "3f3658cd"
+  },
+  "antpos_edges_labelsTr/topcow_mr_154.yml": {
+   "sha256": "e10890badc2498189197c8c11af7bd160991bb28ab76d21db343852017a31f31",
+   "size": 141,
+   "crc32": "1df4c1db"
+  },
+  "imagesTr/topcow_ct_054_0000.nii.gz": {
+   "sha256": "2900419fc300f563783e60009a83c157391eb4260bd26606f5ad1f512ea51618",
+   "size": 39398922,
+   "crc32": "574ce085"
+  },
+  "cow_seg_labelsTr/topcow_ct_054.nii.gz": {
+   "sha256": "0d0869351f6aa3074b49b126b1dee27c93476e46a14beac8287d7479e2f64173",
+   "size": 138562,
+   "crc32": "bb5da75f"
+  },
+  "roi_loc_labelsTr/topcow_ct_054.txt": {
+   "sha256": "78f6a28f5cf82064adac632bbba6c243ad9f7ff7fb3261d43f1f3393a3d6fa5c",
+   "size": 77,
+   "crc32": "919a7102"
+  },
+  "antpos_edges_labelsTr/topcow_ct_054.yml": {
+   "sha256": "f6d71518c795b675cbb3cd778a417ece21747fe60770e7c786d202cec7fadc64",
+   "size": 141,
+   "crc32": "152f1410"
+  },
+  "imagesTr/topcow_mr_054_0000.nii.gz": {
+   "sha256": "279a0ac499d54394ceedcbbfaeb7714e494f73b91527ddc56d7d24a5e4c7a667",
+   "size": 52180797,
+   "crc32": "358914d8"
+  },
+  "cow_seg_labelsTr/topcow_mr_054.nii.gz": {
+   "sha256": "175d6de29c3fb37d3115569471c6475a5888809ab664b758513153b530e84500",
+   "size": 267498,
+   "crc32": "a6b498f6"
+  },
+  "roi_loc_labelsTr/topcow_mr_054.txt": {
+   "sha256": "3441bdbd982408bdcbc5fa581d90fc805ec0b0d118b8077cba0447361209a4cc",
+   "size": 79,
+   "crc32": "e0a1f8da"
+  },
+  "antpos_edges_labelsTr/topcow_mr_054.yml": {
+   "sha256": "f6d71518c795b675cbb3cd778a417ece21747fe60770e7c786d202cec7fadc64",
+   "size": 141,
+   "crc32": "152f1410"
+  },
+  "imagesTr/topcow_ct_006_0000.nii.gz": {
+   "sha256": "48ad0db73b6960931456135e37afacc43d9daa6e6a546e7789d6d0c1ca0ddba7",
+   "size": 28985253,
+   "crc32": "3f94e2cd"
+  },
+  "cow_seg_labelsTr/topcow_ct_006.nii.gz": {
+   "sha256": "ad663768d33834c539b1cf0bc34582d10cf9d50e11061c9bb60e4e588703405d",
+   "size": 104669,
+   "crc32": "94b1ccb0"
+  },
+  "roi_loc_labelsTr/topcow_ct_006.txt": {
+   "sha256": "7df90c82f4a90367c76a88aeecfc12da737f08b55082d2e1f2f24b1bf42e8123",
+   "size": 75,
+   "crc32": "437988fc"
+  },
+  "antpos_edges_labelsTr/topcow_ct_006.yml": {
+   "sha256": "75f679ffdf2b5efd733c85db84c82853a6a713f91f2ba688fcc40d9c472827f0",
+   "size": 141,
+   "crc32": "5bf16d48"
+  },
+  "imagesTr/topcow_mr_006_0000.nii.gz": {
+   "sha256": "6178324725c61238bf6c509c6cd04f7f936dbe77a8afaad87cc5cdab7bbdf38b",
+   "size": 27829675,
+   "crc32": "cac18a55"
+  },
+  "cow_seg_labelsTr/topcow_mr_006.nii.gz": {
+   "sha256": "7f00366a02ecd332defd84de18a25fce02f2339eae9e246c47ce1127f8441caa",
+   "size": 154166,
+   "crc32": "0d8c484f"
+  },
+  "roi_loc_labelsTr/topcow_mr_006.txt": {
+   "sha256": "d956ce9dfff63c3f1c72e5d48d1e67044ef865bcd950708b49062317c0cfa0ab",
+   "size": 78,
+   "crc32": "8a952bbe"
+  },
+  "antpos_edges_labelsTr/topcow_mr_006.yml": {
+   "sha256": "75f679ffdf2b5efd733c85db84c82853a6a713f91f2ba688fcc40d9c472827f0",
+   "size": 141,
+   "crc32": "5bf16d48"
+  },
+  "imagesTr/topcow_ct_034_0000.nii.gz": {
+   "sha256": "d2b97e134ce4a54000f7a9bcfa629576c28a96595083e7ee9f268aabbb915543",
+   "size": 46420041,
+   "crc32": "dcdf68b1"
+  },
+  "cow_seg_labelsTr/topcow_ct_034.nii.gz": {
+   "sha256": "385cf2f3b00e0812984c3bca6794fb1dbf55656706e0544ee25f968ed901e08f",
+   "size": 171413,
+   "crc32": "d6a0b295"
+  },
+  "roi_loc_labelsTr/topcow_ct_034.txt": {
+   "sha256": "e636444d662b46ca6e3540292102a074517e1f61b05cbcacb152493695322152",
+   "size": 77,
+   "crc32": "f57a7830"
+  },
+  "antpos_edges_labelsTr/topcow_ct_034.yml": {
+   "sha256": "4cd9ae30b3704e405f04ae045d3e03c4da9ec560b0ae69d4f25d96f6fec6bd28",
+   "size": 141,
+   "crc32": "1bea3516"
+  },
+  "imagesTr/topcow_mr_034_0000.nii.gz": {
+   "sha256": "39a61fb316008ddc42d058c4f817583552002ec6a4dd591c15f6de6c45ced6d1",
+   "size": 46067177,
+   "crc32": "d7336e6a"
+  },
+  "cow_seg_labelsTr/topcow_mr_034.nii.gz": {
+   "sha256": "1b75b9e2a3c9eecd99bc1a07a2e64067465cffcbca400c22f365c1e91dfaeed3",
+   "size": 233732,
+   "crc32": "1876166a"
+  },
+  "roi_loc_labelsTr/topcow_mr_034.txt": {
+   "sha256": "b1be51dfc03daf43b8e21282667b6563c582a7c0dc5afddd8a13598d0dc2d8bb",
+   "size": 78,
+   "crc32": "3266a974"
+  },
+  "antpos_edges_labelsTr/topcow_mr_034.yml": {
+   "sha256": "bf9800f7cb9f699b9f789614f9931af5d5aacc9da614ce2737dd12d0288fbe58",
+   "size": 141,
+   "crc32": "9c4cfe55"
+  },
+  "imagesTr/topcow_ct_164_0000.nii.gz": {
+   "sha256": "33b4ff7821ef36228447fe37ea0143f283cd735eae58f938008530b6a5e409c8",
+   "size": 42104268,
+   "crc32": "fea5b1ed"
+  },
+  "cow_seg_labelsTr/topcow_ct_164.nii.gz": {
+   "sha256": "075654ccf1b8feaf2ef2d03fce31546b90964b60f193ff4e4f96676d3a17bb49",
+   "size": 154159,
+   "crc32": "2f8d384b"
+  },
+  "roi_loc_labelsTr/topcow_ct_164.txt": {
+   "sha256": "1c3e4521f231de68a16c50ed2e462a14eeac172dc70bf7926db1d69f07de735a",
+   "size": 77,
+   "crc32": "ad01fe22"
+  },
+  "antpos_edges_labelsTr/topcow_ct_164.yml": {
+   "sha256": "f6d71518c795b675cbb3cd778a417ece21747fe60770e7c786d202cec7fadc64",
+   "size": 141,
+   "crc32": "152f1410"
+  },
+  "imagesTr/topcow_mr_164_0000.nii.gz": {
+   "sha256": "92cb855c02003a87212ff86a2d5eb82dd4ed85a60bff778863cb7a20dd7b223a",
+   "size": 49946746,
+   "crc32": "18cc9518"
+  },
+  "cow_seg_labelsTr/topcow_mr_164.nii.gz": {
+   "sha256": "53a883dc7c1066bbca23ca57e679aad68c8ad240b0e1e5833ed5593757a70cd1",
+   "size": 245825,
+   "crc32": "d9bc28de"
+  },
+  "roi_loc_labelsTr/topcow_mr_164.txt": {
+   "sha256": "e8683bc94a402207ef70777e8be61e3fd3aa260ecddef2f2efb9dbb7b4625130",
+   "size": 78,
+   "crc32": "fa2e12ef"
+  },
+  "antpos_edges_labelsTr/topcow_mr_164.yml": {
+   "sha256": "f6d71518c795b675cbb3cd778a417ece21747fe60770e7c786d202cec7fadc64",
+   "size": 141,
+   "crc32": "152f1410"
+  },
+  "imagesTr/topcow_ct_066_0000.nii.gz": {
+   "sha256": "4401acfdd2e39de52882aa950a80702966fdc22c5d3ce19327815735df1a28b8",
+   "size": 30852478,
+   "crc32": "ad3710ed"
+  },
+  "cow_seg_labelsTr/topcow_ct_066.nii.gz": {
+   "sha256": "e6dc6e831ddcbe4f2cbc6bae8791406b422c559c8e960cb0669da0a03d513216",
+   "size": 122850,
+   "crc32": "684a0456"
+  },
+  "roi_loc_labelsTr/topcow_ct_066.txt": {
+   "sha256": "e0ab9a623da3039f2c2764069bdd27e87357998bf586330a734920244dcb79c8",
+   "size": 76,
+   "crc32": "eaf418a7"
+  },
+  "antpos_edges_labelsTr/topcow_ct_066.yml": {
+   "sha256": "9e1d47bf8640c4eb3ced5a3d67dab969b4f33b618b84ed2be5b7d9ea8eb1bbbc",
+   "size": 141,
+   "crc32": "654d2e34"
+  },
+  "imagesTr/topcow_mr_066_0000.nii.gz": {
+   "sha256": "93f64327b8bcc377ad4b8c514b6e86324bca3d05e0708a1e8f48127edee224fc",
+   "size": 48809755,
+   "crc32": "6a7ea3a9"
+  },
+  "cow_seg_labelsTr/topcow_mr_066.nii.gz": {
+   "sha256": "eb7f3bd87299e2cd04f1c006cbf119a674ddd3bd2cea4a6fae386d99baf75baa",
+   "size": 235845,
+   "crc32": "eaccfd74"
+  },
+  "roi_loc_labelsTr/topcow_mr_066.txt": {
+   "sha256": "987f288b70ec6cb90543b8ea615aa6ddd0be1e29c5234b46c8334e260b13fc01",
+   "size": 78,
+   "crc32": "f2a1b3a7"
+  },
+  "antpos_edges_labelsTr/topcow_mr_066.yml": {
+   "sha256": "9e1d47bf8640c4eb3ced5a3d67dab969b4f33b618b84ed2be5b7d9ea8eb1bbbc",
+   "size": 141,
+   "crc32": "654d2e34"
+  },
+  "imagesTr/topcow_ct_063_0000.nii.gz": {
+   "sha256": "b0c8827f4f803faa0be36a2b66899f06997748b0350889494cb12cd18b51c242",
+   "size": 29124255,
+   "crc32": "2baa41de"
+  },
+  "cow_seg_labelsTr/topcow_ct_063.nii.gz": {
+   "sha256": "a71f797aae44dc3fd6fe211c8b052452cb0b35c44f908b9554ee872b2dd9e250",
+   "size": 107178,
+   "crc32": "255330d8"
+  },
+  "roi_loc_labelsTr/topcow_ct_063.txt": {
+   "sha256": "08220ebfe7b715b989360e36255e353df9c09e44471e98daa55a796a988b3bca",
+   "size": 77,
+   "crc32": "bf60558b"
+  },
+  "antpos_edges_labelsTr/topcow_ct_063.yml": {
+   "sha256": "8f38a651db26f07e7f68c1a5b91a9056eab2e9ff9fca0f8e77a4d33694e1a38a",
+   "size": 141,
+   "crc32": "fbf8795f"
+  },
+  "imagesTr/topcow_mr_063_0000.nii.gz": {
+   "sha256": "e98f3ed807d8cc6987386f087e076c849d1fd3f73172e9754bae8aec532f3da6",
+   "size": 46534431,
+   "crc32": "7f04cb65"
+  },
+  "cow_seg_labelsTr/topcow_mr_063.nii.gz": {
+   "sha256": "8173dbbddf8b192be9ed1b3a156eaefb69df43cab40ab0c627ffacbd6baf40ab",
+   "size": 222477,
+   "crc32": "c0ffa1fa"
+  },
+  "roi_loc_labelsTr/topcow_mr_063.txt": {
+   "sha256": "5d6c83b44ee92294519cfec2ff63e6420417456ad7bad555553d8c6420ef4a89",
+   "size": 78,
+   "crc32": "dd15f4a8"
+  },
+  "antpos_edges_labelsTr/topcow_mr_063.yml": {
+   "sha256": "8f38a651db26f07e7f68c1a5b91a9056eab2e9ff9fca0f8e77a4d33694e1a38a",
+   "size": 141,
+   "crc32": "fbf8795f"
+  },
+  "imagesTr/topcow_ct_052_0000.nii.gz": {
+   "sha256": "ccd16c2c4c115816852b84c6414d156a8a0870f995668e3c15b1cde348f06ef2",
+   "size": 19527925,
+   "crc32": "829e4212"
+  },
+  "cow_seg_labelsTr/topcow_ct_052.nii.gz": {
+   "sha256": "afe5162d957eabd4b705a427f2105702a7fbe7dd073978d5daef78692b6453b9",
+   "size": 69099,
+   "crc32": "cde4fd82"
+  },
+  "roi_loc_labelsTr/topcow_ct_052.txt": {
+   "sha256": "726e4ef134affb36ef9143dc201cd9884defc24fdffe5d290e0aeb36ce4ec185",
+   "size": 75,
+   "crc32": "68a75492"
+  },
+  "antpos_edges_labelsTr/topcow_ct_052.yml": {
+   "sha256": "f93c178b995b80b8081f57019021faf335de539e8416c746abbf42a5d2887f29",
+   "size": 141,
+   "crc32": "42ea5c09"
+  },
+  "imagesTr/topcow_mr_052_0000.nii.gz": {
+   "sha256": "1c70c12186f8a5d850e91cb086af15f35bfac9fd3f415b43ef403d47757e6dd9",
+   "size": 53931657,
+   "crc32": "bc699d56"
+  },
+  "cow_seg_labelsTr/topcow_mr_052.nii.gz": {
+   "sha256": "c22ab0dc453367a7f8ae0ecd69fdd041eb037f436fbcbaea413cfa842adf0793",
+   "size": 259099,
+   "crc32": "9cf8ed49"
+  },
+  "roi_loc_labelsTr/topcow_mr_052.txt": {
+   "sha256": "ca07069a3f227d40c076a428d4270d9e1b437bb8754701d81b56f04f17c1438d",
+   "size": 78,
+   "crc32": "654f0855"
+  },
+  "antpos_edges_labelsTr/topcow_mr_052.yml": {
+   "sha256": "f93c178b995b80b8081f57019021faf335de539e8416c746abbf42a5d2887f29",
+   "size": 141,
+   "crc32": "42ea5c09"
+  },
+  "imagesTr/topcow_ct_158_0000.nii.gz": {
+   "sha256": "c19db22d02ad64f98cf1750191566e87a3747c59c29153b941be3ceffb25377a",
+   "size": 23349494,
+   "crc32": "67256c6e"
+  },
+  "cow_seg_labelsTr/topcow_ct_158.nii.gz": {
+   "sha256": "1faf32d8817f82b434106ee75bb1efd50f781a619434b3db1bd4be1be7c9a907",
+   "size": 90725,
+   "crc32": "aa614909"
+  },
+  "roi_loc_labelsTr/topcow_ct_158.txt": {
+   "sha256": "9c69a7c14f65c9a7526f4abad59ebf34f0408a44e6f618b4b814db1f98f77cd4",
+   "size": 74,
+   "crc32": "e94ea5ac"
+  },
+  "antpos_edges_labelsTr/topcow_ct_158.yml": {
+   "sha256": "f6d71518c795b675cbb3cd778a417ece21747fe60770e7c786d202cec7fadc64",
+   "size": 141,
+   "crc32": "152f1410"
+  },
+  "imagesTr/topcow_mr_158_0000.nii.gz": {
+   "sha256": "a14c56d48da6bb08e0bafb42c6fc8699c3b990b1159fb3555ceb9dd36454cb9b",
+   "size": 29889324,
+   "crc32": "0b3c7dfa"
+  },
+  "cow_seg_labelsTr/topcow_mr_158.nii.gz": {
+   "sha256": "390a1039dbbebea0d66c6d1b58dc6c22e2814032217f7b856d530945534df6ee",
+   "size": 157288,
+   "crc32": "df3af526"
+  },
+  "roi_loc_labelsTr/topcow_mr_158.txt": {
+   "sha256": "92479c7bfddfa0cb659c3e4dd492595ec84f4dbcc29e64e08b71510118fa54eb",
+   "size": 77,
+   "crc32": "2e34bb7c"
+  },
+  "antpos_edges_labelsTr/topcow_mr_158.yml": {
+   "sha256": "f6d71518c795b675cbb3cd778a417ece21747fe60770e7c786d202cec7fadc64",
+   "size": 141,
+   "crc32": "152f1410"
+  },
+  "imagesTr/topcow_ct_141_0000.nii.gz": {
+   "sha256": "00aaba9630337dc1c0ace2395f2daf794be2a89c85178a8de619323e880e70bf",
+   "size": 36215797,
+   "crc32": "8500bd3b"
+  },
+  "cow_seg_labelsTr/topcow_ct_141.nii.gz": {
+   "sha256": "2800609fffd3efe356394fe1c9363574e2dd2f94f134870f20f55591c3c56b59",
+   "size": 136434,
+   "crc32": "e4305bb3"
+  },
+  "roi_loc_labelsTr/topcow_ct_141.txt": {
+   "sha256": "7c99096b1ecdff3419e5afad734f5c99df2fb50f20486faf76db9dccfd00fba3",
+   "size": 76,
+   "crc32": "14d90d94"
+  },
+  "antpos_edges_labelsTr/topcow_ct_141.yml": {
+   "sha256": "9e1d47bf8640c4eb3ced5a3d67dab969b4f33b618b84ed2be5b7d9ea8eb1bbbc",
+   "size": 141,
+   "crc32": "654d2e34"
+  },
+  "imagesTr/topcow_mr_141_0000.nii.gz": {
+   "sha256": "9fbfb9cf3094e9db61b954b792657de910281e46a4de3a9a82b3632cfa21eeb5",
+   "size": 55725162,
+   "crc32": "fef19cec"
+  },
+  "cow_seg_labelsTr/topcow_mr_141.nii.gz": {
+   "sha256": "ceee6d035a28765185ac338b623bcb481f0e07be5df467dfcc52b36dc413fbbb",
+   "size": 282183,
+   "crc32": "49f50b5d"
+  },
+  "roi_loc_labelsTr/topcow_mr_141.txt": {
+   "sha256": "af5a67496f6dae879a6dd2b3d7654af8be5080f3c2ebfdd7facaddd1c3e191e9",
+   "size": 79,
+   "crc32": "b619f130"
+  },
+  "antpos_edges_labelsTr/topcow_mr_141.yml": {
+   "sha256": "7822c8478093b0492ed69e5851af482883bf46aab086b9635a8fddbb3ebd924d",
+   "size": 141,
+   "crc32": "7c561f75"
+  },
+  "imagesTr/topcow_ct_147_0000.nii.gz": {
+   "sha256": "9c2cd582292c569205f0d4ece8ef70d2ad4e6a927462e4509d2db7ef1e4f1ac0",
+   "size": 28537413,
+   "crc32": "7fb114db"
+  },
+  "cow_seg_labelsTr/topcow_ct_147.nii.gz": {
+   "sha256": "1355e0b4657a034a0bff2b49b93d1e47bd5bd0608b1075bc3f032dfc4076c3be",
+   "size": 106139,
+   "crc32": "d387f376"
+  },
+  "roi_loc_labelsTr/topcow_ct_147.txt": {
+   "sha256": "fd32bb41f4ef9bf3d0487dad1400f464eb2a7476c027e7402d1e33e0c3846928",
+   "size": 77,
+   "crc32": "f235de43"
+  },
+  "antpos_edges_labelsTr/topcow_ct_147.yml": {
+   "sha256": "f6d71518c795b675cbb3cd778a417ece21747fe60770e7c786d202cec7fadc64",
+   "size": 141,
+   "crc32": "152f1410"
+  },
+  "imagesTr/topcow_mr_147_0000.nii.gz": {
+   "sha256": "9fe8bb5a2114acb7d40ab50247107a33bafa788a55908653ae979f160ce1faae",
+   "size": 49899876,
+   "crc32": "b0092ee6"
+  },
+  "cow_seg_labelsTr/topcow_mr_147.nii.gz": {
+   "sha256": "e15038bf44f795fd6ba44f2c4305ffff470f69417c432dc9701b286205fd1cac",
+   "size": 259151,
+   "crc32": "a2478b3f"
+  },
+  "roi_loc_labelsTr/topcow_mr_147.txt": {
+   "sha256": "310c020558301f9465be001d515d696e5286496a8f68cb6aaf6f89cbf4eee0e4",
+   "size": 79,
+   "crc32": "23db29b0"
+  },
+  "antpos_edges_labelsTr/topcow_mr_147.yml": {
+   "sha256": "f6d71518c795b675cbb3cd778a417ece21747fe60770e7c786d202cec7fadc64",
+   "size": 141,
+   "crc32": "152f1410"
+  },
+  "imagesTr/topcow_ct_039_0000.nii.gz": {
+   "sha256": "14eaa26b7cccc78ce29f13a790f22a2f0e5375efa9431397139e68e98c77ee67",
+   "size": 36130905,
+   "crc32": "123e1492"
+  },
+  "cow_seg_labelsTr/topcow_ct_039.nii.gz": {
+   "sha256": "5c2ddcc06df6330f5971517e4fb637df6daf0af32c4a4b83d5ac87df533765ca",
+   "size": 129142,
+   "crc32": "6e265bdf"
+  },
+  "roi_loc_labelsTr/topcow_ct_039.txt": {
+   "sha256": "45b0b49e0b66f1700b246cb1cb019efaf1216b07e5504334da154b820b44c4b2",
+   "size": 76,
+   "crc32": "bdc2446d"
+  },
+  "antpos_edges_labelsTr/topcow_ct_039.yml": {
+   "sha256": "9e1d47bf8640c4eb3ced5a3d67dab969b4f33b618b84ed2be5b7d9ea8eb1bbbc",
+   "size": 141,
+   "crc32": "654d2e34"
+  },
+  "imagesTr/topcow_mr_039_0000.nii.gz": {
+   "sha256": "17772c5f97954f5b4f7e7d1937c4d9382692b8a6f173d2b4eca4be2cb07fc2c5",
+   "size": 48414027,
+   "crc32": "2e4cd316"
+  },
+  "cow_seg_labelsTr/topcow_mr_039.nii.gz": {
+   "sha256": "c6c22a0f5eaefb918537338fe4997060cb90aba49820fbb312789f504b6b0c83",
+   "size": 237493,
+   "crc32": "43f68ea8"
+  },
+  "roi_loc_labelsTr/topcow_mr_039.txt": {
+   "sha256": "cdd3b504775b3a79597aed6e08a3c50b8557095257692dd539bde887e233e465",
+   "size": 78,
+   "crc32": "f5947613"
+  },
+  "antpos_edges_labelsTr/topcow_mr_039.yml": {
+   "sha256": "9e1d47bf8640c4eb3ced5a3d67dab969b4f33b618b84ed2be5b7d9ea8eb1bbbc",
+   "size": 141,
+   "crc32": "654d2e34"
+  },
+  "imagesTr/topcow_ct_062_0000.nii.gz": {
+   "sha256": "af2664a7e303b2af1d3a246eec529af7fba31464b8a6b13ca169240384472fa6",
+   "size": 22455128,
+   "crc32": "bebf7e09"
+  },
+  "cow_seg_labelsTr/topcow_ct_062.nii.gz": {
+   "sha256": "7b6c4be2e12294283c73b0a69318aa35e717fa9ef0784dcb6905e3a60dc14cb7",
+   "size": 79442,
+   "crc32": "c645fbca"
+  },
+  "roi_loc_labelsTr/topcow_ct_062.txt": {
+   "sha256": "35208a361b1c9ff4f244fb989f8ae59380ce9ab153920c3adc36854dde2bb9fc",
+   "size": 74,
+   "crc32": "7457bd37"
+  },
+  "antpos_edges_labelsTr/topcow_ct_062.yml": {
+   "sha256": "f6d71518c795b675cbb3cd778a417ece21747fe60770e7c786d202cec7fadc64",
+   "size": 141,
+   "crc32": "152f1410"
+  },
+  "imagesTr/topcow_mr_062_0000.nii.gz": {
+   "sha256": "d9ae3f69858d4034283d15ccd1ca2c143eb4d6b30fa9d8910be5807a16b44c78",
+   "size": 51337984,
+   "crc32": "2cb0832f"
+  },
+  "cow_seg_labelsTr/topcow_mr_062.nii.gz": {
+   "sha256": "52a786d12ed1fcd0de3cccb6cf6706e2714f7634dd7cf785d1170cd4a0f67eda",
+   "size": 253011,
+   "crc32": "7eed2ea0"
+  },
+  "roi_loc_labelsTr/topcow_mr_062.txt": {
+   "sha256": "0e52640bddd727777a372d2fcc56bdb353ab707734d80febee4c675397c04de3",
+   "size": 78,
+   "crc32": "b9b0e8e8"
+  },
+  "antpos_edges_labelsTr/topcow_mr_062.yml": {
+   "sha256": "f6d71518c795b675cbb3cd778a417ece21747fe60770e7c786d202cec7fadc64",
+   "size": 141,
+   "crc32": "152f1410"
+  },
+  "imagesTr/topcow_ct_046_0000.nii.gz": {
+   "sha256": "87c255bb4fa97bb2e9be456bf436127ee6f822be7f65fef32360453f0b704f40",
+   "size": 29560376,
+   "crc32": "5fef6c47"
+  },
+  "cow_seg_labelsTr/topcow_ct_046.nii.gz": {
+   "sha256": "e3e8fd35ad0a6184e2f4aea75cd1c4e3b542f7c70b15e2a1b8feb97551bf2346",
+   "size": 105187,
+   "crc32": "3eb6018d"
+  },
+  "roi_loc_labelsTr/topcow_ct_046.txt": {
+   "sha256": "554a88b65975c92eb9e1e05b8e68f1f58779624f566a99f8b55eb397c3490fa9",
+   "size": 76,
+   "crc32": "3c4f362a"
+  },
+  "antpos_edges_labelsTr/topcow_ct_046.yml": {
+   "sha256": "7abfd891c26f38d113bb02d968ce0ead3b1428df1ecaf85a093a45bf945e549c",
+   "size": 141,
+   "crc32": "da4952c6"
+  },
+  "imagesTr/topcow_mr_046_0000.nii.gz": {
+   "sha256": "1704a84ba928258252c844bcae3ba83c0553ba4fc89648a0564b762dda731c8b",
+   "size": 43791389,
+   "crc32": "0587a784"
+  },
+  "cow_seg_labelsTr/topcow_mr_046.nii.gz": {
+   "sha256": "2dba138d0661ad8e361cb8a27da4c98fef692d93a15dba8a579aded845be319b",
+   "size": 220864,
+   "crc32": "5529565b"
+  },
+  "roi_loc_labelsTr/topcow_mr_046.txt": {
+   "sha256": "d04b7b2ca0986c08d95c428c8a340a7e202a4a4c1935e34e68a6c68d7976b0a1",
+   "size": 78,
+   "crc32": "143844ef"
+  },
+  "antpos_edges_labelsTr/topcow_mr_046.yml": {
+   "sha256": "7abfd891c26f38d113bb02d968ce0ead3b1428df1ecaf85a093a45bf945e549c",
+   "size": 141,
+   "crc32": "da4952c6"
+  },
+  "imagesTr/topcow_ct_075_0000.nii.gz": {
+   "sha256": "c5c03fe53f0f552ae57ea8a679c7909fe9edb2c2ef10d02770b7e7e79f00f3f0",
+   "size": 28642213,
+   "crc32": "5445d156"
+  },
+  "cow_seg_labelsTr/topcow_ct_075.nii.gz": {
+   "sha256": "c7497e5417377191d8d51352ac5d1eaa29c6b1a231696ec2891478d8a07151e9",
+   "size": 108027,
+   "crc32": "85f616a9"
+  },
+  "roi_loc_labelsTr/topcow_ct_075.txt": {
+   "sha256": "7e788373ab82f070b4fd3e57ae35d47996431fea1fcaf40f7509d6dc60709ae1",
+   "size": 76,
+   "crc32": "2987db94"
+  },
+  "antpos_edges_labelsTr/topcow_ct_075.yml": {
+   "sha256": "f6d71518c795b675cbb3cd778a417ece21747fe60770e7c786d202cec7fadc64",
+   "size": 141,
+   "crc32": "152f1410"
+  },
+  "imagesTr/topcow_mr_075_0000.nii.gz": {
+   "sha256": "b14a851718f0416962367aa239d86e435aeab5402e2de44e5aad255578007fd3",
+   "size": 48952591,
+   "crc32": "dc3e8be2"
+  },
+  "cow_seg_labelsTr/topcow_mr_075.nii.gz": {
+   "sha256": "038b8712b58502f51a586f0effe62405a38742a2b19ce59e05889bf669d4df86",
+   "size": 251853,
+   "crc32": "ebe50f69"
+  },
+  "roi_loc_labelsTr/topcow_mr_075.txt": {
+   "sha256": "47b91b874e4a87ac515294166a8c6977716981e2d77f90fb86fe17d7eeaaf101",
+   "size": 78,
+   "crc32": "928399be"
+  },
+  "antpos_edges_labelsTr/topcow_mr_075.yml": {
+   "sha256": "f6d71518c795b675cbb3cd778a417ece21747fe60770e7c786d202cec7fadc64",
+   "size": 141,
+   "crc32": "152f1410"
+  },
+  "imagesTr/topcow_ct_155_0000.nii.gz": {
+   "sha256": "84cfb05d24ab476d613d4c1d497fe12de6016159d03c9881b11ffebc43838bf5",
+   "size": 35372055,
+   "crc32": "7b7fc01e"
+  },
+  "cow_seg_labelsTr/topcow_ct_155.nii.gz": {
+   "sha256": "3af1e5a0d5c93ba5d3d6f968c9790fb898a5d58c052cdbb07beb755d4268dbc9",
+   "size": 129361,
+   "crc32": "932af41c"
+  },
+  "roi_loc_labelsTr/topcow_ct_155.txt": {
+   "sha256": "f26c539aff4b83547343479adbeb56b88f0c9423f8e660710390fd77c5dc1c58",
+   "size": 77,
+   "crc32": "89226470"
+  },
+  "antpos_edges_labelsTr/topcow_ct_155.yml": {
+   "sha256": "9e1d47bf8640c4eb3ced5a3d67dab969b4f33b618b84ed2be5b7d9ea8eb1bbbc",
+   "size": 141,
+   "crc32": "654d2e34"
+  },
+  "imagesTr/topcow_mr_155_0000.nii.gz": {
+   "sha256": "a838b0a963a175d2bdd44292f740fb0085b7b6e8e05d079d33a7c8084b755e54",
+   "size": 54113746,
+   "crc32": "97a74564"
+  },
+  "cow_seg_labelsTr/topcow_mr_155.nii.gz": {
+   "sha256": "d9929845bd3dc2bb1649110f5c72e8dff9dd9b58ceb576c45d0989beb6669f03",
+   "size": 254831,
+   "crc32": "cc85dfc4"
+  },
+  "roi_loc_labelsTr/topcow_mr_155.txt": {
+   "sha256": "8bd0457541618181deaeeab3e4257eebcaf2667e7d8ccb25b7a31fdc99b629dd",
+   "size": 79,
+   "crc32": "cc58efac"
+  },
+  "antpos_edges_labelsTr/topcow_mr_155.yml": {
+   "sha256": "9e1d47bf8640c4eb3ced5a3d67dab969b4f33b618b84ed2be5b7d9ea8eb1bbbc",
+   "size": 141,
+   "crc32": "654d2e34"
+  },
+  "imagesTr/topcow_ct_157_0000.nii.gz": {
+   "sha256": "005de8dd46f4de99b89bc3f03c3a1b7ed942214edf1e87396d1cd0e67bb23053",
+   "size": 45258896,
+   "crc32": "35b3eec6"
+  },
+  "cow_seg_labelsTr/topcow_ct_157.nii.gz": {
+   "sha256": "8316fd38f345b212f93283608d9fdc15bdeb431462d24050fe2de069c4b0457e",
+   "size": 174194,
+   "crc32": "71e86c77"
+  },
+  "roi_loc_labelsTr/topcow_ct_157.txt": {
+   "sha256": "db9924e5b3fbdadefb93faaf0aab56a41d8df630af8ca2c078cde2d9219561f9",
+   "size": 77,
+   "crc32": "6130b2f9"
+  },
+  "antpos_edges_labelsTr/topcow_ct_157.yml": {
+   "sha256": "bf529960f832b6f754de776be233fa6495bebb50bfb3e8740eb62b340bd5240f",
+   "size": 141,
+   "crc32": "e2ebe577"
+  },
+  "imagesTr/topcow_mr_157_0000.nii.gz": {
+   "sha256": "09506305b0bc761c33da98c2af27cd546c4a3102e12de418a5ddb1f590070f38",
+   "size": 58252016,
+   "crc32": "39a8c2fe"
+  },
+  "cow_seg_labelsTr/topcow_mr_157.nii.gz": {
+   "sha256": "c3d0388f3161410b6baaa3311f7a4060c388120b3e340e7832aaace80b6c7d7d",
+   "size": 269179,
+   "crc32": "17a6e57a"
+  },
+  "roi_loc_labelsTr/topcow_mr_157.txt": {
+   "sha256": "68591092854972d42a176bd7534e3394f234e6cf59ca41c51316ab0dcda51ef7",
+   "size": 79,
+   "crc32": "a8c823ed"
+  },
+  "antpos_edges_labelsTr/topcow_mr_157.yml": {
+   "sha256": "bf529960f832b6f754de776be233fa6495bebb50bfb3e8740eb62b340bd5240f",
+   "size": 141,
+   "crc32": "e2ebe577"
+  }
+ }
+}

@@ -1,7 +1,9 @@
 """Exp 4, Lung250M-4B: vessel-cloud registration, affine + SVF.
 
     python run_lung.py TASK [--cases ...] [--methods ...] [--shard I N]
-        TASK: tune | main
+        TASK: affine (affine only, all methods, 10 cases)
+              main   (affine + SVF on an 8 mm lattice, 5 cases)
+              tune   (regularisation sweep; not run: CPU time)
 
 Fixed = case_XXX_1, moving = case_XXX_2 (see preprocess_lung.py).
 TRE is measured on the CorrField keypoints (automatic correspondences
@@ -27,15 +29,17 @@ PREP = f'{DATA}/lung_prep'
 RES = f'{HERE}/results'
 
 CFG = dict(
-    nonlin_vx=4.,          # SVF lattice (mm), same for all methods
+    nonlin_vx=8.,          # SVF lattice (mm), same for all methods (CPU time)
+    n_test=5,              # affine+SVF: first N test cases (~5 min per run)
+    n_test_affine=10,      # affine only: all 10 test cases
     nonlin_factor=1.,      # global regularisation factor (tuned per family)
     n_vox=20000,           # voxel-cloud subsample for chamfer (CPU)
 )
-# regularisation factors per method (tuned on the 2 tuning cases;
-# see results/lung_tune.csv)
+# regularisation factors per method: nitorch defaults (1). The 2 tuning
+# cases were NOT used: no CPU time was left for a tuning sweep.
 FACTOR = dict(edt=1., edt_sym=1., edt_c=1., dice=1., cham_vox=1.,
               cham_skel=1., cpd=1.)
-METHODS = ['edt', 'edt_sym', 'edt_c', 'dice', 'cham_vox', 'cham_skel', 'cpd']
+METHODS = ['edt', 'edt_sym', 'edt_c', 'dice', 'cham_skel', 'cpd']   # cham_vox: CPU
 
 
 def files(cid, side):
@@ -90,7 +94,7 @@ def jacobian_stats(affine, nonlin, roi_pts, step=4.):
     axes = [np.arange(a, b, step) for a, b in zip(lo, hi)]
     g = np.stack(np.meshgrid(*axes, indexing='ij'), -1)
     y = transform(g.reshape(-1, 3), affine, nonlin).reshape(g.shape)
-    J = np.stack([np.gradient(y[..., i], step, axis=(0, 1, 2))
+    J = np.stack([np.stack(np.gradient(y[..., i], step), -1)
                   for i in range(3)], -2)           # (..., 3 out, 3 in)
     det = np.linalg.det(J)
     near = cKDTree(roi_pts).query(g.reshape(-1, 3), workers=2)[0] <= 10
@@ -126,7 +130,9 @@ def evaluate(cid, affine, nonlin):
 
 def run(task, methods, cases, shard, factors=None):
     sp = json.load(open(f'{PREP}/split.json'))
-    ids = cases.split(',') if cases else sp['tune' if task == 'tune' else 'test']
+    ids = cases.split(',') if cases else (
+        sp['tune'] if task == 'tune' else
+        sp['test'][:CFG['n_test_affine' if task == 'affine' else 'n_test']])
     sfx = f'_{shard[0]}of{shard[1]}' if shard[1] > 1 else ''
     out = Writer(f'{RES}/lung_{task}{sfx}.csv')
     jobs = []
@@ -146,8 +152,10 @@ def run(task, methods, cases, shard, factors=None):
         meta = json.load(open(f'{PREP}/{cid}/meta.json'))
         fix, mov = files(cid, 'fix'), files(cid, 'mov')
         args = ['-v', '0'] + method_args(meth, fix, mov) + [
-            '@affine', 'affine', '-o', 'false',
-            '@nonlin', 'svf', fac, '-v', CFG['nonlin_vx'], 'mm', '-o', 'false']
+            '@affine', 'affine', '-o', 'false']
+        if task != 'affine':
+            args += ['@nonlin', 'svf', fac, '-v', CFG['nonlin_vx'], 'mm',
+                     '-o', 'false']
         try:
             A, nonlin, sec = C.register(args)
             err = ''
@@ -159,7 +167,7 @@ def run(task, methods, cases, shard, factors=None):
         if err:
             row.update(error=err)
         else:
-            row.update(evaluate(cid, aff_obj, nonlin))
+            row.update(evaluate(cid, aff_obj, nonlin if task != 'affine' else None))
             row.update(sec=sec, rss_mb=C.maxrss_mb(), error='')
         out.write(row)
         print(f'[{time.time() - t0:7.0f}s] {key}: TRE {row.get("tre_mean", np.nan):.2f} '
@@ -170,7 +178,7 @@ def run(task, methods, cases, shard, factors=None):
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser()
-    p.add_argument('task', choices=['tune', 'main'])
+    p.add_argument('task', choices=['tune', 'main', 'affine'])
     p.add_argument('--cases')
     p.add_argument('--methods', nargs='*', default=METHODS)
     p.add_argument('--factors', nargs='*', type=float)
