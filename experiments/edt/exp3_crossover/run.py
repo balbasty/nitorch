@@ -1,14 +1,21 @@
 """Exp 3: compute / memory crossover, EDT loss vs point-cloud losses (CPU).
 
 Usage:
-    python run.py                   # full grid -> results/raw.csv
-    python run.py plot              # results/*.png + results/crossover.csv
+    NI_COMPILED_BACKEND=TS python run.py        # full grid -> results/ts/raw.csv
+    NI_COMPILED_BACKEND=C  python run.py        # full grid -> results/c/raw.csv
+    NI_COMPILED_BACKEND=C  python run.py plot   # results/c/*.png + crossover.csv
+
+The nitorch grid backend (TorchScript "TS" or compiled C++ "C") is read
+from NI_COMPILED_BACKEND (default TS); every worker checks that this backend
+was actually loaded. Set EXP3_NOTE to describe machine load in machine.json.
     python run.py worker '<json>'   # one measurement (internal)
 
 Each measurement runs in its own subprocess (clean peak RSS via
 resource.getrusage(RUSAGE_SELF).ru_maxrss), pinned to ONE thread.
 """
 import os
+os.environ.setdefault('NI_COMPILED_BACKEND', 'TS')
+BACKEND = os.environ['NI_COMPILED_BACKEND'].upper()
 for _v in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
     os.environ[_v] = '1'
 import sys, json, time, resource, subprocess, platform, csv
@@ -16,7 +23,7 @@ import warnings
 warnings.filterwarnings('ignore')
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RES = os.path.join(HERE, 'results')
+RES = os.path.join(HERE, 'results', BACKEND.lower())
 sys.path.insert(0, os.path.abspath(os.path.join(HERE, '..', '..', '..')))
 
 CONFIG = dict(
@@ -105,6 +112,10 @@ def worker(cfg):
     import numpy as np
     import torch
     torch.set_num_threads(1)
+    from nitorch._C.grid import COMPILED_BACKEND
+    if COMPILED_BACKEND != BACKEND:
+        raise RuntimeError(f'requested backend {BACKEND}, '
+                           f'loaded {COMPILED_BACKEND}')
     from nitorch import spatial
     from nitorch.tools.registration.losses.edt import distance_map, edt
     from nitorch.tools.registration.losses.points import chamfer, gmm
@@ -274,8 +285,8 @@ def main():
                 ncpu=os.cpu_count(), threads=1, torch=torch.__version__,
                 scipy=scipy.__version__, python=platform.python_version(),
                 config=CONFIG, wall_s=time.time() - t0,
-                note='4 cores shared with 2 other experiment agents; '
-                     'nitorch non-compiled (TorchScript) backend')
+                backend=BACKEND,
+                note=os.environ.get('EXP3_NOTE', ''))
     with open(os.path.join(RES, 'machine.json'), 'w') as f:
         json.dump(info, f, indent=1)
 

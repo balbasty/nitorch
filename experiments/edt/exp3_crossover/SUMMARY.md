@@ -3,7 +3,7 @@
 **Setup.**
 - CPU only, 1 thread per method; the 4 cores were shared with 2 other experiments, so expect noise of about ±20%.
 - Each timing is the median of 3 calls, one subprocess per configuration, seed 1234. Peak RSS includes about 0.6 GB of imports.
-- nitorch used its non-compiled TorchScript backend.
+- nitorch used its **TorchScript (TS)** grid backend, not the compiled C++ one, which slows the EDT side (`grid_pull`/`grid_grad`/`grid_push`) but not chamfer, CPD or the k-d tree. A re-run with the compiled backend goes to `results/c/` (see "TS vs C" below, once available).
 - The schedule is 3 pyramid levels (V, V/2, V/4 per side) × 20 iterations. The whole grid ran in 16.5 min.
 - Methods:
   - **dense EDT**: `EDTLoss` on the full grid;
@@ -12,7 +12,7 @@
   - **k-d tree**: a static scipy `cKDTree` on the fixed points, queried at the warped moving points.
 - No GPU was available, so the handoff's GPU (KeOps / pytorch3d) comparison is still unmeasured.
 
-Full table: `results/crossover.csv` (extrapolated values are dashed in the plots). Plots: `results/time_iter.png`, `results/time_total.png`, `results/memory.png`.
+Full table: `results/ts/crossover.csv` (extrapolated values are dashed in the plots). Plots: `results/ts/time_iter.png`, `results/ts/time_total.png`, `results/ts/memory.png`.
 
 ## Crossover N = M (EDT is faster above this N)
 | | V | dense vs chamfer | dense vs CPD | sparse vs chamfer | sparse vs k-d tree |
@@ -57,4 +57,4 @@ Peak memory:
 - Re-run alone on an idle machine before quoting numbers in a paper.
 - Profile the ~0.1 s floor of single-channel `grid_pull`/`grid_grad`.
 - A k-d-tree chamfer (static fixed tree) is the strongest point baseline and should be the reference in Exp 4.
-- Configurations that timed out or were skipped for memory are marked in `results/raw.csv`. The skip of chamfer at N=1e6, K=1 came from an over-conservative memory estimate, not a real out-of-memory failure.
+- Configurations that timed out or were skipped for memory are marked in `results/ts/raw.csv`. The skip of chamfer at N=1e6, K=1 came from an over-conservative memory estimate, not a real out-of-memory failure.

@@ -36,5 +36,6 @@
   "edt_pre_npoints": 100000
  },
  "wall_s": 987.1679418087006,
- "note": "4 cores shared with 2 other experiment agents; nitorch non-compiled (TorchScript) backend"
+ "note": "4 cores shared with 2 other experiment agents; nitorch non-compiled (TorchScript) backend",
+ "backend": "TS"
 }
