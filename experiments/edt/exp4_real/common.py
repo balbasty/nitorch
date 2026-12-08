@@ -233,6 +233,9 @@ def full_affine(affine):
     return aff.detach().cpu().numpy()
 
 
+LAST = {}     # objects of the last `register` call (affine, nonlin)
+
+
 def register(args, quiet=True):
     """Run `nitorch register ARGS` in process.
 
@@ -262,6 +265,8 @@ def register(args, quiet=True):
     finally:
         cli_mod.run = orig
     sec = time.perf_counter() - t0
+    LAST.clear()
+    LAST.update(captured)
     aff = captured.get('affine')
     A = full_affine(aff) if aff is not None else np.eye(4)
     return A, captured.get('nonlin'), sec

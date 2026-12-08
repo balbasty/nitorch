@@ -32,7 +32,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common as C  # noqa: E402
 
 DATA = '/home/user/data'
-MARGIN = 20.          # mm around the CoW ROI
+MARGIN = 10.          # mm around the CoW ROI (10 rather than 20: CPU time)
+RECENTRE = True       # world origin at the ROI centre
 FINE = 0.45           # axes finer than this are pooled to ~0.6 mm
 
 
@@ -86,6 +87,12 @@ def prep_topcow_one(cid, src, dst):
         img, lab = img[sl], lab[sl]
         aff_c = aff.copy()
         aff_c[:3, 3] = C.vox2world(lo, aff)
+        # Re-centre the world frame on the ROI centre (each scan has its
+        # own frame anyway: the CTA and MRA frames are unrelated). Some
+        # scans sit > 1 m from the origin (e.g. z = 1200 mm), where the
+        # image-based affine fits diverge (see SUMMARY / the xfail test).
+        centre = C.vox2world(loc + (size - 1) / 2, aff) if RECENTRE else 0 * loc
+        aff_c[:3, 3] -= centre
         # landmarks on native labels
         lmk = C.junction_landmarks(lab, aff_c)
         vx = C.voxel_size(aff_c)
@@ -111,7 +118,8 @@ def prep_topcow_one(cid, src, dst):
         meta[mod] = dict(shape=list(img.shape), vx=C.voxel_size(aff_c).tolist(),
                          pool=f, n_vox=int(len(vox)), n_skel=int(len(sk)),
                          n_lmk=len(lmk), classes=[int(c) for c in np.unique(lab) if c],
-                         com=vox.mean(0).tolist())
+                         com=vox.mean(0).tolist(),
+                         world_shift=np.asarray(centre).tolist())
     with open(f'{dst}/meta.json', 'w') as fobj:
         json.dump(meta, fobj, indent=1)
     return meta

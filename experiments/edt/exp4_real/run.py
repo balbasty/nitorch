@@ -42,7 +42,7 @@ CFG = dict(
     edt_mi_factor=1.0,       # weight of MI in EDT + MI (tuned)
     capture_levels=[(10, 7.5), (20, 15.), (30, 22.5), (40, 30.)],
     capture_draws=5,         # handoff: 20 per level; reduced for CPU time
-    capture_cases=3,         # first N test cases
+    capture_cases=5,         # first N test cases
     branch_levels=[0.1, 0.2, 0.3, 0.4, 0.5],
     branch_draws=1,
     noise_levels=[(0.25, 0.1), (0.5, 0.2), (1.0, 0.3)],  # (FP volume, boundary flips)
@@ -290,7 +290,7 @@ def topcow(task, methods, cases, shard):
             for m in methods:
                 jobs.append((cid, m, 'ref', None))
         elif task == 'tune':
-            for w in [0.1, 0.3, 1., 3., 10.]:
+            for w in [0.1, 1., 10.]:
                 jobs.append((cid, 'edt_mi', f'w{w}', w))
             for m in methods:
                 jobs.append((cid, m, 'ref', None))
