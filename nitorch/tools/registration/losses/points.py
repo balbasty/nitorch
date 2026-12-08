@@ -67,30 +67,17 @@ about `CHUNK_ELEMENTS` elements), so that memory is `O(chunk x M)`.
 These functions compute gradients analytically and are not meant to be
 differentiated by autograd.
 
-Integration (design note, not implemented)
-------------------------------------------
-* nitorch's transforms pull: phi maps fixed-space coordinates to moving
-  space. The natural point term therefore warps the *fixed* landmarks,
-  `x_n = phi(p_n)`, and compares them with the static moving landmarks:
-  call these losses as `loss(phi(p), q)`. Then side='forward' (mean over
-  the fixed landmarks of the distance to the nearest moving landmark) is
-  the point analogue of `edt`.
-* Affine: `x_n = A p_n`. Chain rule, exact GN: `g_A = sum_n g_n [p_n;1]^T`,
-  `H_A = sum_n [p_n;1][p_n;1]^T (x) diag(h_n)`, then through the Lie
-  basis `dA/dtheta` as in the affine image pipeline (no grid involved).
-* Dense (displacement/velocity on the fixed lattice): sample the
-  displacement at the voxel coordinates of `p_n` (`grid_pull`, linear),
-  call the loss, and splat `g` back with the adjoint (`grid_push`, same
-  weights). Push `h` with the same weights `w_i` (not `w_i^2`): since
-  `sum_i w_i = 1`, `diag(w_i h)` majorises the GN block `w w^T h`, so the
-  result stays PSD and a valid preconditioner. For SVF/geodesic models,
-  use the same small-deformation approximation as the image losses.
-* Code: a `PointSimilarity` term next to `Similarity` in `pairwise_*`
-  (added to the image terms; with estimated parameters, the point term
-  is an NLL on the same scale as the image NLLs), with `prior_variance`
-  set from the fixed grid (`grid_variance`), and a CLI block
-  `@points <loss> --fix f --mov m [--weight w]` reading landmark files
-  (csv/fcsv/json) in RAS mm.
+Integration
+-----------
+`nitorch register` uses these losses through
+`registration.pairwise_points.PointSimilarity` (CLI: `@points`): the
+warped cloud is always the first argument (`moving` here) and the static
+cloud the second, whatever the space in which the term is evaluated, so
+that `side='reverse'` (`--match static`) sums over the static points.
+Gradients wrt the warped points are pushed onto the nonlinear lattice
+with the linear weights used to sample the displacement (pushing `h`
+with the same weights majorises the Gauss-Newton blocks), or mapped to
+the affine parameters by an exact Gauss-Newton chain rule.
 """
 import math
 import torch

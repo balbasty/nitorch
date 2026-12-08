@@ -102,6 +102,11 @@ def run(
         affine = make_affine(affine)
     if not isinstance(nonlin, objects.NonLinModel) and nonlin:
         images = list(last_level.images())
+        if not images:
+            # points only: mean space of the point sets
+            for term in objects.SumSimilarity([last_level]):
+                if isinstance(term, PointSimilarity):
+                    images += [term.fixed, term.moving]
         nonlin = make_nonlin(images, nonlin)
 
     # --- prepare optimizers if not provided ---
