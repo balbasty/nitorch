@@ -1,0 +1,23 @@
+{
+ "record": 10046885,
+ "licence": {
+  "id": "cc-by-4.0"
+ },
+ "files": {
+  "cloudsTs.zip": {
+   "md5": "428baf03c58823d69d6b6abee037ebc6",
+   "sha256": "a0a4788b26cb8dcf5663cfbe6c9ec2c7c36081aa40083ba2360895ecbf9be698",
+   "size": 29145483
+  },
+  "cloudsTr.zip": {
+   "md5": "9734431b0ccc1b69b1d4cb16fec69aa3",
+   "sha256": "cb147eedb2cbb1b26b7da7c140704372ba3d5142ad262d0e225f7b37a5561d67",
+   "size": 101830240
+  },
+  "corrfieldTr.zip": {
+   "md5": "aa8b4e67769e0f061417ca497c0f504d",
+   "sha256": "153e9154465dd624879e6033f47e781925a4669d23ee6285106efdda26e6b912",
+   "size": 9998975
+  }
+ }
+}
