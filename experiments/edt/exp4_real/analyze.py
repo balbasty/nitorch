@@ -245,24 +245,24 @@ def topcow_stress(md, task, xcol, xlabel):
     md.append('\n'.join(lines))
 
 
-def lung(md):
-    df = load('lung_main*.csv')
+def lung(md, task='main', label='affine + SVF (8 mm lattice)'):
+    df = load(f'lung_{task}*.csv')
     if df is None:
         return
     methods = [m for m in ['edt', 'edt_sym', 'edt_c', 'dice', 'cham_vox',
                            'cham_skel', 'cpd'] if m in set(df.method)]
-    md.append(f'\n### Lung250M-4B affine + SVF, {df.case.nunique()} cases '
+    md.append(f'\n### Lung250M-4B {label}, {df.case.nunique()} cases '
               f'(TRE on CorrField keypoints)\n')
     md.append(fmt_table(df, ['init_tre', 'tre_mean', 'tre_ves', 'tre_p95', 'cl_mean',
                              'recall_2mm', 'pct_negJ', 'sdlogj', 'sec'], methods))
     st = pd.concat([paired(df, m, 'edt', methods) for m in ['tre_mean', 'tre_ves', 'cl_mean']])
-    st.to_csv(f'{RES}/lung_main_stats.csv', index=False)
+    st.to_csv(f'{RES}/lung_{task}_stats.csv', index=False)
     md.append('\nPaired vs `edt`\n')
     md.append(stats_table(st))
-    boxplot(df, 'tre_mean', methods, f'{RES}/lung_main_tre.png',
-            'Lung250M-4B: keypoint TRE (affine+SVF)', 'mean TRE per case (mm)')
-    boxplot(df, 'cl_mean', methods, f'{RES}/lung_main_cl.png',
-            'Lung250M-4B: centreline distance', 'centreline mean distance (mm)')
+    boxplot(df, 'tre_mean', methods, f'{RES}/lung_{task}_tre.png',
+            f'Lung250M-4B: keypoint TRE ({label})', 'mean TRE per case (mm)')
+    boxplot(df, 'cl_mean', methods, f'{RES}/lung_{task}_cl.png',
+            f'Lung250M-4B: centreline distance ({label})', 'centreline mean distance (mm)')
 
 
 if __name__ == '__main__':
@@ -274,7 +274,8 @@ if __name__ == '__main__':
     topcow_capture(md, main)
     topcow_stress(md, 'branch', 'frac', 'fraction of branches removed (target)')
     topcow_stress(md, 'noise', 'level', 'noise level')
-    lung(md)
+    lung(md, 'affine', 'affine only')
+    lung(md, 'main')
     with open(f'{RES}/tables.md', 'w') as f:
         f.write('\n'.join(md) + '\n')
     print('\n'.join(md))
