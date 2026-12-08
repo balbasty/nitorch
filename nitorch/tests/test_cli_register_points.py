@@ -448,3 +448,23 @@ def test_images_and_points_run(image_pair, tmp_path, capture_run):
     nonlin = capture_run['nonlin']
     assert torch.allclose(nonlin.voxel_size.double(),
                           torch.full([3], 4., dtype=torch.double), atol=1e-4)
+
+
+def test_point_levels_pad_like_loss():
+    """A multi-valued `@points` factor shorter than the pyramid is padded
+    (finest first) then reversed, as `@loss` factors"""
+    from types import SimpleNamespace
+    from nitorch.tools.registration.pairwise_makeobj import make_point_loss
+    from nitorch.tools.registration.pairwise_points import PointSet
+    pts = torch.as_tensor(ellipsoid(50))
+    sim = PointSimilarity(make_point_loss('gmm'), PointSet(pts),
+                          PointSet(pts))
+    dat = torch.rand([1, 8, 8, 8])
+    img = objects.ImagePyramid(dat, levels=[0], affine=torch.eye(4))
+    images = [objects.Similarity('mse', img, img) for _ in range(4)]
+    options = SimpleNamespace(pyramid=SimpleNamespace(concurrent=False))
+    levels = cli_mod._point_levels(options, images, [(sim, [1., 0.5])],
+                                   None)
+    factors = [[t for t in level if isinstance(t, PointSimilarity)][0].factor
+               for level in levels]
+    assert factors == pytest.approx([0.5, 0.5, 0.5, 1.])

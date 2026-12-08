@@ -1564,17 +1564,19 @@ class PointGMM(PointLoss):
         if fresh:
             s2 = w_ = None
         update = grad or hess
-        if (update or fresh) and self.em_iter > 0:
+        if fresh or (update and self.em_iter > 0):
             # EM passes (the last one is the evaluation pass of `gmm`,
-            # which returns the next update)
+            # which returns the next update). With em_iter=0 and no
+            # stored state, the initial estimate is computed once and
+            # stored, so that later evaluations do not re-initialise it.
             s2, w_ = gmm(moving, fixed, sigma, w, grad=False, hess=False,
                          sigma_init=None if s2 is None else s2.sqrt(),
-                         w_init=w_, max_iter=self.em_iter - 1,
+                         w_init=w_, max_iter=max(self.em_iter - 1, 0),
                          return_params=True, **kwargs)[-1]
         out = gmm(moving, fixed, sigma, w, grad=grad, hess=hess,
                   sigma_init=None if s2 is None else s2.sqrt(), w_init=w_,
                   max_iter=0, **kwargs)
-        if update or fresh:
+        if fresh or (update and self.em_iter > 0):
             # (if sigma or w is fixed, its "estimate" is that value)
             self._sigma2, self._w = s2, w_
         return out

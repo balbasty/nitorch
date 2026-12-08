@@ -228,8 +228,9 @@ def _point_levels(options, image_levels, point_terms, nonlin):
     for i in range(nb_levels):
         level = []
         for term, factors in point_terms:
-            k = min(i, len(factors) - 1)
-            level.append(term.copy_level() * (factors[k] / factors[-1]))
+            # pad to the number of levels, then reverse (as @loss)
+            f = py.ensure_list(list(factors), nb_levels)[::-1]
+            level.append(term.copy_level() * (f[i] / f[-1]))
         levels.append(level)
     if concurrent:
         terms = [term for term, _ in point_terms]
@@ -790,7 +791,7 @@ def build_points(options, device):
     Returns
     -------
     terms : list[(PointSimilarity, list[float])]
-        Point terms and their factors (one per level, coarse to fine)
+        Point terms and their factors (as given: finest level first)
     clouds : dict[str, (PointSet, {'fix', 'mov'})]
         Point sets, by name (`--name`, else first file name), for
         `@nonlin --fov`.
@@ -814,14 +815,14 @@ def build_points(options, device):
                        rho=getattr(term, 'rho', None))
         space = _term_space(term, '@points ' + term.name)
         spaces = ['fixed', 'moving'] if space == 'both' else [space]
-        factors = py.ensure_list(term.factor)[::-1]
+        factors = py.ensure_list(term.factor)   # finest first
         for sp in spaces:
             sim = PointSimilarity(
                 make_point_loss(term.name, **lossopt),
                 clouds_['mov'], clouds_['fix'], factor=1., space=sp,
                 shared_noise=getattr(term, 'shared_noise', False),
                 spacing=getattr(term, 'spacing', 'nn'))
-            sim = sim * (factors[-1] / len(spaces))
+            sim = sim * (factors[0] / len(spaces))
             terms.append((sim, factors))
     return terms, all_clouds
 

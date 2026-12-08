@@ -492,7 +492,8 @@ def _nonlin_step_size(nonlin, targets):
         for weights, lat2tgt in stats:
             d = delta.matmul(lat2tgt.T.to(delta)).square_().sum(-1)
             rms2 += (d * weights.to(d)).sum() / len(d)
-        return (rms2 / total).clamp_min(0).sqrt().item()
+        # (no target inside the lattice: total == 0 -> guard against NaN)
+        return (rms2 / max(float(total), 1e-12)).clamp_min(0).sqrt().item()
     return step_size
 
 

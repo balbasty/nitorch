@@ -1788,6 +1788,8 @@ class ShootModel(NonLinModel):
                                         return_inverse=True, displacement=True,
                                         inversion=self.inversion,
                                         fast=self.fast)
+        else:
+            grid, igrid = self._cache, self._icache
         if cache_result:
             self._cache = grid
             self._icache = igrid

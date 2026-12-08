@@ -338,3 +338,26 @@ def test_state_carried_across_levels():
     finally:
         pr._carry_point_states = orig
     assert len(seen) == 1 and seen[0] is not None
+
+
+def test_affine_shoot_fixed_space():
+    """affine + shoot with a point term in fixed space: the cached
+    shoot transform is read back (regression: UnboundLocalError)"""
+    A = _true_affine('rigid')
+    fixed, moving, moved = _clouds(A, n=400, outliers=0.)
+    sim = PointSimilarity(make_point_loss('gmm'), PointSet(moving),
+                          PointSet(fixed), space='fixed')
+    space_ = mean_space(pointsets=[sim.fixed, sim.moving],
+                        voxel_size=8, pad=10)
+    nonlin = objects.ShootModel()
+    nonlin.set_dat(space_.shape, affine=space_.affine.to(DTYPE), dtype=DTYPE)
+    from nitorch.tools.registration.pairwise_makeobj import (
+        make_nonlin_optim, make_affine_optim)
+    aff = make_affine('rigid', position='sym')
+    optim = make_nonlin_optim('gn', 2, nonlin=nonlin, max_iter=3)
+    aoptim = make_affine_optim('gn', 2, max_iter=10)
+    aff, nonlin = run(sequential_pyramid(sim, levels=2), aff, nonlin,
+                      aoptim, optim, verbose=0)
+    tre0 = (fixed - moved).norm(dim=-1).mean().item()
+    tre = _tre(fixed, moved, aff, nonlin)
+    assert tre < 0.5 * tre0, (tre0, tre)

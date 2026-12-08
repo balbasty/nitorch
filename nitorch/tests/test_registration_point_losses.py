@@ -735,3 +735,17 @@ def test_paired_translation():
     for loss in (losses.PointTukey(), losses.PointStudent()):
         t = _translation_fit(loss, x, y, 50)
         assert (t - t_true).abs().max() < 1e-3, (loss, t)
+
+
+def test_gmm_em_iter0_initialises_once():
+    """em_iter=0 and no state: the initial sigma2/w are stored, so they
+    do not follow the warped points at later calls"""
+    from nitorch.tools.registration.losses.points import PointGMM
+    g = torch.Generator().manual_seed(0)
+    fixed = torch.randn([60, 3], generator=g, dtype=torch.double) * 5
+    loss = PointGMM(em_iter=0)
+    loss.loss(fixed + 1, fixed)
+    s2 = loss.get_state()['sigma2']
+    assert s2 is not None
+    loss.loss(fixed + 3, fixed)
+    assert torch.equal(loss.get_state()['sigma2'], s2)
