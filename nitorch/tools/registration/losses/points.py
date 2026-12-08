@@ -1515,10 +1515,11 @@ class PointGMM(PointLoss):
     alternating with the registration as in CPD: each call of
     `loss_grad` or `loss_grad_hess` runs `em_iter` EM passes from the
     stored parameters, evaluates the MAP objective (and its exact
-    gradient) at the resulting parameters, and stores their next EM
-    update (computed in the same pass) for the next call. `loss` (e.g.
-    in a line search) evaluates at the stored parameters without
-    changing them. `clear_state` resets them.
+    gradient) at the resulting parameters, and stores these parameters.
+    `loss` (e.g. in a line search) evaluates at the stored parameters
+    without changing them, so that a line search sees the same function
+    as the gradient evaluation that started it. `clear_state` resets
+    them.
     """
 
     options = ['side', 'volume', 'prior_variance', 'prior_dof',
@@ -1576,14 +1577,20 @@ class PointGMM(PointLoss):
         if fresh:
             s2 = w_ = None
         update = grad or hess
-        max_iter = self.em_iter if (update or fresh) else 0
+        if (update or fresh) and self.em_iter > 0:
+            # EM passes (the last one is the evaluation pass of `gmm`,
+            # which returns the next update)
+            s2, w_ = gmm(moving, fixed, sigma, w, grad=False, hess=False,
+                         sigma_init=None if s2 is None else s2.sqrt(),
+                         w_init=w_, max_iter=self.em_iter - 1,
+                         return_params=True, **kwargs)[-1]
         out = gmm(moving, fixed, sigma, w, grad=grad, hess=hess,
                   sigma_init=None if s2 is None else s2.sqrt(), w_init=w_,
-                  max_iter=max_iter, return_params=True, **kwargs)
+                  max_iter=0, **kwargs)
         if update or fresh:
-            self._sigma2, self._w = out[-1]
-        out = out[:-1]
-        return out if len(out) > 1 else out[0]
+            # (if sigma or w is fixed, its "estimate" is that value)
+            self._sigma2, self._w = s2, w_
+        return out
 
     def clear_state(self):
         self._sigma2 = self._w = None
