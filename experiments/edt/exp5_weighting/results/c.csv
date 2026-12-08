@@ -63,3 +63,7 @@ s1|both|dct2|one-sided|quadratic|aff,1,both,dct2,one-sided,quadratic,False,0.323
 s1|both|dct2|one-sided|cauchy|aff,1,both,dct2,one-sided,cauchy,False,0.323944,5.64007,5.88234,8.4893,5.12261,5.50613,8.67553,4.78278,0.743995,0,,,,46,2.39911,0,0.135235
 s1|both|dct2|symmetric|quadratic|aff,1,both,dct2,symmetric,quadratic,False,0.323944,13.8824,1.76934,2.65964,5.12261,1.68809,2.71293,4.78278,1.04544,0,,,,39,1.80921,0,0.255298
 s1|both|dct2|symmetric|cauchy|aff,1,both,dct2,symmetric,cauchy,False,0.323944,10.6083,0.471141,0.617597,5.12261,0.476298,0.63623,4.78278,1.00664,0,,,,37,1.81356,0,1.86869
+s0|fix|replicate|symmetric|cauchy|nl,0,fix,replicate,symmetric,cauchy,True,0.969697,183.805,2.0286,4.39613,2.02103,1.96857,5.23938,1.93932,0.953597,59,0.965246,1.6975,,144,-0.0924538,0.0357251,26.545
+s0|fix|dct2|symmetric|cauchy|nl,0,fix,dct2,symmetric,cauchy,True,0.969697,189.185,2.03864,4.96607,2.02103,1.99186,5.15609,1.93932,0.959508,58,1.03766,1.78427,,139,-0.116106,0.0346221,27.5993
+s0|mov|replicate|symmetric|cauchy|nl,0,mov,replicate,symmetric,cauchy,True,0.506494,206.712,5.51388,15.1143,2.02103,5.16848,14.0412,1.93932,1.00062,81,0.730892,1.69231,,174,-0.11295,0.0625856,38.755
+s0|mov|dct2|symmetric|cauchy|nl,0,mov,dct2,symmetric,cauchy,True,0.506494,220.442,6.03721,12.34,2.02103,6.12259,12.5104,1.93932,0.990962,74,0.853284,1.79686,,160,0.203795,0.0754651,19.513
