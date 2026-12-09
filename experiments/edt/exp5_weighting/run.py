@@ -43,6 +43,7 @@ import time
 import argparse
 import resource
 import gc
+import contextlib
 
 os.environ.setdefault('OMP_NUM_THREADS', '1')
 import numpy as np  # noqa: E402
@@ -52,7 +53,8 @@ torch.set_num_threads(1)
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 from common import shapes, raster, transforms as T  # noqa: E402
-from common import register as R, local_jacobian as LJ  # noqa: E402
+from common import register as R  # noqa: E402
+from nitorch.tools.registration import modulation as MOD  # noqa: E402
 from scipy import ndimage  # noqa: E402
 
 RESULTS = os.path.join(HERE, 'results')
@@ -75,7 +77,7 @@ CFG = dict(
            local_lams=['1', 'auto'],
            vx=[0.5, 1., 2.], dofs=[0.1, 1., 10., 100., 1000., 10000.]),
     b=dict(seeds=[0, 1], magnitudes=[4., 8.],
-           modulations=['none', 'const', 'local']),
+           modulations=['affine', 'local', 'cheap']),
     c=dict(seeds=[0, 1], crops=['none', 'fix', 'mov', 'both'],
            bounds=['replicate', 'dct2'], sides=['one-sided', 'symmetric'],
            penalties=['quadratic', 'cauchy'], fix_xmin=-8., mov_xmax=10.,
@@ -162,8 +164,8 @@ def shared_points(tree, keep_fix, keep_mov, step=1.):
 
 
 def edt_args(fix, mov, penalty='quadratic', side='one-sided', lam='auto',
-             bound='replicate', modulate=None):
-    args = ['@loss', 'edt']
+             bound='replicate', modulate=None, cheap=False):
+    args = ['@loss', 'edt'] + (['--cheap'] if cheap else [])
     if side == 'symmetric':
         args += ['-s']
     if penalty == 'cauchy':
@@ -175,13 +177,10 @@ def edt_args(fix, mov, penalty='quadratic', side='one-sided', lam='auto',
                    '@@mov', mov, '-b', bound, '-o', 'false', *mod]
 
 
-def run_one(args, bif, cl, psi, ctx=None, local=False):
+def run_one(args, bif, cl, psi, ctx=None):
     vel_mod = []
     with R.Recorder() as rec:
-        if local:
-            with LJ.use_local_jacobian(vel_mod):
-                aff, nl, sec = R.register(['-v', '0'] + args)
-        elif ctx is not None:
+        if ctx is not None:
             with ctx:
                 aff, nl, sec = R.register(['-v', '0'] + args)
         else:
@@ -301,12 +300,27 @@ def part_a(cfg, wr, budget):
                                                      '-o', 'false']
         if nonlin:
             args += NONLIN + OPTIM
-        ctx = R.edt_prior_dof(dof) if dof is not None else None
-        res, levels = run_one(args, bif, cl, psi, ctx, local=local)
+        # (local: library local modulation with --cheap, the variant of
+        # the former monkeypatch; otherwise the affine-only modulation)
+        if local:
+            args = args[:2] + ['--cheap'] + args[2:]
+        ctx = (R.edt_prior_dof(dof) if dof is not None else
+               local_switch(local))
+        res, levels = run_one(args, bif, cl, psi, ctx)
         row = dict(key=key, sweep=sweep, seed=seed, penalty=pen, lam=lam,
                    vx=vx, nonlin=nonlin, prior_dof=dof, side=side,
                    local=local, **res)
         wr.write(row, levels)
+
+
+@contextlib.contextmanager
+def local_switch(flag):
+    orig = MOD.LOCAL_JACOBIAN
+    MOD.LOCAL_JACOBIAN = flag
+    try:
+        yield
+    finally:
+        MOD.LOCAL_JACOBIAN = orig
 
 
 def part_b(cfg, wr, budget):
@@ -323,12 +337,14 @@ def part_b(cfg, wr, budget):
                     seed, mag, tag=f'b_tree_s{seed}_u{mag:g}')
                 # det of the true Jacobian on the structure (folding check)
                 detj = np.linalg.det(psi.jacobian(cl))
-                args = edt_args(f, m, 'cauchy',
-                                modulate='none' if mod == 'none' else None)
+                # library option: local Jacobian with exact derivatives
+                # (default), held fixed in the derivatives (--cheap), or
+                # the affine-only modulation of #291 (internal switch)
+                args = edt_args(f, m, 'cauchy', cheap=(mod == 'cheap'))
                 args += ['@affine', 'similitude', '-o', 'false'] + NONLIN \
                     + OPTIM
-                res, levels = run_one(args, bif, cl, psi,
-                                      local=(mod == 'local'))
+                ctx = local_switch(mod != 'affine')
+                res, levels = run_one(args, bif, cl, psi, ctx)
                 row = dict(key=key, magnitude=mag, seed=seed, modulation=mod,
                            true_detj_min=float(detj.min()),
                            true_detj_max=float(detj.max()), **res)
@@ -593,7 +609,8 @@ def main():
     if args.part == 'plot':
         return plots()
     os.makedirs(RESULTS, exist_ok=True)
-    wr = Writer(args.part)
+    # (part b: library modes, kept apart from the monkeypatch results)
+    wr = Writer('b_lib' if args.part == 'b' else args.part)
     budget = [args.max_runs]
     tic = time.time()
     dict(a=part_a, b=part_b, c=part_c, d=part_d)[args.part](
