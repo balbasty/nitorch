@@ -30,8 +30,11 @@ The distance maps of the warped image are in the units of the *moving*
 space: an affine that scales by `s` scales all residual distances by `s`,
 which biases the scale when some structures have no counterpart. In
 `nitorch register`, the distance maps are therefore modulated by the
-affine part of the transformation (`Image(..., modulation='distance')`,
-see `registration.modulation`).
+Jacobian of the transformation (`Image(..., modulation='distance')`,
+see `registration.modulation`): its affine part in affine-only
+registration, and its local Jacobian (affine and nonlinear components)
+otherwise. With `EDTLoss(cheap=True)`, the local modulation is held fixed
+in the derivatives (cheaper, but not the gradient of the objective).
 
 Weighting
 ---------
@@ -197,7 +200,7 @@ class EDTLoss(OptimizationLoss):
     order = 2  # Hessian defined
 
     def __init__(self, sigma=None, lam=None, dim=None, prior_variance=1,
-                 prior_dof=PRIOR_DOF):
+                 prior_dof=PRIOR_DOF, cheap=False):
         """
         Parameters
         ----------
@@ -213,8 +216,14 @@ class EDTLoss(OptimizationLoss):
             `nitorch register` sets it to `grid_variance(vx)`.
         prior_dof : float, default=4
             Prior degrees of freedom (pseudo-voxels).
+        cheap : bool, default=False
+            Only used by `nitorch register`, when the transformation has
+            a nonlinear component: the local distance modulation of the
+            warped distance map is held fixed in the derivatives (its
+            derivatives wrt the transformation are dropped).
         """
         super().__init__()
+        self.cheap = cheap
         self.sigma = sigma
         self.lam = lam
         self.dim = dim

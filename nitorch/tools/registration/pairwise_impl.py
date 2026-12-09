@@ -435,7 +435,8 @@ def _nonlin_step_size(nonlin, targets):
     return step_size
 
 
-def _modulation(moving, fixed, jac, psi, mugrad=None, need_grad=False):
+def _modulation(moving, fixed, jac, psi, mugrad=None, need_grad=False,
+                local=False):
     """Jacobian modulation of the warped moving image (see `modulation`).
 
     Parameters
@@ -450,6 +451,10 @@ def _modulation(moving, fixed, jac, psi, mugrad=None, need_grad=False):
     need_grad : bool
         Compute the gradients of the moving image even if the
         modulation does not need them
+    local : bool
+        Use the local Jacobian of `psi` in the distance modulation
+        (the transformation has a nonlinear component), if
+        `modulation.LOCAL_JACOBIAN`.
 
     Returns
     -------
@@ -462,8 +467,46 @@ def _modulation(moving, fixed, jac, psi, mugrad=None, need_grad=False):
         return None, mugrad
     if mugrad is None and (need_grad or modul.needs_gradient(kinds)):
         mugrad = moving.pull_grad(psi, rotate=False)
-    mod = modul.Modulation(kinds, jac, moving.affine, fixed.affine, mugrad)
+    local_jac = None
+    if local and modul.LOCAL_JACOBIAN and 'distance' in kinds:
+        local_jac = modul.local_jacobian(psi, jac)
+    mod = modul.Modulation(kinds, jac, moving.affine, fixed.affine, mugrad,
+                           local_jac=local_jac)
     return mod, mugrad
+
+
+def _cheap_modulation(loss):
+    """Whether the local distance modulation is held fixed in the
+    derivatives (`EDTLoss(cheap=True)`, `@loss edt --cheap`)"""
+    return bool(getattr(loss.loss, 'cheap', False))
+
+
+class _CoordinateImage:
+    """Pseudo-image whose channel `i` is the coordinate `y_i`.
+
+    Its gradients are the identity, so that a vector field `G` (a
+    gradient wrt the warp `psi`, on the fixed lattice) passed as `D`
+    channels to a model's `propagate_grad` is pushed through the same
+    chain rule (affine rotations, Jacobian of the exponentiated field,
+    pushes and signs) as the gradient of the image term. Only what
+    `propagate_grad` uses is implemented.
+    """
+
+    def __init__(self, shape, dtype=None, device=None):
+        self.shape = list(shape)
+        self.dim = len(self.shape)
+        self.backend = dict(dtype=dtype, device=device)
+
+    def pull_grad(self, grid, rotate=False):
+        if rotate:
+            raise NotImplementedError
+        shape = self.shape if grid is None else grid.shape[:-1]
+        eye = torch.eye(self.dim, **self.backend)
+        return eye.reshape([self.dim, *([1] * len(shape)), self.dim]
+                           ).expand([self.dim, *shape, self.dim])
+
+    def grad(self):
+        return self.pull_grad(None)
 
 
 def _diagonal_hessian(h, nc):
@@ -1081,16 +1124,14 @@ class PairwiseRegisterStep:
                     mask = warped_mask * fixed.mask
             else:
                 mask = warped_mask
-            # Jacobian modulation, by the affine part of the transformation
-            # only: it does not depend on the nonlinear parameters, and
-            # the derivatives wrt the warped image are simply rescaled.
-            mod, _ = _modulation(moving, fixed, jac_affine, psi)
+            # Jacobian modulation, by the local Jacobian of the full
+            # transformation (distance), or by its affine part (density).
+            mod, _ = _modulation(moving, fixed, jac_affine, psi, local=True)
             if mod is not None:
                 cmod = mod.factor(warped.shape)
                 warped_loss = warped * cmod
             else:
                 warped_loss = warped
-            del mod
 
             if do_print:
                 has_printed = True
@@ -1139,10 +1180,17 @@ class PairwiseRegisterStep:
             del loss_args, loss_kwargs
             if in_line_search:
                 loss.loss.set_state(state)
+            gloc = None
             if warped_loss is not warped:
                 h = _diagonal_hessian(h, len(warped))
+                if g is not None and mod.local and not _cheap_modulation(loss):
+                    # c depends on the warp through its local Jacobian:
+                    # gradient wrt psi S'T (on the fixed lattice)
+                    gloc = mod.jacobian_grad(g, warped)
+                    gloc = modul.local_jacobian_adjoint(gloc)
                 g = g * cmod if g is not None else g
                 h = h * cmod.square() if h is not None else h
+            del mod
 
             # ----------------------------------------------------------
             # chain rule -> derivatives wrt the displacement
@@ -1153,7 +1201,6 @@ class PairwiseRegisterStep:
                 g, h, mugrad = self.nonlin.propagate_grad(
                     g, h, moving, phi00, aff_left, right,
                     inv=loss.backward, psi=psi)
-                del psi, right
                 if mugrad is not None:
                     g = regutils.jg(mugrad, g)
                     h = regutils.jhj(mugrad, h)
@@ -1161,6 +1208,22 @@ class PairwiseRegisterStep:
                     # already wrt the displacement: channels last
                     g = utils.fast_movedim(g, 0, -1)
                     h = utils.fast_movedim(h, 0, -1) if h is not None else h
+                del mugrad
+                if gloc is not None:
+                    # same chain rule as the image term, for a vector
+                    # field wrt psi (D channels with identity gradients)
+                    coords = _CoordinateImage(moving.shape,
+                                              **utils.backend(gloc))
+                    gloc, _, jloc = self.nonlin.propagate_grad(
+                        utils.fast_movedim(gloc, -1, 0), None, coords,
+                        phi00, aff_left, right, inv=loss.backward, psi=psi)
+                    if jloc is not None:
+                        gloc = regutils.jg(jloc, gloc)
+                    else:
+                        gloc = utils.fast_movedim(gloc, 0, -1)
+                    g = g.add_(gloc.to(g))
+                    del coords, jloc
+                del psi, right, gloc
                 is_svf = isinstance(self.nonlin, SVFModel)
                 is_svf = is_svf or (isinstance(self.nonlin, Nonlin2dModel) and
                                     isinstance(self.nonlin._model, SVFModel))
@@ -1322,10 +1385,11 @@ class PairwiseRegisterStep:
             # forward pass
             # ----------------------------------------------------------
             warped, warped_mask = moving.pull(psi, mask=True)
-            # Jacobian modulation (affine part of the transformation)
+            # Jacobian modulation (local Jacobian of the full
+            # transformation, as in the nonlinear steps)
             mod, mugrad = _modulation(moving, fixed,
                                       (aff_left @ aff_right)[:-1, :-1], psi,
-                                      need_grad=grad or hess)
+                                      need_grad=grad or hess, local=True)
             if mod is not None:
                 cmod = mod.factor(warped.shape)
                 warped_loss = warped * cmod
@@ -1414,27 +1478,65 @@ class PairwiseRegisterStep:
 
             if (grad or hess) and mod is not None:
                 # The modulation depends on the affine parameters:
-                # exact Gauss-Newton over both halves (no majoriser
-                # needed in the symmetric position).
+                # Gauss-Newton over both halves (no majoriser needed in
+                # the symmetric position). With a local Jacobian, the
+                # gradient is exact and the Hessian drops the second
+                # derivatives of the nonlinear field (fixed side).
                 h = _diagonal_hessian(h, len(warped))
                 lin = lambda a: a[..., :-1, :-1]
+                local = mod.local
+                cheap = local and _cheap_modulation(loss)
+                gloc = tloc = None
+                if local and not cheap:
+                    # exact gradient of the local modulation: through
+                    # the warp, with the same dpsi as the image term
+                    tloc = mod.jacobian_grad(g, warped)
+                    gloc = modul.local_jacobian_adjoint(tloc)
                 djac = 0
-                terms = []
+                ljac = rjac = None
+                terms, gwarp = [], []
                 if pos in 'ms':
                     djac = djac + lin(gaff_left) @ lin(aff_right)
                     terms.append((mugrad, gaff_left, phi_right))
+                    gwarp.append(gloc)
+                    # dJ = dL L^-1 J (exact for a local J)
+                    ljac = lin(gaff_left) @ lin(aff_left).inverse()
                 if pos in 'fs':
                     djac = djac + lin(aff_left) @ lin(gaff_right)
                     jac = spatial.grid_jacobian(phi00, right, type='disp',
                                                 bound='zero', extrapolate=True)
                     jac = torch.matmul(aff_left[:-1, :-1], jac)
-                    terms.append((linalg.matvec(jac.transpose(-1, -2), mugrad),
+                    jac = jac.transpose(-1, -2)
+                    terms.append((linalg.matvec(jac, mugrad),
                                   gaff_right, None))
+                    if gloc is not None:
+                        gwarp.append(linalg.matvec(jac.to(gloc), gloc))
+                    # dJ ~ J R^-1 dR (drops the second derivatives of
+                    # the nonlinear field: only used in the Hessian)
+                    rjac = lin(aff_right).inverse() @ lin(gaff_right)
                     del jac
-                dc = mod.dfactor(djac, warped.shape)
-                g = modul.affine_derivatives(g, h, warped, cmod, dc, terms)
+                if cheap:
+                    # local distance factor held fixed
+                    dc = None
+                    if any(mod.density):
+                        dc = mod.dfactor(djac, warped.shape)
+                        dc[mod._dist_idx] = 0
+                elif local:
+                    dc = mod.dfactor(None, warped.shape, ljac=ljac, rjac=rjac)
+                else:
+                    dc = mod.dfactor(djac, warped.shape)
+                g = modul.affine_derivatives(
+                    g, h, warped, cmod, dc, terms,
+                    gwarp=gwarp if gloc is not None else None)
                 g, h = g if h is not None else (g, None)
-                del terms, phi_right, mugrad, dc
+                flat = [d for d, n in enumerate(fixed.shape) if n == 1]
+                if tloc is not None and flat:
+                    # Jacobian columns along axes of size 1 are those of
+                    # the affine (they do not depend on the warp)
+                    tloc = tloc.sum(list(range(tloc.dim() - 2)))
+                    g = g.add_(torch.einsum('ij,kij->k', tloc[:, flat],
+                                            djac[:, :, flat].to(tloc)).to(g))
+                del terms, gwarp, phi_right, mugrad, dc, gloc, tloc
                 if loss.backward:
                     g = g.neg_()
                 sumgrad = (g.mul_(factor) if sumgrad is None else

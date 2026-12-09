@@ -147,13 +147,18 @@ usage:
                                         is already a distance map (@@fix/@@mov -e). Mean squared
                                         distance of the static labels to the warped
                                         structures; use -s for the symmetric version.
-                                        The distance maps are modulated by the affine part of the
+                                        The distance maps are modulated by the Jacobian of the
                                         transform (@@fix/@@mov --modulate distance, the default), so
-                                        that distances are measured in mm of the static space.
+                                        that distances are measured in mm of the static space: its
+                                        affine part if there is no @nonlin, else the local Jacobian of
+                                        the full (affine + nonlinear) transform at each static voxel.
             -r, --robust SIGMA              Robust (Cauchy) scale, in distance units [quadratic]
             -w, --weight VAL|auto           Weight (= precision of the distances, in 1/mm^2) [auto]
                                             auto: estimated from the residual distances, with a
                                             prior variance of sum(vx^2)/12 (voxel quantization)
+                --cheap                     With @nonlin: hold the local distance modulation fixed
+                                            in the derivatives (cheaper; the step is no longer
+                                            along the exact gradient) [False]
     FACTOR must be a scalar value [1]
     Common options:
         -s, --symmetric                 Make loss symmetric [False]
@@ -180,10 +185,13 @@ usage:
                                     zero on the structures (`@loss edt` only) [False]:
                                     labels are derived from its zeros instead of computing it
     -m, --mask FILE                 Path to a mask of voxels to *include* [all]
-        --modulate KIND             Jacobian modulation of the image when it is warped
-                                    (affine part of the transform): [none], density, distance.
-                                    density: x |det J| (conserved signal);
-                                    distance: distance map, rescaled to fixed-space mm.
+        --modulate KIND             Jacobian modulation of the image when it is warped:
+                                    [none], density, distance.
+                                    density: x |det J| (conserved signal; affine part of
+                                    the transform);
+                                    distance: distance map, rescaled to fixed-space mm (affine
+                                    part of the transform if there is no @nonlin, else its
+                                    local Jacobian, affine + nonlinear).
                                     Default with `@loss edt`: distance (on the distance maps)
         --name NAME                 A name to use with `@nonlin --fov`
     -x, --missing *VAL              Values that should be considered missing [0]
@@ -557,6 +565,11 @@ loss.add_suboption('edt', 'sigma', ('-r', '--robust'), nargs='1',
                    default=None, convert=float,
                    help='Scale of the robust (Cauchy) penalty [quadratic]')
 loss.add_suboption('edt', weight_option)
+# no short tag: none is free and meaningful (-c is @@fix/@@mov --channels)
+loss.add_suboption('edt', 'cheap', ('--cheap',), nargs=0, default=False,
+                   action=cli.Actions.store_true,
+                   help='Hold the local distance modulation fixed in the '
+                        'derivatives')
 loss.add_suboption('mad', joint_option)
 loss.add_suboption('tuk', joint_option)
 loss.add_suboption('dice', 'weight', ('-w', '--weight'), nargs='*', default=False,

@@ -635,6 +635,8 @@ def make_loss(loss, slicewise=False, **kwargs):
     bins, if 'gmmi', 'lgmmi' : int
     measure, if 'gmmi', 'lgmmi' : {'mi', 'joint'}, default='mi'
     weighted, if 'dice' : list[float]
+    sigma, if 'edt' : float
+    cheap, if 'edt' : bool
 
     Returns
     -------
@@ -686,7 +688,8 @@ def make_loss(loss, slicewise=False, **kwargs):
         lossobj = losses.SqueezedProdLoss(**kwargs)
     elif loss == 'edt':
         lossobj = losses.EDTLoss(sigma=kwargs.pop('sigma', None),
-                                 lam=kwargs.pop('weight', None))
+                                 lam=kwargs.pop('weight', None),
+                                 cheap=kwargs.pop('cheap', False))
     elif loss == 'emmi':
         lossobj = losses.EMMI(**kwargs)
     elif loss == 'extra':
