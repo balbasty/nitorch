@@ -38,6 +38,7 @@ def test_optim_reaches_solver(volume, captured, optim):
 
 def test_gpu_without_cuda_falls_back(volume, captured, monkeypatch):
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    monkeypatch.setattr(torch.backends.mps, 'is_available', lambda: False)
     with pytest.warns(UserWarning, match='CUDA not available'):
         denoise_cli._cli([volume, '-s', '1', '--gpu'])
     assert len(captured) == 1

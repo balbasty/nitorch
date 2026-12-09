@@ -174,6 +174,23 @@ def emmi_prepare(moving, fixed, weights, prior, dim):
     return moving, fixed, weights, prior, shape
 
 
+def _double(x):
+    """Cast a (small) tensor to float64, for a test or a printout
+    (a plain number is returned as is).
+
+    mps has no float64: such a tensor is moved to the CPU first.
+    """
+    if not torch.is_tensor(x):
+        return x
+    return x.cpu().double() if x.device.type == 'mps' else x.double()
+
+
+def _double_unless_mps(x):
+    """Cast a scalar loss to float64, except on mps (no float64 there:
+    it stays float32 on its device, like all other tensors of the loss)."""
+    return x if x.device.type == 'mps' else x.double()
+
+
 def em_converged(ll, ll_prev, tolerance, nvox):
     """EM stopping test.
 
@@ -183,7 +200,8 @@ def em_converged(ll, ll_prev, tolerance, nvox):
     """
     if not torch.isfinite(ll).all():
         return True
-    return bool(((ll - ll_prev).abs() <= tolerance * nvox).all())
+    change = (_double(ll) - _double(ll_prev)).abs()
+    return bool((change <= _double(tolerance * nvox)).all())
 
 
 def emmi_hard(moving, fixed, dim=None, prior=None, fwhm=None, max_iter=32,
@@ -234,7 +252,7 @@ def emmi_hard(moving, fixed, dim=None, prior=None, fwhm=None, max_iter=32,
         # --------------------------------------------------------------
         norm = add_tiny_(torch.sum(z, -2, keepdim=True, out=norm), Nb)
         z /= norm
-        ll = norm.log_().mul_(weights).sum().double()
+        ll = _double_unless_mps(norm.log_().mul_(weights).sum())
 
         z *= weights
 
@@ -306,7 +324,7 @@ def emmi_hard(moving, fixed, dim=None, prior=None, fwhm=None, max_iter=32,
             g = g.reshape([*g.shape[:-1], *shape])
 
     # norm is not needed anymore: take its log in place
-    ll = -norm.log_().mul_(weights).sum().double() / Nm
+    ll = -_double_unless_mps(norm.log_().mul_(weights).sum()) / Nm
     out = [ll]
     if grad:
         out.append(g)
@@ -362,7 +380,7 @@ def emmi_soft(moving, fixed, dim=None, prior=None, fwhm=None, max_iter=32,
         # q(𝑥ₙ = 𝑗) / (𝑯(𝜇 ∘ 𝜙))ₙⱼ
         resp = torch.div(fixed, norm, out=resp)
         # norm is recomputed at the next iteration: take its log in place
-        ll = norm.log_().mul_(fixed).sum().double()
+        ll = _double_unless_mps(norm.log_().mul_(fixed).sum())
         # M-step: N p(𝑥 = 𝑗, 𝑦 = 𝑘) = ∑ₙ q(𝑥ₙ = 𝑗) q(𝑦ₙ = 𝑘 | 𝑥ₙ = 𝑗)
         prior0 = prior * torch.matmul(resp, moving.transpose(-1, -2))
         prior = prior0.add_(tiny)
@@ -407,7 +425,7 @@ def emmi_soft(moving, fixed, dim=None, prior=None, fwhm=None, max_iter=32,
             h = h.reshape([*h.shape[:-1], *shape])
 
     # norm is not needed anymore: take its log in place
-    ll = -norm.log_().mul_(fixed).sum().double() / Nm
+    ll = -_double_unless_mps(norm.log_().mul_(fixed).sum()) / Nm
     out = [ll]
     if grad:
         out.append(g)
