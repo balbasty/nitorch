@@ -475,10 +475,10 @@ def _modulation(moving, fixed, jac, psi, mugrad=None, need_grad=False,
     return mod, mugrad
 
 
-def _cheap_modulation(loss):
+def _frozen_modulation():
     """Whether the local distance modulation is held fixed in the
-    derivatives (`EDTLoss(cheap=True)`, `@loss edt --cheap`)"""
-    return bool(getattr(loss.loss, 'cheap', False))
+    derivatives (`modulation.LOCAL_DERIVATIVES`)"""
+    return not modul.exact_local_derivatives()
 
 
 class _CoordinateImage:
@@ -1183,7 +1183,7 @@ class PairwiseRegisterStep:
             gloc = None
             if warped_loss is not warped:
                 h = _diagonal_hessian(h, len(warped))
-                if g is not None and mod.local and not _cheap_modulation(loss):
+                if g is not None and mod.local and not _frozen_modulation():
                     # c depends on the warp through its local Jacobian:
                     # gradient wrt psi S'T (on the fixed lattice)
                     gloc = mod.jacobian_grad(g, warped)
@@ -1485,9 +1485,9 @@ class PairwiseRegisterStep:
                 h = _diagonal_hessian(h, len(warped))
                 lin = lambda a: a[..., :-1, :-1]
                 local = mod.local
-                cheap = local and _cheap_modulation(loss)
+                frozen = local and _frozen_modulation()
                 gloc = tloc = None
-                if local and not cheap:
+                if local and not frozen:
                     # exact gradient of the local modulation: through
                     # the warp, with the same dpsi as the image term
                     tloc = mod.jacobian_grad(g, warped)
@@ -1515,7 +1515,7 @@ class PairwiseRegisterStep:
                     # the nonlinear field: only used in the Hessian)
                     rjac = lin(aff_right).inverse() @ lin(gaff_right)
                     del jac
-                if cheap:
+                if frozen:
                     # local distance factor held fixed
                     dc = None
                     if any(mod.density):

@@ -43,9 +43,11 @@ world units:
   `W = c D` are exact:
   `dW(x) = c(x) n(x)' dpsi(x) + D(x) u(x)' dJ(x) v(x)` (`dJ = S[dpsi]`,
   with `S` the finite-difference operator, whose adjoint is
-  `local_jacobian_adjoint`). The Gauss-Newton Hessian only keeps the
-  first term (`h c^2 n n'`). With `cheap` (`EDTLoss(cheap=True)`, `@loss
-  edt --cheap`), `c(x)` is held fixed in the derivatives instead.
+  `local_jacobian_adjoint`). By default (`LOCAL_DERIVATIVES = 'frozen'`),
+  `c(x)` is recomputed at every evaluation but held fixed in the
+  derivatives (`g c`, `h c^2`; no `dc` in affine steps). With
+  `LOCAL_DERIVATIVES = 'exact'` (internal), the second term is included
+  in the gradient (the Gauss-Newton Hessian keeps the first term only).
 
 In all cases, the derivative of `grad m` (i.e., the curvature of the
 moving image, or the change of the normal `n`) is neglected, as in
@@ -67,6 +69,33 @@ DISTANCE_EPS = 1e-6
 #: False, only its affine part is used, as in affine-only registration).
 #: Internal switch, for validation.
 LOCAL_JACOBIAN = True
+
+#: Derivatives of the local distance modulation (read at call time):
+#:
+#: * 'frozen' (default): `c(x)` (local Jacobian) is used in the value but
+#:   held fixed in the derivatives: the gradient and Hessian wrt the warp
+#:   are `g c n` and `h c^2 n n'`, and affine steps drop `dc`.
+#: * 'exact': exact derivatives with the normal `n` lagged, i.e., the
+#:   gradient also contains `S' T` (`T = g D u v'`), pushed through the
+#:   transformation model, and affine steps include `dc`.
+#:
+#: 'frozen' is the default because exact derivatives are exploited: the
+#: warp lowers `c` by stretching along `n` at the label voxels (local
+#: linearisation of the distance), so that, in Exp 5b (vessel tree,
+#: similarity + smooth field, `@affine similitude @nonlin svf`), the
+#: affine scale overshoots by 10-14% and the mean TRE is 1.74 mm vs
+#: 1.33 mm with 'frozen'.
+LOCAL_DERIVATIVES = 'frozen'
+
+
+def exact_local_derivatives():
+    """Whether the derivatives of the local modulation are included
+    (`LOCAL_DERIVATIVES`, read at call time)"""
+    mode = str(LOCAL_DERIVATIVES).lower()
+    if mode not in ('frozen', 'exact'):
+        raise ValueError(f'Unknown LOCAL_DERIVATIVES {LOCAL_DERIVATIVES!r}: '
+                         f"expected 'frozen' or 'exact'")
+    return mode == 'exact'
 
 
 def _diff_axis(x, axis):

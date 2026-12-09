@@ -15,7 +15,9 @@ transformation model as a vector field `S' T`.
   the moving, fixed or both sides) gradients match finite differences /
   autograd
 - the Gauss-Newton steps are descent directions
-- `--cheap` holds `c` fixed in the derivatives
+- by default (`LOCAL_DERIVATIVES = 'frozen'`), `c` is held fixed in the
+  derivatives; the exact derivatives (`'exact'`, internal) are checked
+  by setting the switch
 - regression (Exp 5b): with an affine and a nonlinear component, the
   affine-only modulation lets the nonlinear field absorb the scale
 """
@@ -33,6 +35,21 @@ from nitorch.tools.registration import utils as regutils
 from nitorch.tools.registration.losses import EDTLoss
 
 dt = torch.double
+
+
+@pytest.fixture(autouse=True)
+def _restore_switches(monkeypatch):
+    """Tests set `M.LOCAL_DERIVATIVES` directly: restore it afterwards"""
+    monkeypatch.setattr(M, 'LOCAL_DERIVATIVES', M.LOCAL_DERIVATIVES)
+    monkeypatch.setattr(M, 'LOCAL_JACOBIAN', M.LOCAL_JACOBIAN)
+
+
+def exact():
+    M.LOCAL_DERIVATIVES = 'exact'
+
+
+def frozen():
+    M.LOCAL_DERIVATIVES = 'frozen'
 
 
 def identity(shape):
@@ -186,7 +203,7 @@ def label_image(shape, g, band=3):
 
 def make_problem(model='smalldef', kind='fwd', pos='m', lattice='same',
                  scale=1., basis='similitude', seed=0, affine=True,
-                 cheap=False, penalty=0., offset=20., near=None):
+                 penalty=0., offset=20., near=None):
     """Planar-ramp distance maps, `w'y + offset` in world mm (moving) and
     `-w'x + offset` (fixed), and soft random labels. With `offset` 20,
     all residual distances are large (the modulation term dominates);
@@ -212,9 +229,9 @@ def make_problem(model='smalldef', kind='fwd', pos='m', lattice='same',
                              **img)
     lab_fix = objects.Image(lab_fix, affine=aff_fix, **img)
     lab_mov = objects.Image(lab_mov, affine=aff_mov, **img)
-    fwd = objects.Similarity(EDTLoss(lam=0.7, dim=3, cheap=cheap),
+    fwd = objects.Similarity(EDTLoss(lam=0.7, dim=3),
                              dist_mov, lab_fix)
-    bwd = objects.Similarity(EDTLoss(lam=0.7, dim=3, cheap=cheap),
+    bwd = objects.Similarity(EDTLoss(lam=0.7, dim=3),
                              dist_fix, lab_mov, backward=True)
     sim = dict(fwd=[fwd], bwd=[bwd], sym=[0.5 * fwd, 0.5 * bwd])[kind]
     sim = objects.SumSimilarity(sim)
@@ -290,19 +307,22 @@ def test_local_factor_is_affine_factor():
 
 @pytest.mark.parametrize('model', ['smalldef', 'svf'])
 @pytest.mark.parametrize('kind', ['fwd', 'sym'])
-@pytest.mark.parametrize('cheap', [False, True])
+@pytest.mark.parametrize('derivatives', ['frozen', 'exact'])
 def test_zero_nonlin_vel_matches_affine_modulation(
-        model, kind, cheap, affine_only_modulation):
-    """do_vel: same value and Hessian; same gradient with --cheap (the
-    affine-only factor does not depend on the nonlinear parameters)"""
-    step, _, nonlin = make_problem(model, kind, 's', scale=0., cheap=cheap)
+        model, kind, derivatives, affine_only_modulation):
+    """do_vel: same value and Hessian; same gradient with frozen
+    derivatives (the default: the affine-only factor does not depend on
+    the nonlinear parameters either)"""
+    M.LOCAL_DERIVATIVES = derivatives
+    is_frozen = derivatives == 'frozen'
+    step, _, nonlin = make_problem(model, kind, 's', scale=0.)
     x = nonlin.dat.dat.clone()
     ll, g, h = vel_eval(step, x, grad=True, hess=True)
     affine_only_modulation(True)
     ll0, g0, h0 = vel_eval(step, x, grad=True, hess=True)
     assert torch.allclose(ll, ll0, rtol=1e-10, atol=0)
     assert torch.allclose(h, h0, rtol=1e-8, atol=1e-12 * h0.abs().max())
-    if cheap:
+    if is_frozen:
         assert torch.allclose(g, g0, rtol=1e-8, atol=1e-12 * g0.abs().max())
     else:   # the local factor depends on the field
         assert (g - g0).norm() > 1e-3 * g0.norm()
@@ -312,7 +332,8 @@ def test_zero_nonlin_vel_matches_affine_modulation(
 @pytest.mark.parametrize('kind', ['fwd', 'sym'])
 def test_zero_nonlin_affine_matches_affine_modulation(
         pos, kind, affine_only_modulation):
-    """do_affine: same value, gradient and Hessian"""
+    """do_affine, exact derivatives: same value, gradient and Hessian"""
+    exact()
     step, aff, _ = make_problem('svf', kind, pos, scale=0., basis='affine')
     x = aff.dat.dat.clone()
     ll, g, h = affine_eval(step, x, grad=True, hess=True)
@@ -344,6 +365,7 @@ def test_vel_grad_smalldef(pos, lattice):
     (Backward terms of small deformations are not exact: the inverse is
     approximated by `-D` in the gradient, see `test_register_svf_grad`.)
     """
+    exact()
     step, _, nonlin = make_problem('smalldef', 'fwd', pos, lattice)
     x = nonlin.dat.dat.clone()
     _, g = vel_eval(step, x, grad=True)
@@ -396,15 +418,17 @@ def ref_vel_loss(step, vel, frozen=False):
     return total
 
 
-@pytest.mark.parametrize('cheap', [False, True])
-def test_vel_grad_smalldef_autograd(cheap):
+@pytest.mark.parametrize('derivatives', ['frozen', 'exact'])
+def test_vel_grad_smalldef_autograd(derivatives):
     """The small-deformation gradient is the exact gradient of the
-    discretized objective (with c frozen, if --cheap)"""
-    step, _, nonlin = make_problem('smalldef', 'fwd', 'm', cheap=cheap)
+    discretized objective (with c frozen, by default)"""
+    M.LOCAL_DERIVATIVES = derivatives
+    is_frozen = derivatives == 'frozen'
+    step, _, nonlin = make_problem('smalldef', 'fwd', 'm')
     x = nonlin.dat.dat.clone()
     ll, g = vel_eval(step, x, grad=True)
     x.requires_grad_()
-    ll_ref = ref_vel_loss(step, x, frozen=cheap)
+    ll_ref = ref_vel_loss(step, x, frozen=is_frozen)
     ll_ref.backward()
     assert torch.allclose(ll, ll_ref, rtol=1e-10, atol=0)
     assert (g - x.grad).norm() < 1e-8 * x.grad.norm()
@@ -414,6 +438,7 @@ def test_vel_grad_smalldef_autograd(cheap):
 def test_vel_grad_svf_autograd(kind):
     """SVF (and backward term): autograd through `exp_forward`, up to
     the scaling-and-squaring approximation of `exp_backward`"""
+    exact()
     step, _, nonlin = make_problem('svf', kind, 'm', scale=1.)
     x = nonlin.dat.dat.clone()
     ll, g = vel_eval(step, x, grad=True)
@@ -427,10 +452,9 @@ def test_vel_grad_svf_autograd(kind):
     assert cos > 0.99, cos
     assert err < 0.08, err
     # (the local term matters: without it, the gradient is further off)
-    for loss in step.losses:
-        loss.loss.cheap = True
-    _, g_cheap = vel_eval(step, x.detach(), grad=True)
-    assert (g_cheap - ref).norm() / ref.norm() > 2 * err
+    frozen()
+    _, g_frozen = vel_eval(step, x.detach(), grad=True)
+    assert (g_frozen - ref).norm() / ref.norm() > 2 * err
 
 
 @pytest.mark.parametrize('model', ['svf', 'shoot'])
@@ -438,6 +462,7 @@ def test_vel_grad_backward_term_fd(model):
     """Symmetric loss (backward term warped by the inverse), coarse
     field: directional finite differences along the gradient"""
     # (shooting needs a regularisation, which defines its metric)
+    exact()
     step, _, nonlin = make_problem(model, 'sym', 's', 'coarse', scale=1.,
                                    penalty=1. if model == 'shoot' else 0.)
     x = nonlin.dat.dat.clone()
@@ -473,6 +498,7 @@ def test_affine_grad_local(pos, kind, lattice):
     """Affine gradient vs central finite differences, with a nonzero
     nonlinear component (exact: the modulation term goes through the
     warp, `sum <S'T, dpsi>`)"""
+    exact()
     step, aff, _ = make_problem('svf', kind, pos, lattice, scale=2.,
                                 basis='affine')
     x = aff.dat.dat.clone()
@@ -488,6 +514,7 @@ def test_affine_grad_local(pos, kind, lattice):
 def test_affine_hess_local_one_side_exact():
     """Affine on the moving side: dJ = dL L^-1 J is exact, so that the
     Hessian is the exact Gauss-Newton Hessian of W = c m"""
+    exact()
     step, aff, _ = make_problem('svf', 'fwd', 'm', scale=2., basis='affine')
     x = aff.dat.dat.clone()
     loss, = step.losses
@@ -534,19 +561,20 @@ def vel_step(nonlin, g, h):
                                    voxel_size=nonlin.voxel_size)
 
 
-def descent(model, cheap_modes, **kw):
+def descent(model, modes, **kw):
     """Cosines between the exact gradient (nonlinear and affine) and the
-    Gauss-Newton steps of each mode"""
+    Gauss-Newton steps of each mode ('frozen' or 'exact')"""
     step, aff, nonlin = make_problem(model, 'fwd', 's', scale=2.,
                                      penalty=1e-3, **kw)
     x = nonlin.dat.dat.clone()
     q = aff.dat.dat.clone()
+    exact()
     _, gv = vel_eval(step, x, grad=True)
     _, ga = affine_eval(step, q, grad=True)
     cos = lambda a, b: float((a * b).sum() / (a.norm() * b.norm()))
     out = []
-    for cheap in cheap_modes:
-        step.losses[0].loss.cheap = cheap
+    for mode in modes:
+        M.LOCAL_DERIVATIVES = mode
         _, gm, hm = vel_eval(step, x, grad=True, hess=True)
         dv = vel_step(nonlin, gm, hm)
         _, gm, hm = affine_eval(step, q, grad=True, hess=True)
@@ -561,23 +589,23 @@ def test_descent(model, regime):
     """<grad E, d> < 0 for the Gauss-Newton step (exact gradient, PSD
     Hessian), with large ('far') or small ('near') residuals"""
     kw = dict(offset=0., near=3.) if regime == 'near' else {}
-    (cv, ca), = descent(model, [False], **kw)
+    (cv, ca), = descent(model, ['exact'], **kw)
     assert cv < 0 and ca < 0, (cv, ca)
 
 
 @pytest.mark.parametrize('model', ['smalldef', 'svf'])
-def test_descent_cheap(model):
-    """--cheap: with small residuals (structures close to each other),
-    its steps are also descent directions of E.
+def test_descent_frozen(model):
+    """Frozen derivatives (default): with small residuals (structures
+    close to each other), its steps are also descent directions of E.
     (Not in general: when all residuals are large, the frozen-c affine
     step can be an ascent direction of E, see PLAN_local_jacobian 2.4.)
     """
-    (cv, ca), = descent(model, [True], offset=0., near=3.)
+    (cv, ca), = descent(model, ['frozen'], offset=0., near=3.)
     assert cv < 0 and ca < 0, (cv, ca)
 
 
 # ----------------------------------------------------------------------
-#   7. --cheap
+#   7. frozen derivatives (default)
 # ----------------------------------------------------------------------
 
 def frozen_affine_grad(step, x, eps=1e-6):
@@ -611,15 +639,17 @@ def frozen_affine_grad(step, x, eps=1e-6):
 
 
 @pytest.mark.parametrize('pos', ['m', 'f', 's'])
-def test_cheap(pos):
+def test_frozen(pos):
+    """Same value as with exact derivatives; the gradient omits the
+    derivatives of c (it is the gradient with c frozen)"""
     step, aff, nonlin = make_problem('smalldef', 'sym', pos, scale=2.,
                                      basis='affine')
     x = nonlin.dat.dat.clone()
     q = aff.dat.dat.clone()
+    exact()
     ll, g = vel_eval(step, x, grad=True)
     lla, ga, ha = affine_eval(step, q, grad=True, hess=True)
-    for loss in step.losses:
-        loss.loss.cheap = True
+    frozen()
     llc, gc = vel_eval(step, x, grad=True)
     llac, gac, hac = affine_eval(step, q, grad=True, hess=True)
     assert torch.allclose(ll, llc, rtol=1e-12, atol=0)
@@ -637,7 +667,8 @@ def test_cheap(pos):
 
 def test_2d_axis_of_size_one():
     """Fixed and moving images with a single slice: the Jacobian column
-    of that axis is the affine one"""
+    of that axis is the affine one (exact derivatives)"""
+    exact()
     g = torch.Generator().manual_seed(4)
     shape = (12, 12, 1)
     aff = spatial.affine_default(shape, 1., dtype=dt)
@@ -677,19 +708,21 @@ def test_2d_axis_of_size_one():
 #   9. command line
 # ----------------------------------------------------------------------
 
-def test_cli_cheap_option():
+def test_default_derivatives_are_frozen():
+    """The local modulation is held fixed in the derivatives by default
+    (no user option)"""
     from nitorch.cli.registration.register.parser import parser
-    from nitorch.tools.registration.pairwise_makeobj import make_loss
+    assert M.LOCAL_DERIVATIVES == 'frozen'
+    assert not M.exact_local_derivatives()
+    assert P._frozen_modulation()
+    M.LOCAL_DERIVATIVES = 'exact'
+    assert M.exact_local_derivatives() and not P._frozen_modulation()
+    M.LOCAL_DERIVATIVES = 'foo'
+    with pytest.raises(ValueError):
+        M.exact_local_derivatives()
     images = ['@@fix', 'fix.nii', '@@mov', 'mov.nii']
-    opt = parser.parse(['@loss', 'edt', '--cheap', '-w', '2'] + images)
-    assert opt.loss[0].cheap is True
-    assert opt.loss[0].weight == 2
-    opt = parser.parse(['@loss', 'edt'] + images)
-    assert opt.loss[0].cheap is False
-    assert make_loss('edt', cheap=True).cheap is True
-    assert make_loss('edt').cheap is False
     with pytest.raises(Exception):
-        parser.parse(['@loss', 'mse', '--cheap'] + images)
+        parser.parse(['@loss', 'edt', '--cheap'] + images)
 
 
 # ----------------------------------------------------------------------
@@ -794,9 +827,9 @@ def run_case(tmp_path, seed, mode, monkeypatch):
         return captured['out']
 
     monkeypatch.setattr(cli_mod, 'run', spy)
+    monkeypatch.setattr(M, 'LOCAL_DERIVATIVES',
+                        'exact' if mode == 'exact' else 'frozen')
     args = ['-v', VERBOSE, '@loss', 'edt', *LOSS]
-    if mode == 'cheap':
-        args += ['--cheap']
     args += ['@@fix', fix, '-b', 'replicate', '-o', 'false',
              '@@mov', mov, '-b', 'replicate', '-o', 'false',
              '@affine', 'similitude', '-o', 'false',
@@ -833,7 +866,8 @@ _RESULTS = {}
 def regression(tmp_path_factory):
     """(scale / true scale, TRE, initial TRE) of a registration, cached
     per (seed, mode): 'affine' (affine-only modulation, as in #291),
-    'local' (default) or 'cheap'."""
+    'local' (default: local modulation, frozen derivatives) or 'exact'
+    (local modulation, exact derivatives)."""
     tmp = tmp_path_factory.mktemp('exp5b')
 
     def get(seed, mode):
@@ -858,9 +892,9 @@ def test_regression_affine_only_fails(regression, seed):
 
 @pytest.mark.slow
 @pytest.mark.parametrize('seed', SEEDS)
-def test_regression_local_cheap(regression, seed):
-    """Local modulation held fixed in the derivatives (--cheap)"""
-    scale, tre, tre0 = regression(seed, 'cheap')
+def test_regression_local(regression, seed):
+    """Local modulation held fixed in the derivatives (default)"""
+    scale, tre, tre0 = regression(seed, 'local')
     assert abs(scale - 1) < 0.07, scale
     assert tre < 0.7 * tre0, (tre, tre0)
     assert tre < 0.5 * regression(seed, 'affine')[1]
@@ -868,10 +902,10 @@ def test_regression_local_cheap(regression, seed):
 
 @pytest.mark.slow
 @pytest.mark.parametrize('seed', SEEDS)
-def test_regression_local(regression, seed):
-    """Local modulation, exact derivatives (default): the registration
-    does not diverge"""
-    scale, tre, tre0 = regression(seed, 'local')
+def test_regression_exact(regression, seed):
+    """Local modulation, exact derivatives: the registration does not
+    diverge"""
+    scale, tre, tre0 = regression(seed, 'exact')
     assert tre < 0.85 * tre0, (tre, tre0)
     assert tre < 0.5 * regression(seed, 'affine')[1]
 
@@ -881,8 +915,8 @@ def test_regression_local(regression, seed):
     'exact derivatives of the local modulation are exploited: the warp '
     'stretches along the normal at label voxels (c ~ 0.3-0.6 instead of '
     '1/1.1), so the affine overestimates the scale by 10-15% '
-    '(PLAN_local_jacobian 2.3)'))
+    '(PLAN_local_jacobian 2.3); hence LOCAL_DERIVATIVES = "frozen"'))
 @pytest.mark.parametrize('seed', SEEDS)
-def test_regression_local_scale(regression, seed):
-    scale, tre, tre0 = regression(seed, 'local')
+def test_regression_exact_scale(regression, seed):
+    scale, tre, tre0 = regression(seed, 'exact')
     assert abs(scale - 1) < 0.07, scale
