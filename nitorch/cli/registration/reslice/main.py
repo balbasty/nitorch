@@ -487,7 +487,7 @@ def write_volumes(options):
                 )
                 idatc = vol[(*islicer, Ellipsis)]
                 if is_label:
-                    idatc = idatc.data(**backend_int)
+                    idatc = idatc.data(rand=False, **backend_int)
                 else:
                     idatc = idatc.fdata(rand=False, **backend)
                 ishapec = idatc.shape[:3]
@@ -523,7 +523,7 @@ def write_volumes(options):
         # --------------------------------------------------------------
         else:
             if is_label:
-                dat = vol.data(**backend_int)
+                dat = vol.data(rand=False, **backend_int)
             else:
                 dat = vol.fdata(rand=False, **backend)
             dat = dat.reshape([*file.shape, file.channels_in])

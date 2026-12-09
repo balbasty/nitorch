@@ -2108,7 +2108,7 @@ class Nonlin2dModel(NonLinModel):
         if ref_affine is None:
             rot = None
         else:
-            rot = ref_affine.clone().double()
+            rot = regutils.wide(ref_affine.clone())
             rot[:-1, -1] = 0
             rot[:-1, :-1] /= rot[:-1, :-1].square().sum(0, keepdim=True).sqrt()
         self.rotation = rot
@@ -2172,9 +2172,9 @@ class Nonlin2dModel(NonLinModel):
             return phi, iphi
 
     def projection(self):
-        A = self.dat.affine[:-1, :-1].clone().double()
+        A = regutils.wide(self.dat.affine[:-1, :-1].clone())
         A /= A.square().sum(0, keepdim=True).sqrt()
-        R = self.rotation[:-1, :-1].double()
+        R = regutils.wide(self.rotation[:-1, :-1])
         R = R[:, list(range(self.plane)) + list(range(self.plane+1, len(R)))]
         P = A.T @ (R @ R.T) @ A
         # P.masked_fill_(P.abs() < 1e-3, 0)
@@ -2182,9 +2182,9 @@ class Nonlin2dModel(NonLinModel):
 
     def load(self, hess):
         dim = self.dim
-        A = self.dat.affine[:-1, :-1].clone().double()
+        A = regutils.wide(self.dat.affine[:-1, :-1].clone())
         A /= A.square().sum(0, keepdim=True).sqrt()
-        R = self.rotation[:-1, :-1].clone().double()
+        R = regutils.wide(self.rotation[:-1, :-1].clone())
         R = A.T @ R
         for d in range(dim):
             R = R.unsqueeze(-2)
@@ -2603,7 +2603,7 @@ class Affine2dModel(AffineModel):
         if ref_affine is None:
             rot = None
         else:
-            rot = ref_affine.clone().double()
+            rot = regutils.wide(ref_affine.clone())
             rot[:-1, -1] = 0
             rot[:-1, :-1] /= rot[:-1, :-1].square().sum(0, keepdim=True).sqrt()
             rot = rot.to(ref_affine)
