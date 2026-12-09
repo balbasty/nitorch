@@ -1,6 +1,13 @@
 # Plan: local-Jacobian distance modulation with exact derivatives (EDT loss, PR #291)
 
-> Design plan produced by a Fable planning agent (plan only, no code) from the Exp 5/6 findings. It is the basis for an Opus implementation; the open questions in section 8 await the maintainer's decision. Status: **not implemented**.
+> Design plan produced by a Fable planning agent (plan only, no code) from the Exp 5/6 findings. It is the basis for an Opus implementation. Status: **not implemented**.
+
+## Maintainer decisions (section 8)
+1. **Curvature term:** not now. Keep the normal n fixed (lagged-normal objective), consistent with the current affine derivatives.
+2. **Default and option:** once tested, **no user-facing option**. The mode follows the transformation model: affine-only uses the constant affine c, and any nonlinear model uses the local c. This replaces the `--jacobian` CLI of section 5. `frozen` and the Hessian choice stay internal (module constants), only for validation.
+3. **Jacobian scale:** open; more information requested.
+4. **Folds:** open; more information requested.
+5. **Inverse-warp distance, local density modulation:** not for now.
 
 ## Summary of the design
 
