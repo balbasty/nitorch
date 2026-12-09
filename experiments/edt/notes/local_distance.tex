@@ -1,0 +1,218 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{lmodern}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\norm}[1]{\left\lVert #1 \right\rVert}
+\newcommand{\yhat}{\hat{y}}
+\newcommand{\dt}{\tilde{d}}
+\newtheorem*{prop}{Proposition}
+
+\title{EDT loss under nonlinear warps:\\ from the modulated distance to the exact corresponding-point distance}
+\author{Notes for PR \#291}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{Notation}
+
+\begin{itemize}
+  \item \textbf{Fixed space}, points $x$. Labelled fixed voxels $x_i$ with weights $w_i \ge 0$.
+  \item \textbf{Moving space}, points $y$. Labelled moving points $\mathcal{M} = \{y_k\}_k$.
+  \item \textbf{Transform} $\varphi$: fixed $\to$ moving (the fixed voxel $x$ is compared with the moving image at $\varphi(x)$).
+        $\varphi^{-1}$ maps moving points into fixed space; the warped moving labels, seen in fixed space, are $\varphi^{-1}(\mathcal{M})$.
+        $J(x) = \partial\varphi/\partial x$ is its Jacobian.
+  \item \textbf{Moving distance transform}, computed once by the fast EDT:
+        \[
+          D(y) = \min_k \norm{y - y_k}, \qquad
+          n(y) = \nabla D(y) \quad (\norm{n} = 1),
+        \]
+        and the nearest moving label to $y$ is
+        \[
+          \yhat(y) = \operatorname*{arg\,min}_{y_k \in \mathcal{M}} \norm{y - y_k} = y - D(y)\, n(y).
+        \]
+  \item $\rho$ is the penalty (quadratic, or robust); it plays no role below.
+\end{itemize}
+
+\section{The model we want}
+
+\begin{equation}
+  E_{\text{true}}(\varphi) = \sum_i w_i\, \rho(d_i),
+  \qquad
+  d_i = \min_k \norm{x_i - \varphi^{-1}(y_k)} .
+  \label{eq:true}
+\end{equation}
+$d_i$ is the distance, \emph{in fixed-space millimetres}, from $x_i$ to the nearest warped moving label.
+It is the distance transform of the warped set $\varphi^{-1}(\mathcal{M})$, which changes at every iteration,
+so it would require a new EDT (or all pairwise distances) at every iteration.
+
+\section{What we compute in practice (before modulation)}
+
+\begin{equation}
+  E_{\text{mov}}(\varphi) = \sum_i w_i\, \rho\big(D(\varphi(x_i))\big),
+  \qquad
+  D(\varphi(x_i)) = \min_k \norm{\varphi(x_i) - y_k} .
+\end{equation}
+The EDT is computed once, but the distance is measured \emph{in moving space}
+(between $\varphi(x_i)$ and $y_k$) instead of in fixed space (between $x_i$ and $\varphi^{-1}(y_k)$).
+The two differ by however much $\varphi$ stretches or compresses: an unmatched fixed voxel can lower
+$D(\varphi(x_i))$ by making $\varphi$ compress, without its fixed-space distance $d_i$ improving.
+This is the scaling bias (and the collapse observed in Exp~2).
+
+\section{An intermediate quantity: the corresponding-point distance}
+
+Use the nearest moving label to the warped voxel, which the EDT gives for free, as the correspondence of $x_i$:
+\begin{equation}
+  \yhat_i := \yhat(\varphi(x_i)) = \varphi(x_i) - D_i\, n_i,
+  \qquad D_i = D(\varphi(x_i)),\ n_i = n(\varphi(x_i)),
+\end{equation}
+and measure the distance to it in fixed space:
+\begin{equation}
+  \boxed{\ \dt_i := \norm{x_i - \varphi^{-1}(\yhat_i)}\ }
+  \label{eq:dtilde}
+\end{equation}
+
+\begin{prop}[upper bound]
+  $\dt_i \ge d_i$ for any invertible $\varphi$.
+\end{prop}
+\begin{proof}
+  $\yhat_i \in \mathcal{M}$, so $\dt_i$ is one of the terms in the minimum defining $d_i$ in \eqref{eq:true}.
+\end{proof}
+
+Equality holds when the nearest label ``in moving space'' is also the nearest ``in fixed space'':
+for example a single point, or a rigid or similarity $\varphi$.
+For an anisotropic affine they can differ, and $\dt_i$ is a strict upper bound
+(the ``point-to-point $\ge$ truth'' result of Exp~1).
+
+\section{What \#291 does: a linearisation of $\dt_i$}
+
+\#291 does not compute $\varphi^{-1}(\yhat_i)$; it expands $\varphi^{-1}$ to first order around $\varphi(x_i)$,
+using $J_i = J(x_i)$ (so that $\partial\varphi^{-1}/\partial y = J_i^{-1}$ at $y = \varphi(x_i)$):
+\begin{equation}
+  \varphi^{-1}(\yhat_i)
+  = \varphi^{-1}\big(\varphi(x_i) - D_i n_i\big)
+  \approx x_i - J_i^{-1} D_i\, n_i,
+\end{equation}
+hence
+\begin{equation}
+  \dt_i \approx D_i\, \norm{J_i^{-1} n_i} =: c_i\, D_i .
+\end{equation}
+\begin{itemize}
+  \item \textbf{Affine $\varphi$}: $J$ is constant, the expansion is exact, and $c_i D_i = \dt_i$.
+        This is why \#291 is correct for affine registration.
+  \item \textbf{Nonlinear $\varphi$}: $J_i$ is the stretch \emph{at} $x_i$, but it is used to travel a distance $D_i$
+        (possibly many voxels), along which the stretch can be completely different.
+        Equivalently, $x_i - J_i^{-1} D_i n_i$ is the first Newton iterate for solving $\varphi(z) = \yhat_i$,
+        and $c_i D_i$ is the length of that single step.
+\end{itemize}
+
+\paragraph{The exploit (1D).}
+Take $x_i = 0$, $\mathcal{M} = \{10\}$, and for a small $\varepsilon > 0$
+\[
+  \varphi(x) =
+  \begin{cases}
+    2x & |x| < \varepsilon,\\
+    x + \varepsilon \operatorname{sign}(x) & |x| \ge \varepsilon .
+  \end{cases}
+\]
+Then $\varphi(0) = 0$, $D_i = 10$, $\yhat_i = 10$, and $\varphi^{-1}(10) = 10 - \varepsilon$, so
+$\dt_i = 10 - \varepsilon \approx 10$: nothing has moved. But $J_i = 2$, so
+\[
+  c_i D_i = \tfrac{10}{2} = 5 .
+\]
+The linearised loss is halved by a deformation confined to an $\varepsilon$-neighbourhood of the label voxel,
+for any $\varepsilon$. The regulariser cannot reliably prevent it: for membrane or linear-elastic energy the cost
+of such a bump vanishes with $\varepsilon$, while the gain does not.
+
+\section{Proposal: compute $\dt_i$ exactly}
+
+Keep the same correspondence $\yhat_i$ (read from the EDT, computed once) and the same bound $\dt_i$,
+but compute $z_i := \varphi^{-1}(\yhat_i)$ exactly, by solving
+\begin{equation}
+  \varphi(z_i) = \yhat_i
+  \label{eq:constraint}
+\end{equation}
+with Newton's method, starting from the linearised guess:
+\begin{align}
+  z_i^{(0)} &= x_i - J_i^{-1} D_i\, n_i, \\
+  z_i^{(t+1)} &= z_i^{(t)} - J\big(z_i^{(t)}\big)^{-1}\big(\varphi(z_i^{(t)}) - \yhat_i\big).
+\end{align}
+For an affine $\varphi$, $z_i^{(0)}$ already satisfies \eqref{eq:constraint}, so the result is identical to \#291.
+The objective becomes
+\begin{equation}
+  \boxed{\ E(\varphi) = \sum_i w_i\, \rho(\dt_i),
+  \qquad \dt_i = \norm{x_i - z_i},
+  \qquad \varphi(z_i) = \yhat_i\ }
+  \label{eq:proposal}
+\end{equation}
+
+\begin{itemize}
+  \item The EDT is still computed once; we still only look up $D$ and $n$ at $\varphi(x_i)$.
+  \item The inversion is done only at voxels with $w_i > 0$, and only through the forward warp $\varphi$:
+        no inverse displacement field is needed (same code for SVF, shoot and small deformation).
+  \item Distances are measured in fixed space: no scaling bias.
+  \item No exploit: in the 1D example $z_i = 10 - \varepsilon$, so $\dt_i \approx 10$ whatever $\varphi$ does near $0$.
+  \item Probabilistic reading: $x_i$ is a noisy observation of its corresponding warped moving point
+        $\varphi^{-1}(\yhat_i)$, i.e.\ the classic point-to-point (ICP) model.
+\end{itemize}
+
+\section{Derivatives}
+
+Perturb the warp, $\varphi \to \varphi + \delta\varphi$. Write $e_i = (x_i - z_i)/\dt_i$.
+Differentiating \eqref{eq:constraint}:
+\[
+  J(z_i)\,\delta z_i + \delta\varphi(z_i) = \delta\yhat_i
+  \quad\Longrightarrow\quad
+  \delta z_i = J(z_i)^{-1}\big(\delta\yhat_i - \delta\varphi(z_i)\big),
+\]
+and therefore
+\begin{equation}
+  \delta\dt_i = -e_i^\top \delta z_i
+  = b_i^\top\big(\delta\varphi(z_i) - \delta\yhat_i\big),
+  \qquad b_i := J(z_i)^{-\top} e_i .
+  \label{eq:ddtilde}
+\end{equation}
+So $\dt_i$ depends on the warp at two places only:
+\begin{enumerate}
+  \item at $z_i$, through the constraint \eqref{eq:constraint};
+  \item at $x_i$, through $\yhat_i$ (moving $\varphi(x_i)$ changes which moving label is nearest).
+\end{enumerate}
+The gradient is two point forces per labelled voxel, pushed onto the velocity field by the same code as the
+\texttt{@points} losses. $J(x_i)$ no longer appears: the exploit is gone from the gradient as well as from the value.
+
+\section{Decisions}
+
+\paragraph{Q1. How does $\yhat_i$ react to $\delta\varphi(x_i)$ within one step?}
+This only affects the derivative; the value is the same.
+\begin{itemize}
+  \item \textbf{A. Hold the direction $n_i$ fixed} (as \#291 does): $\yhat_i = \varphi(x_i) - D(\varphi(x_i))\, n_i$ with $n_i$ frozen, so
+        \[
+          \delta\yhat_i = (I - n_i n_i^\top)\,\delta\varphi(x_i),
+          \qquad
+          \delta\dt_i = b_i^\top \delta\varphi(z_i) - b_i^\top (I - n_i n_i^\top)\,\delta\varphi(x_i).
+        \]
+        The correspondence slides along the label (exact for a flat label). For an affine $\varphi$ the derivatives are identical to \#291.
+  \item \textbf{B. Hold $\yhat_i$ fixed} (classic ICP): $\delta\yhat_i = 0$, so
+        \[
+          \delta\dt_i = b_i^\top \delta\varphi(z_i) .
+        \]
+        One force per voxel. For fixed pairs $(x_i, \yhat_i)$, each step minimises a true upper bound of $E_{\text{true}}$;
+        re-pairing between steps is done in moving space and is not guaranteed to decrease that bound.
+        The affine derivatives change slightly relative to \#291.
+\end{itemize}
+
+\paragraph{Q2. How to compute $z_i = \varphi^{-1}(\yhat_i)$.}
+Newton on the forward warp (above), or the model's own inverse ($\exp(-v)$ for SVF and shoot).
+The model inverse is not exactly the inverse of the discretised forward warp, so a voxel on the label ($D_i = 0$)
+would get $\dt_i \ne 0$; and the small-deformation model has no exact inverse.
+Recommendation: Newton.
+
+\paragraph{Q3. Interface.}
+The point forces need a full $3\times 3$ Hessian per point; the point-cloud code of \#295 currently accepts a diagonal one only.
+Extending it touches \#295.
+
+\end{document}
