@@ -2,6 +2,14 @@
 
 > Design plan produced by a Fable planning agent (plan only, no code) from the Exp 5/6 findings. It is the basis for an Opus implementation. Status: **not implemented**.
 
+## Adopted design (supersedes the rest of this document and `PLAN_local_distance.md`)
+The maintainer judged the one-voxel local-stretch exploit unlikely in practice. The adopted scope is the simple fix for the observed failure (Exp 5b: with affine + nonlinear warps, the SVF absorbs scale that the affine-only factor cannot see).
+
+- **Value.** W_i = c_i D_i, with c_i = ||J(x_i)^{-1} n_i|| and J the Jacobian of the **full** transform (affine composed with nonlinear) at each fixed voxel. J is computed by central differences of the warp on the fixed lattice, one-sided at the edges, so it is exact for an affine warp. Affine-only registration is unchanged (identical to #291). The normal n is lagged; there is no curvature term and no fold handling.
+- **Derivatives (default, "B").** Exact derivatives of W = c D with n lagged: delta W_i = c_i n_i^T delta phi(x_i) + D_i u_i^T delta J(x_i) v_i, where u and v are the existing per-voxel modulation vectors. The extra gradient term is S^T T, with T_i = g_i D_i u_i v_i^T and S the finite-difference Jacobian operator; it is pushed through the existing model chain like the image term. The Hessian is the existing Gauss-Newton term h c^2 n n^T (PSD; descent is guaranteed by the line search). The interleaved affine step uses the same local c (delta J = delta A J_nonlin).
+- **Cheap option ("A", `--cheap` on `@loss edt`).** The same local c in the value, but c is held fixed in the derivatives (the Exp 5 experimental variant).
+- **Mode selection.** Local c is used automatically whenever the transform has a nonlinear component; there is no other user-facing option.
+
 ## Maintainer decisions (section 8)
 1. **Curvature term:** not now. Keep the normal n fixed (lagged-normal objective), consistent with the current affine derivatives.
 2. **Default and option:** once tested, **no user-facing option**. The mode follows the transformation model: affine-only uses the constant affine c, and any nonlinear model uses the local c. This replaces the `--jacobian` CLI of section 5. `frozen` and the Hessian choice stay internal (module constants), only for validation.
