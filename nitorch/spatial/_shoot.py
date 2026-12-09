@@ -106,7 +106,10 @@ def greens(shape, absolute=_default_absolute, membrane=_default_membrane,
     # fourier transform
     #   symmetric kernel -> real coefficients
 
-    dtype = kernel.dtype
+    dtype, device = kernel.dtype, kernel.device
+    if device.type == 'mps':
+        # mps has no float64: compute the transform on the CPU
+        kernel = kernel.cpu()
     kernel = kernel.double()
     kernel = fft.real(fft.fftn(kernel, dim=list(range(dim)), real=True))
 
@@ -128,7 +131,7 @@ def greens(shape, absolute=_default_absolute, membrane=_default_membrane,
     #     kernel = kernel[..., 0]  # should be real
     #     kernel = utils.movedim(kernel, [0, 1], [-2, -1])
 
-    kernel = kernel.to(dtype=dtype)
+    kernel = kernel.to(dtype=dtype, device=device)
 
     if lame1 or lame2:
         kernel = _inv(kernel)  #kernel.inverse()

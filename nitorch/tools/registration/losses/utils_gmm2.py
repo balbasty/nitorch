@@ -270,7 +270,7 @@ def sum_outer(f, z, chunk: int = 4096) -> Tensor:
 
     Returns
     -------
-    s : (..., F, K) double tensor
+    s : (..., F, K) double tensor (on the CPU if the inputs are on mps)
     """
     n = f.shape[-2]
     nchunk = n // chunk
@@ -281,10 +281,14 @@ def sum_outer(f, z, chunk: int = 4096) -> Tensor:
     s = torch.matmul(
         f[..., :nfull, :].reshape(fbatch + [nchunk, chunk, nf]).transpose(-1, -2),
         z[..., :nfull, :].reshape(zbatch + [nchunk, chunk, nk]),
-    ).sum(-3, dtype=torch.double)
+    )
+    if s.device.type == 'mps':
+        # mps has no float64: accumulate the (small) chunk sums on the CPU
+        s = s.cpu()
+    s = s.sum(-3, dtype=torch.double)
     if nfull < n:
         s += torch.matmul(f[..., nfull:, :].transpose(-1, -2),
-                          z[..., nfull:, :]).double()
+                          z[..., nfull:, :]).to(s.device).double()
     return s
 
 
@@ -357,8 +361,10 @@ def m_step(f, z, ndim: int, alpha: float = 1e-10, prior_weight: float = 1e-8):
     xvar, yvar, cov = load_cov(xvar, yvar, cov, alpha)
 
     dtype = z.dtype
-    return (xmean.to(dtype), ymean.to(dtype), xvar.to(dtype),
-            yvar.to(dtype), cov.to(dtype), prior.to(dtype))
+    device = z.device
+    return (xmean.to(device, dtype), ymean.to(device, dtype),
+            xvar.to(device, dtype), yvar.to(device, dtype),
+            cov.to(device, dtype), prior.to(device, dtype))
 
 
 @torch.jit.script
