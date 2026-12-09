@@ -1,5 +1,6 @@
 """MIND loss: modality-independent neighbourhood descriptors computed on
 the *warped* moving image, compared with those of the fixed image."""
+import itertools
 import torch
 from nitorch import spatial
 from nitorch.core import utils
@@ -27,18 +28,29 @@ class MINDLoss(OptimizationLoss):
 
     This loss depends on the spatial arrangement of the voxels
     (`spatial = True`). Its Gauss-Newton Hessian with respect to the
-    warped intensities, J^T H J (J: Jacobian of the features, H: Hessian
-    of the base loss with respect to the features), is not diagonal:
-    `loss_grad_hess` returns an unbiased stochastic estimate of its
-    diagonal, diag(J^T H J) = E[(J^T (sqrt(H) r))^2] with Rademacher
-    vectors r (one backpropagation per probe; fixed seed).
+    warped intensities, J^T L J (J: Jacobian of the features, L: Hessian
+    of the base loss with respect to the features), is not diagonal.
+    By default (`hessian='probes'`), `loss_grad_hess` returns an
+    unbiased stochastic estimate of the diagonal of J^T L J,
+    E[(J^T (sqrt(L) r))^2] with Rademacher vectors r (one
+    backpropagation per probe, fixed seed). The diagonal is not a
+    majorizer: along smooth directions, the curvature can be larger
+    (worst case ~13x with the default pre-smoothing, ~4x without).
+    With `hessian='majorizer'`, it returns |J|^T L |J| 1 (|J|: the chain
+    of operations of the descriptor, with each factor replaced by its
+    absolute value), which is >= J^T L J in the Loewner order. It is
+    safe but very loose (10-90x, because the finite differences of the
+    descriptor cancel on smooth directions while their absolute values
+    do not), so that Gauss-Newton barely moves: it is mostly useful for
+    testing.
     """
 
-    order = 2       # (stochastic) diagonal Gauss-Newton Hessian
+    order = 2       # diagonal Gauss-Newton Hessian (majorizer or estimate)
     spatial = True  # depends on the spatial arrangement of the voxels
 
     def __init__(self, base='mse', fwhm=1, radius=0, presmooth=1.5,
-                 bound='dct2', dim=None, probes=2, seed=0, **base_kwargs):
+                 bound='dct2', dim=None, hessian='probes',
+                 hessian_scale=1., probes=2, seed=0, **base_kwargs):
         """
 
         Parameters
@@ -60,9 +72,14 @@ class MINDLoss(OptimizationLoss):
             loss, which then favours the identity.
         bound : str, default='dct2'
             Boundary condition used to compute the descriptor
+        hessian : {'probes', 'majorizer'}, default='probes'
+            Diagonal Gauss-Newton Hessian returned by `loss_grad_hess`:
+            a stochastic estimate of diag(J^T L J), or the (very loose)
+            majorizer |J|^T L |J| 1
+        hessian_scale : float, default=1
+            Factor applied to the Hessian
         probes : int, default=2
-            Number of random probes used to estimate the diagonal of
-            the Gauss-Newton Hessian
+            Number of random probes (if `hessian='probes'`)
         seed : int, default=0
             Seed of the probes (fixed, so that the Hessian is the same
             across evaluations at the same point)
@@ -78,6 +95,10 @@ class MINDLoss(OptimizationLoss):
         self.radius = radius
         self.presmooth = presmooth
         self.bound = bound
+        if hessian not in ('majorizer', 'probes'):
+            raise ValueError(f'Unknown hessian type: {hessian}')
+        self.hessian = hessian
+        self.hessian_scale = hessian_scale
         self.probes = probes
         self.seed = seed
         if isinstance(base, str):
@@ -115,6 +136,99 @@ class MINDLoss(OptimizationLoss):
                          bound=self.bound)                 # (C, *spatial, K)
         f = utils.movedim(f, -1, 0)                        # (K, C, *spatial)
         return f.reshape([-1, *x.shape[-dim:]])
+
+    def _diffs(self, x, dim, absolute=False):
+        """Differences used by `spatial.mind` (same order and boundary
+        conditions): first-ring forward/backward differences, then (if
+        radius > 0) x - x(. + n) for the other offsets of the cube.
+        With `absolute=True`, the same stencils with absolute
+        coefficients (sums instead of differences) are applied."""
+        out = []
+        for d in range(-dim, 0):
+            for side in 'fb':
+                dx = spatial.diff1d(x, dim=d, side=side, bound=self.bound)
+                if absolute:
+                    # f: x[i+1] - x[i] -> x[i+1] + x[i] = dx + 2x
+                    # b: x[i] - x[i-1] -> x[i] + x[i-1] = 2x - dx
+                    dx = dx + 2 * x if side == 'f' else 2 * x - dx
+                out.append(dx)
+        r = int(self.radius)
+        if r > 0:
+            for index in itertools.product(*[range(-r, r + 1)] * dim):
+                if sum(map(abs, index)) <= 1:
+                    continue
+                dx = x - utils.roll(x, index, range(-dim, 0), bound=self.bound)
+                if absolute:
+                    dx = 2 * x - dx
+                out.append(dx)
+        return torch.stack(out)                         # (K, C, *spatial)
+
+    def _mind_parts(self, w, dim, robust=3):
+        """Intermediate quantities of the descriptor of `w` (after
+        pre-smoothing), as computed by `spatial.mind`:
+        differences d, patch distances D, variance V, features m and the
+        index of the smallest distance."""
+        x = w
+        if self.presmooth:
+            x = spatial.smooth(x, fwhm=[self.presmooth] * dim, dim=dim,
+                               bound=self.bound)
+        d = self._diffs(x, dim)
+        D = spatial.smooth(d.square(), fwhm=[self.fwhm] * dim, dim=dim,
+                           bound=self.bound)
+        V = D[:2 * dim].mean(0)
+        if robust:
+            meanvar = V.mean(list(range(-dim, 0)), keepdim=True)
+            V = torch.min(torch.max(V, 10 ** (-robust) * meanvar),
+                          10 ** robust * meanvar)
+        Dmin, imin = D.min(0)
+        m = torch.exp(-(D - Dmin) / V)                  # max-normalized
+        return d, D, V, m, Dmin, imin
+
+    def _abs_jacobian(self, u, parts, dim):
+        """Apply |J| (linear in u): |A| 2 G[|d| |Delta| S u], with
+        |A z|_n <= (m_n / V) (z_n + z_min + q_n mean_{first ring}(z))."""
+        d, D, V, m, Dmin, imin = parts
+        if self.presmooth:
+            u = spatial.smooth(u, fwhm=[self.presmooth] * dim, dim=dim,
+                               bound=self.bound)
+        z = self._diffs(u, dim, absolute=True) * d.abs()
+        z = 2 * spatial.smooth(z, fwhm=[self.fwhm] * dim, dim=dim,
+                               bound=self.bound)
+        q = (D - Dmin) / V
+        zmin = z.gather(0, imin[None])
+        zring = z[:2 * dim].mean(0, keepdim=True)
+        return (m / V) * (z + zmin + q * zring)
+
+    def majorizer(self, w, lam, dim, mask=None):
+        """Diagonal majorizer |J|^T L |J| 1 of the Gauss-Newton Hessian
+
+        Parameters
+        ----------
+        w : (C, *spatial) tensor
+            Warped moving image
+        lam : (K*C, *spatial|1) tensor
+            Diagonal Hessian of the base loss wrt the features
+        mask : (1|C, *spatial) tensor, optional
+
+        Returns
+        -------
+        h : (C, *spatial) tensor
+        """
+        with torch.no_grad():
+            parts = self._mind_parts(w.detach(), dim)
+        K = parts[0].shape[0]
+        lam = lam.clamp_min(0)
+        if lam.shape[0] == 1:   # same weight for all features
+            lam = lam.expand([K * w.shape[0], *lam.shape[1:]])
+        lam = lam.reshape([K, -1, *lam.shape[1:]])
+        with torch.enable_grad():
+            u = torch.ones_like(w).requires_grad_()
+            z = self._abs_jacobian(u, parts, dim)
+            y = lam * z.detach()
+            if mask is not None:
+                y = y * mask.to(y)
+            h, = torch.autograd.grad(z, u, y)
+        return h
 
     def fixed_features(self, fixed, dim=None):
         """Features of the fixed image (computed once and cached)"""
@@ -227,7 +341,8 @@ class MINDLoss(OptimizationLoss):
         g : (C, *spatial) tensor
             Gradient with respect to the (warped) moving image
         h : (C, *spatial) tensor
-            Diagonal of the Gauss-Newton Hessian (stochastic estimate)
+            Diagonal Gauss-Newton Hessian (majorizer or estimate,
+            see `hessian`)
         """
         dim = kwargs.pop('dim', None) or self.dim or (fixed.dim() - 1)
         mask = self.erode_mask(kwargs.get('mask', None), dim)
@@ -238,20 +353,28 @@ class MINDLoss(OptimizationLoss):
             fm = self.features(w, dim)
             ll, g, h = self.base.loss_grad_hess(fm.detach(), ff, dim=dim,
                                                 **kwargs)
-            g, = torch.autograd.grad(fm, w, g, retain_graph=True)
+            probes = self.hessian == 'probes'
+            g, = torch.autograd.grad(fm, w, g, retain_graph=probes)
             # diagonal part of the Hessian wrt the features
-            h = h[:fm.shape[0]].clamp_min(0).sqrt()
-            if mask is not None:
-                h = h * mask.to(h)
-            gen = torch.Generator(device=fm.device).manual_seed(self.seed)
-            hw = torch.zeros_like(w)
-            for p in range(self.probes):
-                r = torch.randint(0, 2, fm.shape, generator=gen,
-                                  device=fm.device).to(fm.dtype).mul_(2).sub_(1)
-                u, = torch.autograd.grad(fm, w, h * r,
-                                         retain_graph=p < self.probes - 1)
-                hw.addcmul_(u, u)
-            hw /= self.probes
+            h = h[:fm.shape[0]]
+            if not probes:
+                hw = self.majorizer(w, h, dim, mask)
+            else:
+                h = h.clamp_min(0).sqrt()
+                if mask is not None:
+                    h = h * mask.to(h)
+                gen = torch.Generator(device=fm.device).manual_seed(self.seed)
+                hw = torch.zeros_like(w)
+                for p in range(self.probes):
+                    r = torch.randint(0, 2, fm.shape, generator=gen,
+                                      device=fm.device).to(fm.dtype)
+                    r = r.mul_(2).sub_(1)
+                    u, = torch.autograd.grad(fm, w, h * r,
+                                             retain_graph=p < self.probes - 1)
+                    hw.addcmul_(u, u)
+                hw /= self.probes
+        if self.hessian_scale != 1:
+            hw = hw * self.hessian_scale
         return ll, g, hw.detach()
 
     # ------------------------------------------------------------------
