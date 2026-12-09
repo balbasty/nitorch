@@ -5,8 +5,8 @@
 ## Maintainer decisions (section 8)
 1. **Curvature term:** not now. Keep the normal n fixed (lagged-normal objective), consistent with the current affine derivatives.
 2. **Default and option:** once tested, **no user-facing option**. The mode follows the transformation model: affine-only uses the constant affine c, and any nonlinear model uses the local c. This replaces the `--jacobian` CLI of section 5. `frozen` and the Hessian choice stay internal (module constants), only for validation.
-3. **Jacobian scale:** open; more information requested.
-4. **Folds:** open; more information requested.
+3. **Jacobian scale:** no heuristics (smoothing, velocity-lattice tricks). The formulation must have a simple mathematical foundation, such as a linearisation of the true distance or a bound on it. A follow-up design is under way.
+4. **Folds:** no safeguard, clamp or saturation. Folding is a risk users accept when they choose a non-diffeomorphic model. Drop `C_MAX`/`DET_MIN` and test 8.
 5. **Inverse-warp distance, local density modulation:** not for now.
 
 ## Summary of the design
