@@ -613,6 +613,9 @@ def make_loss(loss, slicewise=False, **kwargs):
         - ndot:          Normalized Dot product
         - sqz:           Squeezed Product
         - edt:           Distance-map loss between sparse labels (stacked [labels, distances])
+        - mind:          MIND features of the warped moving image vs fixed
+                         image (recomputed at each evaluation; base loss
+                         mse or lcc)
     slicewise : int, optional
         Make the loss slicewise
 
@@ -631,6 +634,12 @@ def make_loss(loss, slicewise=False, **kwargs):
     bins, if 'gmmi', 'lgmmi' : int
     measure, if 'gmmi', 'lgmmi' : {'mi', 'joint'}, default='mi'
     weighted, if 'dice' : list[float]
+    base, if 'mind' : {'mse', 'lcc'}, default='mse'
+    fwhm, if 'mind' : float, default=1 (MIND patch size)
+    radius, if 'mind' : int, default=0 (six-neighbourhood)
+    presmooth, if 'mind' : float, default=1.5 (FWHM in voxels)
+    weight, if 'mind' with base 'mse' : float or None
+    patch, stride, kernel, if 'mind' with base 'lcc'
 
     Returns
     -------
@@ -682,6 +691,22 @@ def make_loss(loss, slicewise=False, **kwargs):
         lossobj = losses.SqueezedProdLoss(**kwargs)
     elif loss == 'edt':
         lossobj = losses.EDTLoss(sigma=kwargs.pop('sigma', None))
+    elif loss == 'mind':
+        base = kwargs.pop('base', 'mse') or 'mse'
+        mind_kwargs = dict(base=base)
+        if kwargs.get('fwhm', None) is not None:
+            mind_kwargs['fwhm'] = make_list(kwargs.pop('fwhm'))[0]
+        if kwargs.get('radius', None) is not None:
+            mind_kwargs['radius'] = int(make_list(kwargs.pop('radius'))[0])
+        if kwargs.get('presmooth', None) is not None:
+            mind_kwargs['presmooth'] = make_list(kwargs.pop('presmooth'))[0]
+        if base in ('mse', 'l2'):
+            mind_kwargs['lam'] = kwargs.pop('weight', None)
+        else:
+            for key in ('patch', 'stride', 'kernel'):
+                if key in kwargs:
+                    mind_kwargs[key] = kwargs.pop(key)
+        lossobj = losses.MINDLoss(**mind_kwargs)
     elif loss == 'emmi':
         lossobj = losses.EMMI(**kwargs)
     elif loss == 'extra':

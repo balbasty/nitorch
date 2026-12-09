@@ -674,11 +674,11 @@ def mind(x, radius=0, fwhm=1, dim=None, bound='dct2', robust=3, norm='max'):
     # exponentiation
     mnd = exp_(div_(mnd, var).neg_())
 
-    # normalize
+    # normalize (not in-place when differentiating)
     if norm == 'max':
-        mnd /= mnd.max(0).values
+        mnd = div_(mnd, mnd.max(0).values)
     elif norm == 'mean':
-        mnd /= mnd.mean(0)
+        mnd = div_(mnd, mnd.mean(0))
 
     return utils.movedim(mnd, 0, -1)
 
@@ -764,11 +764,11 @@ def rmind(x, radius=2, fwhm=1, dim=None, bound='dct2', robust=3, norm='max'):
     # exponentiation
     mnd = exp_(div_(mnd, var).neg_())
 
-    # normalize
+    # normalize (not in-place when differentiating)
     if norm == 'max':
-        mnd /= mnd.max(0).values
+        mnd = div_(mnd, mnd.max(0).values)
     elif norm == 'mean':
-        mnd /= mnd.mean(0)
+        mnd = div_(mnd, mnd.mean(0))
 
     return utils.movedim(mnd, 0, -1)
 

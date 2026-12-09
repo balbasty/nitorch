@@ -104,6 +104,9 @@ def check_options(options):
                              'automatic weighting); give a number.')
         for side in ('fix', 'mov'):
             opt = getattr(loss, side)
+            if loss.name == 'mind' and opt.mind:
+                raise ParseError(f'@@{side} --mind: not valid with `@loss mind` '
+                                 f'(which computes MIND features itself)')
             if opt.edt and loss.name != 'edt':
                 raise ParseError(f'@@{side} -e/--edt: only valid with '
                                  f'`@loss edt` (got `@loss {loss.name}`)')
@@ -441,7 +444,7 @@ def build_losses(options, pyramids, device):
 
     losskeys = ('kernel', 'patch', 'bins', 'norm', 'fwhm', 'order',
                 'spline', 'weight', 'weighted', 'max_iter', 'slicewise',
-                'joint', 'stride', 'sigma')
+                'joint', 'stride', 'sigma', 'radius', 'base', 'presmooth')
     loadkeys = ('label', 'missing', 'world', 'affine', 'rescale',
                 'pad', 'bound', 'fwhm', 'mask', 'channels')
     imagekeys = ('pyramid', 'pyramid_method', 'discretize',
