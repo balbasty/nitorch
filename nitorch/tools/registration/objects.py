@@ -1154,7 +1154,7 @@ class LogAffine(AffineTransform):
         if grad:
             recompute = True
         if recompute or getattr(self, '_cache') is None:
-            aff = linalg._expm(q.double(), self.basis, grad_X=grad)
+            aff = linalg._expm(regutils.wide(q), self.basis, grad_X=grad)
             if grad:
                 aff = list(aff)
                 aff[1] = self._optim_grad(aff[1])
@@ -1176,7 +1176,7 @@ class LogAffine(AffineTransform):
         if grad:
             recompute = True
         if recompute or self._icache is None:
-            iaff = linalg._expm(-q.double(), self.basis, grad_X=grad)
+            iaff = linalg._expm(-regutils.wide(q),self.basis, grad_X=grad)
             if grad:
                 iaff = list(iaff)
                 iaff[1] = self._optim_grad(iaff[1])
@@ -1275,11 +1275,11 @@ class LogAffine2d(LogAffine):
         if grad:
             aff, gaff = aff
         dtype = aff.dtype
-        aff = aff.double()
+        aff = regutils.wide(aff)
         rot = self.rotation.to(aff)
         aff = (rot @ aff @ rot.T).to(dtype)
         if grad:
-            gaff = gaff.double()
+            gaff = regutils.wide(gaff)
             gaff = rot.matmul(gaff).matmul(rot.T).to(dtype)
             return aff, gaff
         return aff
@@ -1289,11 +1289,11 @@ class LogAffine2d(LogAffine):
         if grad:
             aff, gaff = aff
         dtype = aff.dtype
-        aff = aff.double()
+        aff = regutils.wide(aff)
         rot = self.rotation.to(aff)
         aff = (rot @ aff @ rot.T).to(dtype)
         if grad:
-            gaff = gaff.double()
+            gaff = regutils.wide(gaff)
             gaff = rot.matmul(gaff).matmul(rot.T).to(dtype)
             return aff, gaff
         return aff
@@ -1305,14 +1305,14 @@ class LogAffine2d(LogAffine):
         else:
             aff, iaff = aff
         dtype = aff.dtype
-        aff = aff.double()
-        iaff = iaff.double()
+        aff = regutils.wide(aff)
+        iaff = regutils.wide(iaff)
         rot = self.rotation.to(aff)
         aff = (rot @ aff @ rot.T).to(dtype)
         iaff = (rot @ iaff @ rot.T).to(dtype)
         if grad:
-            gaff = gaff.double()
-            giaff = giaff.double()
+            gaff = regutils.wide(gaff)
+            giaff = regutils.wide(giaff)
             gaff = rot.matmul(gaff).matmul(rot.T).to(dtype)
             giaff = rot.matmul(giaff).matmul(rot.T).to(dtype)
             return aff, iaff, gaff, giaff

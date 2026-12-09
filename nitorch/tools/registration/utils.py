@@ -9,6 +9,19 @@ import torch
 from . import optim as optm
 
 
+def wide_dtype(device):
+    """Widest float type the device can hold: double, but single on the
+    Apple GPU (mps), which has no 64-bit floats."""
+    return torch.float32 if torch.device(device).type == 'mps' else torch.double
+
+
+def wide(x):
+    """Cast a tensor to `wide_dtype` of its own device (replaces `.double()`)."""
+    if not isinstance(x, torch.Tensor):     # a registration `Parameters`
+        x = x.dat
+    return x.to(wide_dtype(x.device))
+
+
 def defaults_velocity(prm=None):
     if prm is None:
         prm = dict()

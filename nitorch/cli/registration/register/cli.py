@@ -396,7 +396,7 @@ def _main(options):
 
 
 def setup_device(device='cpu', ndevice=0):
-    return _setup_device(device, ndevice)
+    return _setup_device(device, ndevice, allow_mps=True)
 
 
 def get_spaces(fnames):

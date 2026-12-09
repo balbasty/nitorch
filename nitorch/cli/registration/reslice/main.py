@@ -15,6 +15,7 @@ from nitorch.core.math import logit, softmax
 from . import struct
 from .parser import parse, help
 from .. import helpers
+from nitorch.cli.utils import setup_device
 
 
 def reslice(argv=None):
@@ -41,6 +42,8 @@ def _reslice(argv=None):
     options = parse(list(argv))
     if not options:
         return
+    options.device = setup_device(options.device, torch_string=True,
+                                  allow_mps=True)
 
     read_info(options)
 

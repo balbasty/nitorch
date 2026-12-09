@@ -47,6 +47,7 @@ def test_default_device_is_cpu(tmp_path, captured):
 
 def test_gpu_without_cuda_falls_back(tmp_path, captured, monkeypatch):
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    monkeypatch.setattr(torch.backends.mps, 'is_available', lambda: False)
     f = _volume(tmp_path, 'a.nii.gz')
     with pytest.warns(UserWarning, match='CUDA not available'):
         dmri_cli._cli([f, '--gpu'])
