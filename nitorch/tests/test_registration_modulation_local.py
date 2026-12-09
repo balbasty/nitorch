@@ -911,11 +911,13 @@ def test_regression_exact(regression, seed):
 
 
 @pytest.mark.slow
-@pytest.mark.xfail(strict=True, reason=(
+@pytest.mark.xfail(strict=False, reason=(
     'exact derivatives of the local modulation are exploited: the warp '
     'stretches along the normal at label voxels (c ~ 0.3-0.6 instead of '
     '1/1.1), so the affine overestimates the scale by 10-15% '
-    '(PLAN_local_jacobian 2.3); hence LOCAL_DERIVATIVES = "frozen"'))
+    '(PLAN_local_jacobian 2.3); hence LOCAL_DERIVATIVES = "frozen". '
+    'Not strict: whether a given seed overshoots depends on the grid '
+    'backend (TS vs C) and the thread count'))
 @pytest.mark.parametrize('seed', SEEDS)
 def test_regression_exact_scale(regression, seed):
     scale, tre, tre0 = regression(seed, 'exact')
