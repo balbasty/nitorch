@@ -45,6 +45,7 @@ from functools import partial
 from nitorch import compiled_backend
 from nitorch.core import utils, py, optim as optimizers
 from nitorch.core.linalg import sym_matvec, sym_solve
+from . import _metal_pull
 from ._grid import grid_pull, grid_push
 from ._regularisers import (absolute, membrane, bending,
                             absolute_grid, membrane_grid, bending_grid,
@@ -318,7 +319,14 @@ def prolong(x, shape=None, bound='dct2', order=2, dim=None, grid=None):
                 for inshp, outshp, shift in zip(in_spatial, out_spatial, shifts)]
         grid = torch.stack(utils.meshgrid_ij(*grid), dim=-1)
     x = utils.fast_movedim(x, -1, -dim-1)
-    x = grid_pull(x, grid, bound=bound, interpolation=order, extrapolate=True)
+    if _metal_pull.can_use(x, grid, bound, order, dim):
+        # The Metal kernel takes one batch axis, so the leading axes are folded into it.
+        lead_shape = x.shape[:-dim-1]
+        x_flat = x.reshape(-1, *x.shape[-dim-1:])
+        y = _metal_pull.pull_quadratic_dft(x_flat, grid)
+        x = y.reshape(*lead_shape, *y.shape[1:])
+    else:
+        x = grid_pull(x, grid, bound=bound, interpolation=order, extrapolate=True)
     x = utils.fast_movedim(x, -dim-1, -1)
     return x
 
