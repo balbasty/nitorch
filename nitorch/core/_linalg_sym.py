@@ -4,6 +4,7 @@ __all__ = ['sym_to_full', 'sym_det', 'sym_inv', 'sym_outer',
 
 import torch
 from . import utils
+from . import _metal_sym_solve
 from typing import List
 import math
 
@@ -368,6 +369,9 @@ def sym_solve(mat, vec, eps=None):
     -------
     result : (..., M) tensor
     """
+    # On mps, one Metal kernel replaces many small GPU operations.
+    if _metal_sym_solve.can_use(mat, vec, eps):
+        return _metal_sym_solve.sym_solve3(mat, vec)
 
     # make the vector dimension first so that the code is less ugly
     mat, vec = utils.to_max_backend(mat, vec)
