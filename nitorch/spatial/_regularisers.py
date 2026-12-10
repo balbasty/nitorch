@@ -60,6 +60,32 @@ def _c_supports(weights=None, bending=0, lame=0):
     return not (any(core.py.ensure_list(bending)) or any(core.py.ensure_list(lame)))
 
 
+def _voxel_size_list(voxel_size, dim):
+    """Voxel size as `dim` Python floats (padded with the last value).
+
+    The regularisers keep voxel sizes on the host: making a GPU tensor from
+    Python numbers, or testing a GPU scalar in an `if`, waits until all
+    queued GPU work is done. A tensor voxel size is read back once here.
+    """
+    if torch.is_tensor(voxel_size):
+        voxel_size = voxel_size.tolist()
+    # New list, so the caller's list is never changed.
+    voxel_size = list(core.py.ensure_list(voxel_size))
+    return (voxel_size + voxel_size[-1:] * dim)[:dim]
+
+
+def _scale_channels_(grid, scales):
+    """Multiply channel i of `grid` (last axis) by the float scales[i], in place.
+
+    One multiplication by a Python float per channel, so no scale vector is
+    copied to the GPU. Channels whose scale is 1 are left alone.
+    """
+    for channel, scale in enumerate(scales):
+        if scale != 1:
+            grid[..., channel].mul_(scale)
+    return grid
+
+
 def _mul_(x, y):
     """Smart in-place multiplication"""
     if torch.is_tensor(y) and y.requires_grad:
@@ -111,10 +137,9 @@ def absolute_grid(grid, voxel_size=1, weights=None):
     field : (..., *spatial, dim) tensor
 
     """
-    backend = dict(dtype=grid.dtype, device=grid.device)
     dim = grid.shape[-1]
-    voxel_size = make_vector(voxel_size, dim, **backend)
-    grid = grid * voxel_size.square()
+    voxel_size = _voxel_size_list(voxel_size, dim)
+    grid = _scale_channels_(grid.clone(), [v * v for v in voxel_size])
     if weights is not None:
         backend = dict(dtype=grid.dtype, device=grid.device)
         weights = torch.as_tensor(weights, **backend)
@@ -220,22 +245,13 @@ def membrane_grid(grid, voxel_size=1, bound='dft', weights=None):
     field : (..., *spatial, dim) tensor
 
     """
-    backend = dict(dtype=grid.dtype, device=grid.device)
     dim = grid.shape[-1]
-    # Keep the voxel size as a list on the host: a tensor on a GPU would be
-    # copied back (and the GPU waited for) at every finite-difference call.
-    if torch.is_tensor(voxel_size):
-        voxel_size = voxel_size.tolist()
-    # New list, so the caller's list is never changed. Pad with the last
-    # value, then crop to `dim` entries.
-    voxel_size = list(core.py.ensure_list(voxel_size))
-    voxel_size = (voxel_size + voxel_size[-1:] * dim)[:dim]
+    voxel_size = _voxel_size_list(voxel_size, dim)
     grid = fast_movedim(grid, -1, -(dim + 1))
     grid = membrane(grid, weights=weights, voxel_size=voxel_size,
                     bound=bound, dim=dim)
     grid = fast_movedim(grid, -(dim + 1), -1)
-    if any(v != 1 for v in voxel_size):
-        grid.mul_(torch.as_tensor([v * v for v in voxel_size], **backend))
+    _scale_channels_(grid, [v * v for v in voxel_size])
     return grid
 
 
@@ -302,12 +318,9 @@ def bending(field, voxel_size=1, bound='dct2', dim=None, weights=None):
 
 
 def _bending_l2(field, voxel_size=1, bound='dct2', dim=None):
-    backend = dict(dtype=field.dtype, device=field.device)
     dim = dim or field.dim()
-    if torch.is_tensor(voxel_size):
-        voxel_size = make_vector(voxel_size, dim, **backend)
-    else:
-        voxel_size = core.py.ensure_list(voxel_size, dim)
+    # Python floats: diff1d/div1d test `voxel_size != 1` at every call.
+    voxel_size = _voxel_size_list(voxel_size, dim)
     bound = ensure_list(bound, dim)
     dims = list(range(field.dim()-dim, field.dim()))
 
@@ -355,15 +368,13 @@ def bending_grid(grid, voxel_size=1, bound='dft', weights=None):
     field : (..., *spatial, dim) tensor
 
     """
-    backend = dict(dtype=grid.dtype, device=grid.device)
     dim = grid.shape[-1]
-    voxel_size = make_vector(voxel_size, dim, **backend)
+    voxel_size = _voxel_size_list(voxel_size, dim)
     grid = fast_movedim(grid, -1, -(dim + 1))
     grid = bending(grid, weights=weights, voxel_size=voxel_size,
                    bound=bound, dim=dim)
     grid = fast_movedim(grid, -(dim + 1), -1)
-    if (voxel_size != 1).any():
-        grid.mul_(voxel_size.square())
+    _scale_channels_(grid, [v * v for v in voxel_size])
     return grid
 
 
@@ -439,9 +450,9 @@ def lame_shear(grid, voxel_size=1, bound='dft', weights=None):
 
 
 def _lame_shear_l2(grid, voxel_size=1, bound='dft'):
-    backend = dict(dtype=grid.dtype, device=grid.device)
     dim = grid.shape[-1]
-    voxel_size = make_vector(voxel_size, dim, **backend)
+    # Python floats: diff1d/div1d test `voxel_size != 1` at every call.
+    voxel_size_list = _voxel_size_list(voxel_size, dim)
     bound = ensure_list(bound, dim)
     dims = list(range(grid.dim() - 1 - dim, grid.dim() - 1))
 
@@ -460,8 +471,8 @@ def _lame_shear_l2(grid, voxel_size=1, bound='dft'):
         for j in range(i, dim):
             for side_i in ('f', 'b'):
                 opt_ij = dict(dim=dims[j], side=side_i, bound=bound[j],
-                              voxel_size=voxel_size[j])
-                diff_ij = diff1d(x_i, **opt_ij, out=buf1).mul_(voxel_size[i])
+                              voxel_size=voxel_size_list[j])
+                diff_ij = diff1d(x_i, **opt_ij, out=buf1).mul_(voxel_size_list[i])
                 if i == j:
                     # diagonal elements
                     mom[..., i].add_(div1d(diff_ij, **opt_ij, out=buf2), alpha=0.5)
@@ -470,8 +481,8 @@ def _lame_shear_l2(grid, voxel_size=1, bound='dft'):
                     x_j = grid[..., j]
                     for side_j in ('f', 'b'):
                         opt_ji = dict(dim=dims[i], side=side_j, bound=bound[i],
-                                      voxel_size=voxel_size[i])
-                        diff_ji = diff1d(x_j, **opt_ji, out=buf2).mul_(voxel_size[j])
+                                      voxel_size=voxel_size_list[i])
+                        diff_ji = diff1d(x_j, **opt_ji, out=buf2).mul_(voxel_size_list[j])
                         # symmetric strain: (d_i x_j + d_j x_i) / 2
                         # (this used to be d_i x_j + d_j x_i / 2, which is
                         # not the weighted implementation, and not
@@ -483,7 +494,8 @@ def _lame_shear_l2(grid, voxel_size=1, bound='dft'):
         del x_i
     del grid
 
-    mom.mul_(2 * voxel_size)  # JA added an additional factor 2 to the kernel
+    # JA added an additional factor 2 to the kernel
+    _scale_channels_(mom, [2 * v for v in voxel_size_list])
     return mom
 
 

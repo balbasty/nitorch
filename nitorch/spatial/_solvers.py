@@ -712,41 +712,44 @@ class _GridFMG(_FMG):
         self.factor = factor
         self.voxel_size = voxel_size
 
+    # The scales below stay Python floats: making a GPU tensor from them
+    # waits until all queued GPU work is done.
+
     def prolong_g(self, x, grid, shape):
         shape0 = x.shape[-self.dim-1:-1]
         scale = [s/s0 for s0, s in zip(shape0, shape)]
-        scale = torch.as_tensor(scale, **utils.backend(x))
         x = prolong(x, shape, bound=self.bound, dim=self.dim, grid=grid)
-        x = x.mul_(scale)
-        return x
+        return self._scale_gradient_(x, scale)
 
     def prolong_h(self, x, grid, shape):
         shape0 = x.shape[-self.dim-1:-1]
         scale = [s/s0 for s0, s in zip(shape0, shape)]
-        scale = torch.as_tensor(scale, **utils.backend(x))
         x = prolong(x, shape, bound=self.bound, dim=self.dim, grid=grid)
-        x[..., :self.dim].mul_(scale.square())
-        c = 0
-        for i in range(self.dim):
-            for j in range(i+1, self.dim):
-                x[..., self.dim+c].mul_(scale[i]*scale[j])
-                c = c + 1
-        return x
+        return self._scale_hessian_(x, scale)
 
     def restrict_g(self, x, grid, shape):
         shape0 = x.shape[-self.dim-1:-1]
         scale = [s0/s for s0, s in zip(shape0, shape)]
-        scale = torch.as_tensor(scale, **utils.backend(x))
         x = restrict(x, shape, bound=self.bound, dim=self.dim, grid=grid)
-        x = x.mul_(scale)
-        return x
+        return self._scale_gradient_(x, scale)
 
     def restrict_h(self, x, grid, shape):
         shape0 = x.shape[-self.dim-1:-1]
         scale = [s0/s for s0, s in zip(shape0, shape)]
-        scale = torch.as_tensor(scale, **utils.backend(x))
         x = restrict(x, shape, bound=self.bound, dim=self.dim, grid=grid)
-        x[..., :self.dim].mul_(scale.square())
+        return self._scale_hessian_(x, scale)
+
+    def _scale_gradient_(self, x, scale):
+        """Multiply displacement channel i by scale[i] (floats), in place."""
+        for i in range(self.dim):
+            x[..., i].mul_(scale[i])
+        return x
+
+    def _scale_hessian_(self, x, scale):
+        """Scale a (D*(D+1)//2)-channel Hessian in place: diagonal i by
+        scale[i]**2, off-diagonal (i, j) by scale[i]*scale[j]."""
+        for i in range(self.dim):
+            x[..., i].mul_(scale[i] * scale[i])
         c = 0
         for i in range(self.dim):
             for j in range(i+1, self.dim):
