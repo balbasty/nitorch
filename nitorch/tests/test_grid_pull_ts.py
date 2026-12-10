@@ -40,3 +40,21 @@ def test_grid_pull_labels_prefilter(order):
                     extrapolate=True, prefilter=True)
     assert out.dtype == lab.dtype
     assert torch.equal(out, lab)
+
+
+has_mps = (getattr(torch.backends, 'mps', None) is not None
+           and torch.backends.mps.is_available())
+
+
+@pytest.mark.skipif(not has_mps, reason='needs the Apple GPU (mps)')
+@pytest.mark.parametrize('batch_inp, batch_idx', [(1, 1), (3, 1), (2, 2)])
+def test_gather_corner_mps_same_as_gather(batch_inp, batch_idx):
+    # the mps shortcut (index_select) reads the same values as
+    # expand + gather, which the CPU and a batched grid use
+    from nitorch._C._ts.iso1 import gather_corner
+    g = torch.Generator().manual_seed(0)
+    inp = torch.randn((batch_inp, 4, 50), generator=g).to('mps')
+    idx = torch.randint(0, 50, (batch_idx, 1, 30), generator=g).to('mps')
+    batch = max(batch_inp, batch_idx)
+    expected = inp.gather(-1, idx.expand([batch, 4, 30]))
+    assert torch.equal(gather_corner(inp, idx, batch, 4), expected)

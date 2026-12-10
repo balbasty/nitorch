@@ -18,6 +18,18 @@ def get_weights_and_indices(g, n: int, bound: Bound):
     return g, g0, g1, sign0, sign1
 
 
+@torch.jit.script
+def gather_corner(inp, idx, batch: int, channel: int):
+    """Values of one interpolation corner.
+    inp: (B, C, N) tensor ; idx: (B or 1, 1, M) tensor ; returns (B, C, M).
+    On mps, `index_select` is about 3x faster than `expand` + `gather`
+    (and slower on the CPU), so it is used there when all batches share
+    the grid. Both read the same values."""
+    if idx.shape[0] == 1 and inp.device.type == 'mps':
+        return inp.index_select(-1, idx[0, 0])
+    return inp.gather(-1, idx.expand([batch, channel, idx.shape[-1]]))
+
+
 # ======================================================================
 #                                 3D
 # ======================================================================
@@ -55,16 +67,14 @@ def pull3d(inp, g, bound: List[Bound], extrapolate: int = 1):
     inp = inp.reshape(list(inp.shape[:2]) + [-1])
     # - corner 000
     idx = sub2ind_list([gx0, gy0, gz0], shape)
-    idx = idx.expand([batch, channel, idx.shape[-1]])
-    out = inp.gather(-1, idx)
+    out = gather_corner(inp, idx, batch, channel)
     sign = make_sign([signx0, signy0, signz0])
     if sign is not None:
         out *= sign
     out *= (1 - gx) * (1 - gy) * (1 - gz)
     # - corner 001
     idx = sub2ind_list([gx0, gy0, gz1], shape)
-    idx = idx.expand([batch, channel, idx.shape[-1]])
-    out1 = inp.gather(-1, idx)
+    out1 = gather_corner(inp, idx, batch, channel)
     sign = make_sign([signx0, signy0, signz1])
     if sign is not None:
         out1 *= sign
@@ -72,8 +82,7 @@ def pull3d(inp, g, bound: List[Bound], extrapolate: int = 1):
     out += out1
     # - corner 010
     idx = sub2ind_list([gx0, gy1, gz0], shape)
-    idx = idx.expand([batch, channel, idx.shape[-1]])
-    out1 = inp.gather(-1, idx)
+    out1 = gather_corner(inp, idx, batch, channel)
     sign = make_sign([signx0, signy1, signz0])
     if sign is not None:
         out1 *= sign
@@ -81,8 +90,7 @@ def pull3d(inp, g, bound: List[Bound], extrapolate: int = 1):
     out += out1
     # - corner 011
     idx = sub2ind_list([gx0, gy1, gz1], shape)
-    idx = idx.expand([batch, channel, idx.shape[-1]])
-    out1 = inp.gather(-1, idx)
+    out1 = gather_corner(inp, idx, batch, channel)
     sign = make_sign([signx0, signy1, signz1])
     if sign is not None:
         out1 *= sign
@@ -90,8 +98,7 @@ def pull3d(inp, g, bound: List[Bound], extrapolate: int = 1):
     out += out1
     # - corner 100
     idx = sub2ind_list([gx1, gy0, gz0], shape)
-    idx = idx.expand([batch, channel, idx.shape[-1]])
-    out1 = inp.gather(-1, idx)
+    out1 = gather_corner(inp, idx, batch, channel)
     sign = make_sign([signx1, signy0, signz0])
     if sign is not None:
         out1 *= sign
@@ -99,8 +106,7 @@ def pull3d(inp, g, bound: List[Bound], extrapolate: int = 1):
     out += out1
     # - corner 101
     idx = sub2ind_list([gx1, gy0, gz1], shape)
-    idx = idx.expand([batch, channel, idx.shape[-1]])
-    out1 = inp.gather(-1, idx)
+    out1 = gather_corner(inp, idx, batch, channel)
     sign = make_sign([signx1, signy0, signz1])
     if sign is not None:
         out1 *= sign
@@ -108,8 +114,7 @@ def pull3d(inp, g, bound: List[Bound], extrapolate: int = 1):
     out += out1
     # - corner 110
     idx = sub2ind_list([gx1, gy1, gz0], shape)
-    idx = idx.expand([batch, channel, idx.shape[-1]])
-    out1 = inp.gather(-1, idx)
+    out1 = gather_corner(inp, idx, batch, channel)
     sign = make_sign([signx1, signy1, signz0])
     if sign is not None:
         out1 *= sign
@@ -117,8 +122,7 @@ def pull3d(inp, g, bound: List[Bound], extrapolate: int = 1):
     out += out1
     # - corner 111
     idx = sub2ind_list([gx1, gy1, gz1], shape)
-    idx = idx.expand([batch, channel, idx.shape[-1]])
-    out1 = inp.gather(-1, idx)
+    out1 = gather_corner(inp, idx, batch, channel)
     sign = make_sign([signx1, signy1, signz1])
     if sign is not None:
         out1 *= sign
@@ -298,8 +302,7 @@ def grad3d(inp, g, bound: List[Bound], extrapolate: int = 1):
     outx, outy, outz = out.unbind(-1)
     # - corner 000
     idx = sub2ind_list([gx0, gy0, gz0], shape)
-    idx = idx.expand([batch, channel, idx.shape[-1]])
-    torch.gather(inp, -1, idx, out=outx)
+    outx.copy_(gather_corner(inp, idx, batch, channel))
     outy.copy_(outx)
     outz.copy_(outx)
     sign = make_sign([signx0, signy0, signz0])
@@ -310,8 +313,7 @@ def grad3d(inp, g, bound: List[Bound], extrapolate: int = 1):
     outz *= - (1 - gx) * (1 - gy)
     # - corner 001
     idx = sub2ind_list([gx0, gy0, gz1], shape)
-    idx = idx.expand([batch, channel, idx.shape[-1]])
-    out1 = inp.gather(-1, idx)
+    out1 = gather_corner(inp, idx, batch, channel)
     sign = make_sign([signx0, signy0, signz1])
     if sign is not None:
         out1 *= sign
@@ -320,8 +322,7 @@ def grad3d(inp, g, bound: List[Bound], extrapolate: int = 1):
     outz.addcmul_(out1,   (1 - gx) * (1 - gy))
     # - corner 010
     idx = sub2ind_list([gx0, gy1, gz0], shape)
-    idx = idx.expand([batch, channel, idx.shape[-1]])
-    out1 = inp.gather(-1, idx)
+    out1 = gather_corner(inp, idx, batch, channel)
     sign = make_sign([signx0, signy1, signz0])
     if sign is not None:
         out1 *= sign
@@ -330,8 +331,7 @@ def grad3d(inp, g, bound: List[Bound], extrapolate: int = 1):
     outz.addcmul_(out1, - (1 - gx) * gy)
     # - corner 011
     idx = sub2ind_list([gx0, gy1, gz1], shape)
-    idx = idx.expand([batch, channel, idx.shape[-1]])
-    out1 = inp.gather(-1, idx)
+    out1 = gather_corner(inp, idx, batch, channel)
     sign = make_sign([signx0, signy1, signz1])
     if sign is not None:
         out1 *= sign
@@ -340,8 +340,7 @@ def grad3d(inp, g, bound: List[Bound], extrapolate: int = 1):
     outz.addcmul_(out1, (1 - gx) * gy)
     # - corner 100
     idx = sub2ind_list([gx1, gy0, gz0], shape)
-    idx = idx.expand([batch, channel, idx.shape[-1]])
-    out1 = inp.gather(-1, idx)
+    out1 = gather_corner(inp, idx, batch, channel)
     sign = make_sign([signx1, signy0, signz0])
     if sign is not None:
         out1 *= sign
@@ -350,8 +349,7 @@ def grad3d(inp, g, bound: List[Bound], extrapolate: int = 1):
     outz.addcmul_(out1, - gx * (1 - gy))
     # - corner 101
     idx = sub2ind_list([gx1, gy0, gz1], shape)
-    idx = idx.expand([batch, channel, idx.shape[-1]])
-    out1 = inp.gather(-1, idx)
+    out1 = gather_corner(inp, idx, batch, channel)
     sign = make_sign([signx1, signy0, signz1])
     if sign is not None:
         out1 *= sign
@@ -360,8 +358,7 @@ def grad3d(inp, g, bound: List[Bound], extrapolate: int = 1):
     outz.addcmul_(out1, gx * (1 - gy))
     # - corner 110
     idx = sub2ind_list([gx1, gy1, gz0], shape)
-    idx = idx.expand([batch, channel, idx.shape[-1]])
-    out1 = inp.gather(-1, idx)
+    out1 = gather_corner(inp, idx, batch, channel)
     sign = make_sign([signx1, signy1, signz0])
     if sign is not None:
         out1 *= sign
@@ -370,8 +367,7 @@ def grad3d(inp, g, bound: List[Bound], extrapolate: int = 1):
     outz.addcmul_(out1, - gx * gy)
     # - corner 111
     idx = sub2ind_list([gx1, gy1, gz1], shape)
-    idx = idx.expand([batch, channel, idx.shape[-1]])
-    out1 = inp.gather(-1, idx)
+    out1 = gather_corner(inp, idx, batch, channel)
     sign = make_sign([signx1, signy1, signz1])
     if sign is not None:
         out1 *= sign
