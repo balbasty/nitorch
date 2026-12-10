@@ -131,8 +131,10 @@ def cg(A, b, x=None, precond=None, max_iter=None, tolerance=1e-5,
         alpha = pAp.clamp_min(1e-12).reciprocal_().mul_(rz)
         # Perform conj. gradient descent, obtaining updated X and R, using the
         # calculated P and alpha
-        x.add_(p, alpha=alpha)
-        r.sub_(Ap, alpha=alpha)
+        # (addcmul_ with the tensor alpha: add_(..., alpha=tensor) reads
+        # alpha back to the host, which waits for all queued GPU work)
+        x.addcmul_(p, alpha)
+        r.addcmul_(Ap, alpha, value=-1)
         # Update preconditioned residual
         z = precond(r)
         # Finds the step size for updating P
