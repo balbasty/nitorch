@@ -96,9 +96,37 @@ def solve_both_ways(monkeypatch, **options):
     monkeypatch.setattr(_solvers, '_USE_PERIODIC_STENCIL', False)
     without = solve_grid_fmg(hessian, gradient, **ALL_PENALTIES, **options)
     monkeypatch.setattr(_solvers, '_USE_PERIODIC_STENCIL', True)
+    monkeypatch.setattr(_solvers, '_STENCIL_CACHE', {})
     spy = StencilSpy(monkeypatch)
     with_stencil = solve_grid_fmg(hessian, gradient, **ALL_PENALTIES, **options)
     return without, with_stencil, spy
+
+
+def test_solver_reuses_cached_stencils(monkeypatch):
+    """A second solve with the same penalties and voxel size builds no new
+    stencil and gives exactly the same answer; another voxel size builds
+    its own."""
+    without, first, spy = solve_both_ways(
+        monkeypatch, voxel_size=3.0, bound='dft', optim='cg')
+    built = spy.count
+    assert built > 0
+    hessian = 0.1 * torch.rand((1, 13, 11, 9, 6), dtype=torch.float64,
+                               generator=torch.Generator().manual_seed(0))
+    hessian[..., :3] += 1
+    gradient = torch.randn((1, 13, 11, 9, 3), dtype=torch.float64,
+                           generator=torch.Generator().manual_seed(1))
+    options = dict(**ALL_PENALTIES, bound='dft', optim='cg')
+    a = solve_grid_fmg(hessian, gradient, voxel_size=3.0, **options)
+    assert spy.count == built
+    b = solve_grid_fmg(hessian, gradient, voxel_size=3.0, **options)
+    assert spy.count == built
+    assert torch.equal(a, b)
+    solve_grid_fmg(hessian, gradient, voxel_size=2.0, **options)
+    assert spy.count > built
+    # the cached result equals one built afresh
+    monkeypatch.setattr(_solvers, '_STENCIL_CACHE', {})
+    fresh = solve_grid_fmg(hessian, gradient, voxel_size=3.0, **options)
+    assert torch.equal(a, fresh)
 
 
 @pytest.mark.parametrize('voxel_size', [3.0, [1.0, 1.5, 2.5]])

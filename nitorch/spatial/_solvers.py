@@ -141,6 +141,27 @@ def _periodic_stencil(operator, dim, dtype, device):
     return _PeriodicStencil(inner, taps, dim)
 
 
+# Stencils already built, by everything the kernel depends on (see
+# `_cached_periodic_stencil`). A registration solves many times with the
+# same few (penalties, voxel size) pairs; building one costs about 10 ms.
+_STENCIL_CACHE = {}
+_STENCIL_CACHE_SIZE = 256   # entries; the cache is emptied when full
+
+
+def _cached_periodic_stencil(key, operator, dim, dtype, device):
+    """`_periodic_stencil`, built once per `key`, dtype and device.
+
+    `key` must hold every parameter of `operator` (penalties, boundary,
+    voxel size as Python floats): two operators with the same key must be
+    the same operator. The spatial shape does not matter."""
+    key = (key, dim, dtype, torch.device(device))
+    if key not in _STENCIL_CACHE:
+        if len(_STENCIL_CACHE) >= _STENCIL_CACHE_SIZE:
+            _STENCIL_CACHE.clear()
+        _STENCIL_CACHE[key] = _periodic_stencil(operator, dim, dtype, device)
+    return _STENCIL_CACHE[key]
+
+
 def _c_supports(weights=None, bending=0, lame=0):
     """Whether the compiled solvers implement this problem: they do not
     implement per-penalty weight maps (dict), nor weighted (RLS)
@@ -942,8 +963,12 @@ class _GridFMG(_FMG):
             stencil = None
             if (_USE_PERIODIC_STENCIL and periodic and not has_weights
                     and self.optim == 'cg'):
-                stencil = _periodic_stencil(energies, self.dim, h.dtype,
-                                            h.device)
+                key = (float(self.absolute), float(self.membrane),
+                       float(self.bending),
+                       tuple(float(x) for x in py.ensure_list(self.lame, 2)),
+                       tuple(float(x) for x in vx))
+                stencil = _cached_periodic_stencil(key, energies, self.dim,
+                                                   h.dtype, h.device)
 
             def regulariser(x):
                 if stencil is not None:
