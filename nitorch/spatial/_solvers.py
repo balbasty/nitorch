@@ -59,6 +59,87 @@ if compiled_backend == 'C':
 else:
     c_solvers = None
 
+# Grid solver: apply the unweighted, periodic regulariser as a stencil
+# (see `_periodic_stencil`). Tests switch it off to compare both paths.
+_USE_PERIODIC_STENCIL = True
+_STENCIL_RADIUS = 2   # farthest neighbour the grid energies reach (bending)
+_STENCIL_PROBE = 9    # side of the probe grid; > 2 * (2 * radius) so that
+                      # periodic copies of the impulse response do not overlap
+
+
+class _PeriodicStencil:
+    """A periodic convolution of a (..., *spatial, dim) displacement field:
+    one 3**dim convolution (`inner`) plus taps at distance 2 along the
+    axes (`taps`: (axis, shift, (dim, dim, 1, ...) weight)).
+
+    This is how the grid energies (absolute, membrane, bending, linear
+    elastic) look as a kernel. Few operations instead of the hundreds of
+    finite differences, which matters on a GPU, where each operation has a
+    fixed cost."""
+
+    def __init__(self, inner, taps, dim):
+        self.inner = inner
+        self.taps = taps
+        self.dim = dim
+
+    def __call__(self, x):
+        dim = self.dim
+        spatial = x.shape[-dim-1:-1]
+        conv = torch.nn.functional.conv3d if dim == 3 else torch.nn.functional.conv2d
+        v = x.reshape((-1, *spatial, dim)).movedim(-1, 1)
+        padded = torch.nn.functional.pad(v, [1] * (2 * dim), mode='circular')
+        y = conv(padded, self.inner)
+        for axis, shift, weight in self.taps:
+            # value at p + shift along `axis`, mixed across channels
+            shifted = torch.roll(v, shifts=-shift, dims=2 + axis)
+            y.add_(conv(shifted, weight))
+        return y.movedim(1, -1).reshape(x.shape)
+
+
+def _periodic_stencil(operator, dim, dtype, device):
+    """Read the kernel of a periodic, shift-invariant grid operator off its
+    impulse responses, as a `_PeriodicStencil` on (dtype, device).
+
+    `operator` maps a (1, *spatial, dim) float64 CPU tensor to one of the
+    same shape. Being read off the operator, the stencil is the same
+    operator (up to rounding), whatever the energies and voxel size.
+    Returns None for a kernel with weights the stencil has no place for
+    (non-axis offsets at distance 2, or anything farther)."""
+    if dim not in (2, 3):
+        return None
+    radius, probe = _STENCIL_RADIUS, _STENCIL_PROBE
+    centre = probe // 2
+    window = (slice(centre - radius, centre + radius + 1),) * dim
+    width = 2 * radius + 1
+    kernel = torch.zeros((dim, dim) + (width,) * dim, dtype=torch.double)
+    for channel in range(dim):
+        impulse = torch.zeros((1,) + (probe,) * dim + (dim,), dtype=torch.double)
+        impulse[(0,) + (centre,) * dim + (channel,)] = 1
+        response = operator(impulse)[0]
+        # cross-correlation: y[p] = sum_k kernel[k] x[p + k], so the
+        # response of an impulse at c, read at c + k, is kernel[-k];
+        # the grid energies are symmetric, flip anyway to be exact
+        response = response[window].flip(list(range(dim)))
+        kernel[:, channel] = response.movedim(-1, 0)
+    # everything outside the inner 3**dim block must be an axis tap
+    rest = kernel.clone()
+    rest[(Ellipsis,) + (slice(1, 4),) * dim] = 0
+    taps = []
+    for axis in range(dim):
+        for shift in (-2, 2):
+            index = [radius] * dim
+            index[axis] = radius + shift
+            weight = kernel[(Ellipsis, *index)]
+            rest[(Ellipsis, *index)] = 0
+            if weight.abs().max().item() != 0:
+                weight = weight.reshape((dim, dim) + (1,) * dim)
+                taps.append((axis, shift, weight.to(dtype=dtype, device=device)))
+    if rest.abs().max().item() != 0:
+        return None
+    inner = kernel[(Ellipsis,) + (slice(1, 4),) * dim]
+    inner = inner.to(dtype=dtype, device=device)
+    return _PeriodicStencil(inner, taps, dim)
+
 
 def _c_supports(weights=None, bending=0, lame=0):
     """Whether the compiled solvers implement this problem: they do not
@@ -834,7 +915,7 @@ class _GridFMG(_FMG):
             opt = dict(bound=self.bound, voxel_size=vx)
             spatial = h.shape[-self.dim-1:-1]
 
-            def regulariser(x):
+            def energies(x):
                 y = torch.zeros_like(x)
                 if self.absolute:
                     y.add_(absolute_grid(x, weights=wa, voxel_size=vx),
@@ -851,6 +932,24 @@ class _GridFMG(_FMG):
                 if self.lame[1]:
                     y.add_(lame_div(x, weights=wl[1], **opt),
                            alpha=self.lame[1])
+                return y
+
+            # Without weights and with a periodic boundary, the energies
+            # are a convolution: apply them as a stencil (same operator,
+            # far fewer operations). Only for cg: relax works on slices.
+            periodic = all(b.lower() == 'dft'
+                           for b in py.ensure_list(self.bound))
+            stencil = None
+            if (_USE_PERIODIC_STENCIL and periodic and not has_weights
+                    and self.optim == 'cg'):
+                stencil = _periodic_stencil(energies, self.dim, h.dtype,
+                                            h.device)
+
+            def regulariser(x):
+                if stencil is not None:
+                    y = stencil(x)
+                else:
+                    y = energies(x)
                 y = y.mul_(factor)
                 return y
 
