@@ -380,7 +380,7 @@ def sym_solve(mat, vec, eps=None):
         eps = torch.as_tensor(eps, **backend).flatten()
         eps = torch.cat([eps, eps[-1].expand(nb_prm - len(eps))])
         eps = eps.reshape([len(eps)] + [1] * (mat.dim() - 1))
-        diag = diag + eps[:-1]
+        diag = diag + eps
 
     if nb_prm == 1:
         res = vec / diag
@@ -391,6 +391,8 @@ def sym_solve(mat, vec, eps=None):
     elif nb_prm == 4:
         res = _sym_solve4(diag, uppr, vec, shape)
     else:
+        # Rebuild from diag so that the smoothing term eps is included.
+        mat = torch.cat([diag, uppr])
         vec = utils.fast_movedim(vec, 0, -1)
         mat = utils.fast_movedim(mat, 0, -1)
         mat = sym_to_full(mat)
