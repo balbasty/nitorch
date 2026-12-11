@@ -1108,7 +1108,11 @@ def regulariser_grid(v, absolute=0, membrane=0, bending=0, lame=0,
         v = core.utils.fast_movedim(v, -dim-1, -1)
         return v
 
-    voxel_size = make_vector(voxel_size, dim, **backend)
+    # Python floats rounded to the field's precision (the same values as the
+    # device tensor built here before): each term below reads a tensor voxel
+    # size back to the host, which on mps waits for all queued GPU work.
+    voxel_size = torch.tensor(_voxel_size_list(voxel_size, dim),
+                              dtype=backend['dtype']).tolist()
     absolute = absolute * factor
     membrane = membrane * factor
     bending = bending * factor

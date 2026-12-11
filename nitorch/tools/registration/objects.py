@@ -334,6 +334,25 @@ class SpatialTensor:
         return self.to_('cpu')
 
     voxel_size = property(lambda self: spatial.voxel_size(self.affine))
+
+    def voxel_size_list(self):
+        """Voxel size as Python floats, read back once per affine.
+
+        On mps, reading a GPU tensor back waits until all queued GPU work
+        is done, so the value is kept until the affine is replaced or
+        changed in place.
+        """
+        affine = self.affine
+        cached = getattr(self, '_voxel_size_cache', None)
+        if (cached is None or cached[0] is not affine
+                or cached[1] != affine._version):
+            values = spatial.voxel_size(affine).tolist()
+            # Keeping the affine itself (not its id) means a new tensor can
+            # never be mistaken for the old one.
+            self._voxel_size_cache = (affine, affine._version, values)
+            cached = self._voxel_size_cache
+        return list(cached[2])
+
     shape = property(lambda self: self.dat.shape[-self.dim:])
     ndim = property(lambda self: len(self.shape))
     dtype = property(lambda self: self.dat.dtype)
@@ -1516,6 +1535,10 @@ class NonLinModel(TransformationModel):
     dim = property(lambda self: self.dat.dim if self.dat is not None else None)
     voxel_size = property(lambda self: self.dat.voxel_size if self.dat is not None else None)
 
+    def voxel_size_list(self):
+        """Voxel size of the field as Python floats (see SpatialTensor)."""
+        return self.dat.voxel_size_list() if self.dat is not None else None
+
     def to(self, *args, **kwargs):
         return copy.copy(self).to_(*args, **kwargs)
 
@@ -1580,7 +1603,7 @@ class NonLinModel(TransformationModel):
         factor = penalty.pop('factor')
         return spatial.regulariser_grid(v, **penalty,
                                         factor=factor / py.prod(self.shape),
-                                        voxel_size=self.voxel_size)
+                                        voxel_size=self.voxel_size_list())
 
     def greens_apply(self, m):
         return spatial.greens_apply(m, self.kernel, self.factor, self.voxel_size)
