@@ -993,7 +993,12 @@ class _GridFMG(_FMG):
         # create solvers at each pyramid level
 
         vx0 = utils.make_vector(self.voxel_size, self.dim).tolist()
-        factor = utils.make_vector(self.factor, **utils.backend(self.gradient))
+        # A single number stays a Python float: building a device tensor
+        # from it waits, on mps, until all queued GPU work is done.
+        if isinstance(self.factor, (int, float)):
+            factor = float(self.factor)
+        else:
+            factor = utils.make_vector(self.factor, **utils.backend(self.gradient))
         batch = self.gradient.shape[:-self.dim-1]
         optim = getattr(optimizers, self.optim)
 
