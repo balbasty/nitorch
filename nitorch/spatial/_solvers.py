@@ -162,6 +162,33 @@ def _cached_periodic_stencil(key, operator, dim, dtype, device):
     return _STENCIL_CACHE[key]
 
 
+# Diagonals of the unweighted regulariser, by everything they depend on
+# (see `_cached_grid_diag`). On mps one `regulariser_grid_diag` call costs
+# 7-11 ms of small GPU jobs (under 1 ms on the CPU), once per level and solve.
+_DIAG_CACHE = {}
+_DIAG_CACHE_SIZE = 256      # entries; the cache is emptied when full
+
+
+def _cached_grid_diag(dim, absolute, membrane, bending, lame, voxel_size,
+                      bound, dtype, device):
+    """`regulariser_grid_diag` without weights, computed once per argument set.
+
+    `voxel_size` is a list of Python floats. The returned (dim,) tensor is
+    shared between callers: never change it in place."""
+    key = (dim, float(absolute), float(membrane), float(bending),
+           tuple(float(x) for x in py.ensure_list(lame, 2)),
+           tuple(float(x) for x in voxel_size),
+           tuple(py.ensure_list(bound)), dtype, torch.device(device))
+    if key not in _DIAG_CACHE:
+        if len(_DIAG_CACHE) >= _DIAG_CACHE_SIZE:
+            _DIAG_CACHE.clear()
+        _DIAG_CACHE[key] = regulariser_grid_diag(
+            dim, absolute=absolute, membrane=membrane, bending=bending,
+            lame=lame, voxel_size=voxel_size, bound=bound,
+            dtype=dtype, device=device)
+    return _DIAG_CACHE[key]
+
+
 def _c_supports(weights=None, bending=0, lame=0):
     """Whether the compiled solvers implement this problem: they do not
     implement per-penalty weight maps (dict), nor weighted (RLS)
@@ -510,6 +537,10 @@ class _FMG:
         self.pyrh = self.pyrg = self.pyrx = self.pyrw = []
         self.pyrn = self.pyrv = self.pyrt = []
         self.hessian = self.gradient = self.weights = self.init = None
+        # The per-level solver closures refer back to self: dropping them
+        # breaks that cycle, so the pyramid tensors are freed as soon as the
+        # last reference to the solver goes, without a gc.collect().
+        self.solvers = self.forward = []
         if hasattr(self, '_optim'):
             self.optim = self._optim
             del self._optim
@@ -983,14 +1014,20 @@ class _GridFMG(_FMG):
                 y = y.mul_(factor)
                 return y
 
-            # diagonal of the regulariser
-            smo = regulariser_grid_diag(
-                self.dim, absolute=self.absolute, membrane=self.membrane,
-                bending=self.bending, lame=self.lame, voxel_size=vx,
-                bound=self.bound, **utils.backend(h),
-                weights=(dict(absolute=wa, membrane=wm, bending=wb, lame=wl)
-                         if has_weights else None))
-            smo *= factor
+            # diagonal of the regulariser (not scaled in place: the
+            # unweighted one is shared through a cache)
+            if has_weights:
+                smo = regulariser_grid_diag(
+                    self.dim, absolute=self.absolute, membrane=self.membrane,
+                    bending=self.bending, lame=self.lame, voxel_size=vx,
+                    bound=self.bound, **utils.backend(h),
+                    weights=dict(absolute=wa, membrane=wm, bending=wb,
+                                 lame=wl))
+            else:
+                smo = _cached_grid_diag(
+                    self.dim, self.absolute, self.membrane, self.bending,
+                    self.lame, vx, self.bound, h.dtype, h.device)
+            smo = smo * factor
 
             h_smo = h.clone()
             self.matdiag(h_smo, self.dim).add_(smo)
@@ -1161,11 +1198,10 @@ def solve_grid_fmg(hessian, gradient, absolute=0, membrane=0, bending=0,
                    lame=lame, factor=factor, voxel_size=voxel_size,
                    bound=bound, optim=optim, nb_cycles=nb_cycles, nb_iter=nb_iter)
     FMG.set_data(hessian, gradient, weights=weights)
-    result = FMG.solve()
-    # FMG allocates a lot of objects: better to force garbage collection
-    del FMG, gradient, hessian, weights
-    gc.collect()
-    return result
+    # solve() ends with clear_data(), which breaks the reference cycles, so
+    # no gc.collect() is needed here (a full collection cost 26-45 ms per
+    # call, a third of a coarse-level solve).
+    return FMG.solve()
 
 
 def solve_field_fmg(hessian, gradient, weights=None, voxel_size=1, bound='dct2',
