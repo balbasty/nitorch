@@ -226,6 +226,13 @@ def _sym_solve3(diag, uppr, vec, shape: List[int]):
            + (uppr[0] * uppr[1] - diag[0] * uppr[2]) * vec[1] \
            + (diag[0] * diag[1] - _square(uppr[0])) * vec[2]
     res /= det
+    # A determinant that cancels to exactly zero (e.g. a rank-one
+    # Gauss-Newton Hessian in float32) would give inf/NaN, and one such
+    # voxel spreads NaN through a whole CG solve. Fall back to dividing
+    # by the diagonal in those voxels only.
+    singular = det == 0
+    if bool(singular.any()):
+        res = torch.where(singular, vec / diag, res)
     return res
 
 
@@ -399,6 +406,35 @@ def sym_solve(mat, vec, eps=None):
         return _solve_lu(mat, vec.unsqueeze(-1)).squeeze(-1)
 
     return utils.fast_movedim(res, 0, -1)
+
+
+def sym_solve_pd(mat, vec):
+    r"""Left matrix division for sparse symmetric positive-definite matrices.
+
+    For use as a block-Jacobi preconditioner in conjugate gradients, which
+    needs every block to be positive definite. Where a 3x3 block has a
+    determinant <= 0 (rank-deficient Gauss-Newton Hessian, float32 rounding),
+    this divides by the diagonal instead. Other sizes behave as `sym_solve`.
+
+    Parameters
+    ----------
+    mat : (..., M*(M+1)//2) tensor
+        [a00, a11, a22, a01, a02, a12] for M = 3.
+    vec : (..., M) tensor
+
+    Returns
+    -------
+    result : (..., M) tensor
+    """
+    res = sym_solve(mat, vec)
+    if vec.shape[-1] != 3:
+        return res
+    diag = utils.fast_movedim(mat[..., :3], -1, 0)
+    uppr = utils.fast_movedim(mat[..., 3:], -1, 0)
+    not_positive = (_sym_det3(diag, uppr) <= 0).unsqueeze(-1)
+    if bool(not_positive.any()):
+        res = torch.where(not_positive, vec / mat[..., :3], res)
+    return res
 
 
 def sym_det(mat):

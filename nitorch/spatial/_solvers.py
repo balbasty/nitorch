@@ -44,6 +44,8 @@ import gc
 from nitorch import compiled_backend
 from nitorch.core import utils, py, optim as optimizers
 from nitorch.core.linalg import sym_matvec, sym_solve
+# CG and relaxation preconditioners need positive-definite 3x3 blocks.
+from nitorch.core._linalg_sym import sym_solve_pd
 from ._grid import grid_pull, grid_push
 from ._regularisers import (absolute, membrane, bending,
                             absolute_grid, membrane_grid, bending_grid,
@@ -271,7 +273,7 @@ class _FMG:
         # (e.g., Hessians with a single off-diagonal element per row, as
         #  is the case in multi-exponential fitting).
         self.matvec = matvec or sym_matvec
-        self.matsolve = matsolve or sym_solve
+        self.matsolve = matsolve or sym_solve_pd
         self.matdiag = matdiag or (lambda x, dim: x[..., :dim])
 
         self.hessian = self.gradient = self.weights = self.init = None
@@ -662,7 +664,7 @@ class _FieldFMG(_FMG):
                     x = sym_matvec(h[s2h(s)], x[s]) + regulariser(x, s)
                     return x
                 def precond(x, s=Ellipsis):
-                    x = sym_solve(hessian_smo[s2h(s)], x[s])
+                    x = sym_solve_pd(hessian_smo[s2h(s)], x[s])
                     return x
 
             prm = dict(max_iter=self.nb_iter, verbose=self.verbose > 1,
@@ -1209,7 +1211,7 @@ def solve_field(hessian, gradient, weights=None, dim=None,
         matsolve = estatics_solve
     else:
         matvec = sym_matvec
-        matsolve = sym_solve
+        matsolve = sym_solve_pd
     matdiag = lambda x, d: x[..., :d]
 
     voxel_size = utils.make_vector(voxel_size, dim, **backend)
@@ -1457,7 +1459,7 @@ def solve_grid(hessian, gradient, absolute=0, membrane=0, bending=0,
     forward = ((lambda x: x * hessian + regulariser(x)) if is_diag else
                (lambda x: sym_matvec(hessian, x) + regulariser(x)))
     precond = ((lambda x, s=Ellipsis: x[s] / hessian_smo[s]) if is_diag else
-               (lambda x, s=Ellipsis: sym_solve(hessian_smo[s], x[s])))
+               (lambda x, s=Ellipsis: sym_solve_pd(hessian_smo[s], x[s])))
 
     if no_reg:
         # no spatial regularisation: we can use a closed-form
@@ -1570,7 +1572,7 @@ def solve_grid_kernel(hessian, gradient, absolute=0, membrane=0, bending=0,
     forward = ((lambda x, s=Ellipsis: (x[s] * hessian[s]).add_(regulariser(x, s))) if is_diag else
                (lambda x, s=Ellipsis: sym_matvec(hessian[s], x[s]).add_(regulariser(x, s))))
     precond = ((lambda x, s=Ellipsis: x[s] / hessian_smo[s]) if is_diag else
-               (lambda x, s=Ellipsis: sym_solve(hessian_smo[s], x[s])))
+               (lambda x, s=Ellipsis: sym_solve_pd(hessian_smo[s], x[s])))
 
     if no_reg:
         # no spatial regularisation: we can use a closed-form
@@ -1700,7 +1702,7 @@ def solve_field_kernel(hessian, gradient, dim=None,
             x = sym_matvec(hessian[s2h(s)], x[s]) + regulariser(x, s)
             return x
         def precond(x, s=Ellipsis):
-            x = sym_solve(hessian_smo[s2h(s)], x[s])
+            x = sym_solve_pd(hessian_smo[s2h(s)], x[s])
             return x
     if precond is False:
         precond = lambda x, s=Ellipsis: x
@@ -1781,7 +1783,7 @@ def solve_field_closedform(hessian, gradient, weights=None, dim=None,
     if CC == 2*C - 1:
         matsolve = estatics_solve
     else:
-        matsolve = sym_solve
+        matsolve = sym_solve_pd
     matdiag = lambda x, d: x[..., :d]
 
     factor = utils.make_vector(factor, nb_prm, **backend)
