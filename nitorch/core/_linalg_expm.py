@@ -96,6 +96,18 @@ def _expm(X, basis=None, grad_X=False, grad_basis=False, hess_X=False,
         return a
 
     backend = utils.max_backend(X, basis)
+    if torch.device(backend['device']).type == 'mps':
+        # The Taylor loop below tests a tensor value after every term; on
+        # mps each test waits for all queued GPU work. These matrices are
+        # tiny (4x4), so compute on the CPU and move the results back.
+        cpu = dict(dtype=backend['dtype'], device='cpu')
+        out = _expm(utils.as_tensor(X, **cpu),
+                    None if basis is None else utils.as_tensor(basis, **cpu),
+                    grad_X=grad_X, grad_basis=grad_basis, hess_X=hess_X,
+                    max_order=max_order, tol=tol)
+        if torch.is_tensor(out):
+            return out.to(backend['device'])
+        return [x.to(backend['device']) for x in out]
     X = utils.as_tensor(X, **backend)
 
     if basis is not None:
