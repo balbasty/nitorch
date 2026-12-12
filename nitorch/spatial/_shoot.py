@@ -62,6 +62,12 @@ def greens(shape, absolute=_default_absolute, membrane=_default_membrane,
     # and was distributed as part of [SPM](https://www.fil.ion.ucl.ac.uk/spm)
     # under the GNU General Public Licence (version >= 2).
 
+    # mps: build the kernel on the CPU (the inverse below is ill-conditioned
+    # in float32, so the CPU's finite differences and the GPU's stencil
+    # give visibly different kernels); moved to the device at the end
+    out_device = device
+    if device is not None and torch.device(device).type == 'mps':
+        device = 'cpu'
     backend = dict(dtype=dtype, device=device)
     shape = py.make_tuple(shape)
     dim = len(shape)
@@ -137,6 +143,8 @@ def greens(shape, absolute=_default_absolute, membrane=_default_membrane,
         kernel = _inv(kernel)  #kernel.inverse()
     else:
         kernel = kernel[..., 0, 0].reciprocal_()
+    if out_device is not None:
+        kernel = kernel.to(out_device)
     return kernel
 
 
