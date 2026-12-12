@@ -1995,7 +1995,18 @@ def quantile(input, q, dim=None, keepdim=False, bins=None, mask=None, *, out=Non
             max = input.masked_fill(~valid, -float('inf')).max(-1).values
             mask = mask * valid  # drop negative weights, if any
         bin_width = (max-min)/bins
-        hist = histc(input, bins, dim=-1, min=min, max=max, weights=mask)
+        if input.device.type == 'mps':
+            # On mps the histogram is a linear push with float atomics: the
+            # order of the additions changes from call to call, and with it
+            # the last bits of the quantile, the intensity scaling and,
+            # through the optimiser, the whole registration. On the host it
+            # takes 0.07 s for 7 million voxels and is the same every time.
+            hist = histc(input.cpu(), bins, dim=-1, min=min.cpu(),
+                         max=max.cpu(),
+                         weights=None if mask is None else mask.cpu())
+            hist = hist.to(input.device)
+        else:
+            hist = histc(input, bins, dim=-1, min=min, max=max, weights=mask)
         del max, input
         hist += eps(hist.dtype)  # ensures monotonicity
         hist = hist.cumsum(-1) / hist.sum(-1, keepdim=True)
