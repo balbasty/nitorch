@@ -5,6 +5,7 @@ module (?).
 
 from nitorch.core import py, utils, linalg
 from nitorch import spatial
+from nitorch.spatial import _metal_jac
 import torch
 from . import optim as optm
 
@@ -425,10 +426,39 @@ def jg(jac, grad, dim=None):
     if grad is None:
         return None
     dim = dim or (grad.dim() - 1)
+    if _metal_jac.can_use(jac, grad, None, dim):
+        return _metal_jac.apply(jac, grad, None, dim)[0]
     grad = utils.movedim(grad, -dim-1, -1)
     jac = utils.movedim(jac, -dim-2, -1)
     grad = linalg.matvec(jac, grad)
     return grad
+
+
+def jg_jhj(jac, grad, hess, dim=None):
+    """Both J*g and J*H*J' (see `jg` and `jhj`), in one pass on mps.
+
+    Parameters
+    ----------
+    jac : (..., K, *spatial, D) tensor, or a `_metal_jac.DispJacobian`
+        (the Jacobian of a displacement, computed inside the kernel on mps)
+    grad : (..., K, *spatial) tensor or None
+    hess : (..., 1|K|K*(K+1)//2, *spatial) tensor or None
+
+    Returns
+    -------
+    new_grad : (..., *spatial, D) tensor or None
+    new_hess : (..., *spatial, D*(D+1)//2) tensor or None
+
+    """
+    if grad is None and hess is None:
+        return None, None
+    if dim is None:
+        dim = (grad if grad is not None else hess).dim() - 1
+    if _metal_jac.can_use(jac, grad, hess, dim):
+        return _metal_jac.apply(jac, grad, hess, dim)
+    if isinstance(jac, _metal_jac.DispJacobian):
+        jac = jac.dense()
+    return jg(jac, grad, dim), jhj(jac, hess, dim)
 
 
 def jhj(jac, hess, dim=0):
@@ -450,6 +480,8 @@ def jhj(jac, hess, dim=0):
     if hess is None:
         return None
     dim = dim or (hess.dim() - 1)
+    if _metal_jac.can_use(jac, None, hess, dim):
+        return _metal_jac.apply(jac, None, hess, dim)[1]
     hess = utils.fast_movedim(hess, -dim-1, -1)
     jac = utils.fast_movedim(jac, -dim-2, -1)
 

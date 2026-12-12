@@ -1,5 +1,6 @@
 """Object-oriented representation of images, losses, transforms, etc."""
 from nitorch import spatial, io
+from nitorch.spatial import _metal_jac
 from nitorch.core import py, utils, linalg
 import torch
 from . import losses, utils as regutils
@@ -1987,6 +1988,10 @@ class SVFModel(NonLinModel):
             # Phi o (Id + δ) ~ Phi + Jac(Phi) δ, hence the rotation.
             g, h = _push_grad_fixed(g, h, moving, phi, left, right, self.shape,
                                     psi=psi)
+            if _metal_jac.can_use_disp(phi):
+                # on mps the caller's `jg_jhj` computes the Jacobian
+                # inside its kernel
+                return g, h, _metal_jac.DispJacobian(phi)
             jac = spatial.grid_jacobian(phi, type='disp')
             return g, h, utils.fast_movedim(jac, -2, 0)
 
@@ -2230,6 +2235,8 @@ class Nonlin2dModel(NonLinModel):
             dim = len(self.shape)
             P = P.T.to(g).reshape([dim] + [1] * dim + [dim])
             return g, h, P.expand([dim, *self.shape, dim])
+        if isinstance(mugrad, _metal_jac.DispJacobian):
+            mugrad = mugrad.dense()
         mugrad = linalg.matvec(P.to(mugrad), mugrad)
         return g, h, mugrad
 
