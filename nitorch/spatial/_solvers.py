@@ -45,7 +45,7 @@ from functools import partial
 from nitorch import compiled_backend
 from nitorch.core import utils, py, optim as optimizers
 from nitorch.core.linalg import sym_matvec, sym_solve
-from . import _metal_pull, _metal_restrict, _metal_stencil
+from . import _metal_cg, _metal_pull, _metal_restrict, _metal_stencil
 from ._grid import grid_pull, grid_push
 from ._regularisers import (absolute, membrane, bending,
                             absolute_grid, membrane_grid, bending_grid,
@@ -1159,7 +1159,24 @@ class _GridFMG(_FMG):
                 prm['scheme'] = (3 if self.bending else 'checkerboard')
                 prm['dim'] = self.dim
 
+            # cg with the fused kernels of _metal_cg: only for the plain
+            # periodic problem with the default forward and preconditioner
+            # and without early stopping (cg then runs max_iter steps).
+            # matsolve defaults to partial(sym_solve, fallback=True): a
+            # fresh object each time, so check its func/keywords, not `is`.
+            default_matsolve = (isinstance(self.matsolve, partial)
+                                 and self.matsolve.func is sym_solve
+                                 and not self.matsolve.args
+                                 and self.matsolve.keywords == {'fallback': True})
+            fused_cg = (fusable and default_matsolve
+                        and self.optim == 'cg' and not self.tolerance
+                        and not prm['verbose'])
+
             def solve(b, x0=None):
+                if fused_cg and _metal_cg.can_use(stencil, h, h_smo, factor,
+                                                  b, x0, self.nb_iter):
+                    return _metal_cg.cg_fused(stencil, h, h_smo, factor, b,
+                                              x0, self.nb_iter)
                 return optim(forward, b, x=x0, precond=precond, **prm)
 
             return solve, forward
