@@ -19,6 +19,17 @@ def _ssq(x):
     return _dot(x, x)
 
 
+def _inner(x, y):
+    """Return the sum of x*y as a 0-dim tensor.
+
+    On mps, `torch.dot` is faster than the scripted `_dot`. Elsewhere `_dot`
+    is kept, so that the results do not change.
+    """
+    if x.device.type == 'mps':
+        return torch.dot(x.reshape(-1), y.reshape(-1))
+    return _dot(x, y)
+
+
 def cg(A, b, x=None, precond=None, max_iter=None, tolerance=1e-5,
        verbose=False, inplace=True, stop='diff'):
     """ Solve A*x = b by the conjugate gradient method.
@@ -110,7 +121,7 @@ def cg(A, b, x=None, precond=None, max_iter=None, tolerance=1e-5,
     Ax = A(x)
     r = b - Ax                  # Residual: b - A*x
     z = precond(r)              # Preconditioned residual
-    rz = _dot(r, z)              # Inner product of r and z
+    rz = _inner(r, z)            # Inner product of r and z
     p = z.clone()               # Initial conjugate directions p
 
     if tolerance or verbose:
@@ -127,19 +138,23 @@ def cg(A, b, x=None, precond=None, max_iter=None, tolerance=1e-5,
     for n_iter in range(1, max_iter+1):
         # Find the step size of the conj. gradient descent
         Ap = A(p)
-        pAp = _dot(p, Ap)
+        pAp = _inner(p, Ap)
         alpha = pAp.clamp_min(1e-12).reciprocal_().mul_(rz)
         # Perform conj. gradient descent, obtaining updated X and R, using the
         # calculated P and alpha
         # (addcmul_ with the tensor alpha: add_(..., alpha=tensor) reads
         # alpha back to the host, which waits for all queued GPU work)
         x.addcmul_(p, alpha)
+        # Last iteration without tolerance or verbose: r, z, beta and p are
+        # never used again, so stop here
+        if n_iter == max_iter and not (tolerance or verbose):
+            return x
         r.addcmul_(Ap, alpha, value=-1)
         # Update preconditioned residual
         z = precond(r)
         # Finds the step size for updating P
         rz0 = rz
-        rz = _dot(r, z)
+        rz = _inner(r, z)
         beta = rz / rz0.clamp_min_(1e-12)
 
         # Check convergence
@@ -153,7 +168,11 @@ def cg(A, b, x=None, precond=None, max_iter=None, tolerance=1e-5,
                 break
 
         # Calculate conjugate directions P (descent direction)
-        p.mul_(beta).add_(z)
+        if p.device.type == 'mps':
+            # One pass over memory: p = z + beta * p
+            torch.addcmul(z, p, beta, out=p)
+        else:
+            p.mul_(beta).add_(z)
 
     return x
 
