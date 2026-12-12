@@ -125,6 +125,65 @@ kernel void svf_backward_step(device const float* vel [[buffer(0)]],    // (batc
         }
     }
 }
+kernel void svf_backward_setup(device const float* vel [[buffer(0)]],    // (batch, nx, ny, nz, 3)
+                               device const float* grad [[buffer(1)]],   // (batch, nx, ny, nz, 3)
+                               device float* vel_out [[buffer(2)]],
+                               device float* grad_out [[buffer(3)]],
+                               constant int& nx [[buffer(4)]],
+                               constant int& ny [[buffer(5)]],
+                               constant int& nz [[buffer(6)]],
+                               constant int& count [[buffer(7)]],   // batch * nx * ny * nz
+                               constant float& scale [[buffer(8)]],
+                               uint i [[thread_position_in_grid]]) {
+    // vel_out = scale * vel; grad_out solves (2 Id - J)^T x = grad, where J
+    // is the central-difference (periodic) Jacobian of Id + vel_out.
+    if ((int)i >= count) return;
+    int n[3] = {nx, ny, nz};
+    int voxels = nx * ny * nz;
+    int b = (int)i / voxels;
+    int r = (int)i % voxels;
+    int p[3] = {r / (ny * nz), (r / nz) % ny, r % nz};
+    int base = b * voxels;
+
+    // ij[c][d] = (2 Id - J)[c][d] = delta_cd - d v_c / d x_d
+    float ij[3][3];
+    for (int d = 0; d < 3; ++d) {
+        int up[3] = {p[0], p[1], p[2]};
+        int down[3] = {p[0], p[1], p[2]};
+        up[d] = wrap(p[d] + 1, n[d]);
+        down[d] = wrap(p[d] - 1, n[d]);
+        int iu = base + (up[0] * ny + up[1]) * nz + up[2];
+        int id = base + (down[0] * ny + down[1]) * nz + down[2];
+        for (int c = 0; c < 3; ++c) {
+            float diff = (vel[3 * iu + c] * scale - vel[3 * id + c] * scale) * 0.5f;
+            ij[c][d] = (c == d ? 2.0f : 0.0f) - (diff + (c == d ? 1.0f : 0.0f));
+        }
+    }
+    // Cramer's rule on A = ij^T: x_a = det(A with column a replaced by g) / det(A)
+    float a[3][3];
+    for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 3; ++col) {
+            a[row][col] = ij[col][row];
+        }
+    }
+    float g[3] = {grad[3 * i], grad[3 * i + 1], grad[3 * i + 2]};
+    float det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+              - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+              + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    for (int k = 0; k < 3; ++k) {
+        float m[3][3];
+        for (int row = 0; row < 3; ++row) {
+            for (int col = 0; col < 3; ++col) {
+                m[row][col] = (col == k) ? g[row] : a[row][col];
+            }
+        }
+        float dk = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+                 - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                 + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        grad_out[3 * i + k] = dk / det;
+        vel_out[3 * i + k] = vel[3 * i + k] * scale;
+    }
+}
 kernel void svf_square_step(device const float* vel [[buffer(0)]],   // (batch, nx, ny, nz, 3)
                             device float* vel_out [[buffer(1)]],
                             constant int& nx [[buffer(2)]],
@@ -175,6 +234,10 @@ kernel void svf_square_step(device const float* vel [[buffer(0)]],   // (batch, 
 # Set to False to switch the Metal path off (tests do this to compare
 # against the torch loop).
 ENABLED = True
+
+# Set to False to run only the setup of `exp_backward` in torch (tests do
+# this to compare the setup kernel against it); the steps stay on Metal.
+SETUP_ENABLED = True
 
 # Compiled on the first call of backward_step, then kept here.
 _library = None
@@ -231,6 +294,21 @@ def square_step(vel):
     _get_library().svf_square_step(vel, vel_out, nx, ny, nz, count,
                                    threads=count)
     return vel_out
+
+
+def backward_setup(vel, grad, scale):
+    """Setup of `exp_backward`: returns new (vel * scale, rotated grad)
+    tensors of the input shapes; scale is the Python float +-1/2**steps.
+    The inputs are not modified."""
+    nx, ny, nz = vel.shape[-4:-1]
+    count = math.prod(vel.shape[:-1])
+    vel = vel.contiguous()
+    grad = grad.contiguous()
+    vel_out = torch.empty_like(vel)
+    grad_out = torch.empty_like(grad)
+    _get_library().svf_backward_setup(vel, grad, vel_out, grad_out, nx, ny,
+                                      nz, count, scale, threads=count)
+    return vel_out, grad_out
 
 
 def backward_step(vel, grad, hess):
