@@ -270,14 +270,12 @@ def exp_backward(vel, *gradhess, inverse=False, steps=8,
     opt = dict(bound=bound, interpolation=interpolation)
     dim = vel.shape[-1]
     shape = vel.shape[-dim-1:-1]
-    id = identity_grid(shape, **utils.backend(vel))
-    vel = vel.clone()
 
     if rotate_grad:
         # It forces us to perform a forward exponentiation, which
         # is a bit annoying...
         # Maybe save the Jacobian after the forward pass? But it take space
-        _, jac = exp_forward(vel, jacobian=True, steps=steps,
+        _, jac = exp_forward(vel.clone(), jacobian=True, steps=steps,
                              displacement=True, **opt, _anagrad=True)
         jac = jac.transpose(-1, -2)
         grad = linalg.matvec(jac, grad)
@@ -285,18 +283,25 @@ def exp_backward(vel, *gradhess, inverse=False, steps=8,
             hess = _jhj(jac, hess)
         del jac
 
-    vel /= (-1 if not inverse else 1) * (2**steps)
-    jacbuf = _disp_jacobian(vel, bound)
-    jac = jacbuf
-
-    # rotate gradient a bit so that when steps == 0, we get the same
-    # gradients as the smalldef case
-    ijac = 2 * torch.eye(dim, dtype=jac.dtype, device=jac.device) - jac
-    grad = linalg.small_solve(ijac.transpose(-1, -2), grad)
-    del ijac
-
-    # On mps, each step below is one fused Metal kernel (same operations)
+    scale = 1 / ((-1 if not inverse else 1) * (2**steps))
+    # On mps, the setup (scaling, Jacobian, rotation of the gradient) and
+    # each step below are fused Metal kernels (same operations)
     metal_steps = _metal_svf.can_use(vel, grad, hess, bound, interpolation)
+    if metal_steps and _metal_svf.SETUP_ENABLED:
+        vel, grad = _metal_svf.backward_setup(vel, grad, scale)
+    else:
+        id = identity_grid(shape, **utils.backend(vel))
+        vel = vel.clone()
+        vel /= (-1 if not inverse else 1) * (2**steps)
+        jacbuf = _disp_jacobian(vel, bound)
+        jac = jacbuf
+
+        # rotate gradient a bit so that when steps == 0, we get the same
+        # gradients as the smalldef case
+        ijac = 2 * torch.eye(dim, dtype=jac.dtype, device=jac.device) - jac
+        grad = linalg.small_solve(ijac.transpose(-1, -2), grad)
+        del ijac
+
     for step in range(steps if metal_steps else 0):
         vel, grad, hess = _metal_svf.backward_step(vel, grad, hess)
 
