@@ -12,6 +12,7 @@ from nitorch._C.grid import (
 )
 from ._affine import affine_resize, affine_lmdiv, _resize_shape_single
 from ._finite_differences import diff
+from . import _metal_grid
 
 
 __all__ = ['grid_pull', 'grid_push', 'grid_count', 'grid_grad',
@@ -210,7 +211,10 @@ def grid_pull(input, grid, interpolation='linear', bound='zero',
         if prefilter:
             input = spline_coeff_nd(input, interpolation=interpolation,
                                     bound=bound, dim=dim)
-        out = GridPull.apply(input, grid, interpolation, bound, extrapolate)
+        if _metal_grid.can_use(input, grid, interpolation, bound, extrapolate):
+            out = _metal_grid.pull(input, grid, bound, extrapolate)
+        else:
+            out = GridPull.apply(input, grid, interpolation, bound, extrapolate)
 
     return _postproc(out, shape_info, mode='pull')
 
@@ -334,7 +338,10 @@ def grid_grad(input, grid, interpolation='linear', bound='zero',
     dim = grid.shape[-1]
     if prefilter:
         input = spline_coeff_nd(input, interpolation, bound, dim)
-    out = GridGrad.apply(input, grid, interpolation, bound, extrapolate)
+    if _metal_grid.can_use(input, grid, interpolation, bound, extrapolate):
+        out = _metal_grid.grad(input, grid, bound, extrapolate)
+    else:
+        out = GridGrad.apply(input, grid, interpolation, bound, extrapolate)
     return _postproc(out, shape_info, mode='grad')
 
 
