@@ -8,7 +8,7 @@ import torch
 
 from nitorch.core import _metal_sym_solve
 from nitorch.core.linalg import sym_solve
-from nitorch.spatial import _solvers
+from nitorch.spatial import _metal_cg, _solvers
 
 pytestmark = pytest.mark.skipif(not torch.backends.mps.is_available(),
                                 reason='needs the Apple GPU (mps)')
@@ -140,6 +140,9 @@ def test_solve_grid_fmg_same_answer_with_and_without_kernel(solve_calls, monkeyp
     hessian[..., 3:] = 0.1 * torch.randn(*shape, 3, device='mps')
     gradient = torch.randn(*shape, 3, device='mps')
     options = dict(bending=0.2, membrane=1e-3, lame=(0.05, 0.2), bound='dft')
+    # the fused cg (_metal_cg) solves the 3x3 systems inside its own
+    # kernels; switch it off to test this kernel in the unfused cg path
+    monkeypatch.setattr(_metal_cg, 'ENABLED', False)
 
     with_kernel = _solvers.solve_grid_fmg(hessian, gradient, **options)
     calls_with_kernel = len(solve_calls)
