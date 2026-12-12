@@ -1,5 +1,6 @@
 """`grid_push` on mps with linear interpolation and the zero boundary, through
-one hand-written Metal kernel with float atomics (nitorch/spatial/_metal_push.py).
+hand-written Metal kernels (nitorch/spatial/_metal_push.py): a deterministic
+fixed-point one (the default) and a float-atomics one.
 
 The tests compare the kernel with the grid_sample path on mps and with the
 float64 CPU push, check points on and outside the grid edges, check one
@@ -186,3 +187,124 @@ def test_can_use_refuses_cpu_and_float64_tensors():
 
     assert not _metal_push.can_use(input, grid, shape)
     assert not _metal_push.can_use(input.double(), grid.double(), shape)
+
+
+def overlapping_case(batch_count=1, channels=3, seed=4, shape=(9, 10, 11)):
+    """An input and a grid whose points often land on the same output voxels."""
+    generator = torch.Generator().manual_seed(seed)
+    input = torch.randn((batch_count, channels, *shape), generator=generator)
+    grid = random_grid(shape, shape, batch_count, seed=seed)
+    return input, grid, shape
+
+
+@pytest.mark.parametrize('batch_count, channels', [(1, 1), (1, 3), (2, 3), (1, 8)])
+def test_deterministic_kernel_gives_the_same_bits_every_call(batch_count, channels):
+    """Twenty calls with the same input give identical tensors; the float
+    atomics kernel does not (it adds in a different order each time)."""
+    input, grid, shape = overlapping_case(batch_count, channels)
+    first = _metal_push.push_linear_zero(input.to('mps'), grid.to('mps'), shape).cpu()
+    for _ in range(19):
+        again = _metal_push.push_linear_zero(input.to('mps'), grid.to('mps'), shape).cpu()
+        assert torch.equal(first, again)
+
+
+def test_deterministic_kernel_on_a_large_grid_gives_the_same_bits():
+    """Where the float kernel is known to differ between calls: 44 x 64 x 64
+    points with a smooth displacement of a few voxels."""
+    shape = (44, 64, 64)
+    generator = torch.Generator().manual_seed(5)
+    identity = torch.stack(torch.meshgrid(
+        *[torch.arange(n, dtype=torch.float32) for n in shape], indexing='ij'), -1)
+    noise = torch.nn.functional.avg_pool3d(
+        torch.randn((1, 3, *shape), generator=generator), 5, 1, 2)
+    grid = (identity[None] + 12 * noise.permute(0, 2, 3, 4, 1)).to('mps')
+    input = torch.randn((1, 3, *shape), generator=generator).to('mps')
+    first = _metal_push.push_linear_zero(input, grid, shape).cpu()
+    for _ in range(9):
+        assert torch.equal(first, _metal_push.push_linear_zero(input, grid, shape).cpu())
+
+
+def test_float_kernel_is_still_available_and_close(monkeypatch):
+    """With DETERMINISTIC off the float atomics kernel runs and matches the
+    CPU push to float32 rounding."""
+    monkeypatch.setattr(_metal_push, 'DETERMINISTIC', False)
+    input, grid, shape = overlapping_case(2, 3)
+    metal = _metal_push.push_linear_zero(input.to('mps'), grid.to('mps'), shape)
+    cpu = grid_push(input.double(), grid.double(), shape=shape, **PUSH)
+    check_close(metal, cpu, input)
+
+
+def test_channels_of_very_different_size_each_keep_their_precision():
+    """The scale is per channel: a channel of values near 1e-3 next to one
+    near 1e4 must still be right to 1e-5 of its own largest value."""
+    input, grid, shape = overlapping_case(1, 2)
+    input[:, 0] *= 1e-3
+    input[:, 1] *= 1e4
+    metal = _metal_push.push_linear_zero(input.to('mps'), grid.to('mps'), shape)
+    cpu = grid_push(input.double(), grid.double(), shape=shape, **PUSH)
+    for channel in range(2):
+        check_close(metal[:, channel], cpu[:, channel], input[:, channel])
+
+
+@pytest.mark.parametrize('sign', [1.0, -1.0, 0.0])
+def test_many_points_on_one_voxel_carry_into_the_high_word(sign):
+    """8000 points all at voxel (3, 3, 3), each with value `sign` (or random
+    signs for 0): the sum is far larger than the largest single value, so the
+    32-bit word wraps around many times, in both directions."""
+    shape = (20, 20, 20)
+    generator = torch.Generator().manual_seed(6)
+    input = (torch.randn((1, 1, *shape), generator=generator) if sign == 0.0
+             else torch.full((1, 1, *shape), sign))
+    grid = torch.full((1, *shape, 3), 3.0)
+    metal = _metal_push.push_linear_zero(input.to('mps'), grid.to('mps'), shape)
+    cpu = grid_push(input.double(), grid.double(), shape=shape, **PUSH)
+    torch.testing.assert_close(metal.cpu().double(), cpu, rtol=1e-5,
+                               atol=1e-5 * input.abs().max().item())
+    if sign:
+        assert metal[0, 0, 3, 3, 3].item() == pytest.approx(sign * 8000, rel=1e-6)
+
+
+def test_an_all_zero_input_gives_zeros():
+    input = torch.zeros((1, 2, 5, 6, 7))
+    grid = random_grid((5, 6, 7), (6, 7, 8), 1)
+    metal = _metal_push.push_linear_zero(input.to('mps'), grid.to('mps'), (6, 7, 8))
+    assert torch.equal(metal.cpu(), torch.zeros((1, 2, 6, 7, 8)))
+
+
+@pytest.mark.parametrize('bad', [float('nan'), float('inf'), float('-inf')])
+def test_a_channel_with_a_non_finite_value_becomes_nan_and_others_stay_right(bad):
+    """The scale needs a finite peak. One bad value turns its channel into
+    NaN; the other channel is unaffected."""
+    input, grid, shape = overlapping_case(1, 2)
+    input[0, 1, 2, 3, 4] = bad
+    metal = _metal_push.push_linear_zero(input.to('mps'), grid.to('mps'), shape).cpu()
+    cpu = grid_push(input[:, :1].double(), grid.double(), shape=shape, **PUSH)
+    assert torch.isnan(metal[:, 1]).all()
+    check_close(metal[:, :1], cpu, input[:, :1])
+
+
+@pytest.mark.parametrize('size', [1e-34, 1e-30, 1e30])
+def test_extreme_value_sizes_stay_finite_and_right(size):
+    """Down to 1e-34 the scale 2^126 (the largest the clamp allows) still
+    gives about 15 bits to the largest value; without the clamp the scale
+    would overflow float32."""
+    input, grid, shape = overlapping_case(1, 1)
+    input = input * size
+    metal = _metal_push.push_linear_zero(input.to('mps'), grid.to('mps'), shape)
+    cpu = grid_push(input.double(), grid.double(), shape=shape, **PUSH)
+    assert torch.isfinite(metal).all()
+    torch.testing.assert_close(metal.cpu().double(), cpu, rtol=1e-3,
+                               atol=1e-3 * input.abs().max().item())
+
+
+@pytest.mark.parametrize('batch_grid', [1, 2])
+def test_each_batch_item_has_its_own_scale(batch_grid):
+    """Two items whose values differ by a factor 1000 each keep their precision,
+    with the grid of the second item shared or its own."""
+    input, grid, shape = overlapping_case(2, 2, shape=(7, 8, 9))
+    input[1] *= 1e3
+    grid = grid[:batch_grid]
+    metal = _metal_push.push_linear_zero(input.to('mps'), grid.to('mps'), shape)
+    cpu = grid_push(input.double(), grid.double(), shape=shape, **PUSH)
+    for item in range(2):
+        check_close(metal[item], cpu[item], input[item])

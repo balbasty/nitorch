@@ -13,6 +13,7 @@ The command line function `nitorch register` calls this model under the hood.
 from threading import Thread, Lock
 from nitorch import spatial
 from nitorch.core import utils, linalg, py
+from nitorch.core.optim import mps_dot
 import torch
 from . import optim as optm, utils as regutils
 from .objects import (SVFModel, ShootModel, MeanSpace, Nonlin2dModel,
@@ -1155,7 +1156,12 @@ class PairwiseRegisterStep:
         vgrad = self.nonlin.regulariser(vel)
         if grad is not None:
             grad += vgrad
-        return 0.5 * vel.flatten().dot(vgrad.flatten())
+        vel = vel.flatten()
+        vgrad = vgrad.flatten()
+        if vel.device.type == 'mps':
+            # torch.dot is sometimes wrong for long vectors on mps
+            return 0.5 * mps_dot(vel, vgrad)
+        return 0.5 * vel.dot(vgrad)
 
     def _affine_penalty(self, logaff, grad=None, hess=None):
         """Gaussian prior N(0, P^-1) on the model-basis log-parameters.

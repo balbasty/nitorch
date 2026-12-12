@@ -3,6 +3,14 @@ import math
 from .base import FirstOrder, _wrapped_prop
 from .linesearch import LineSearch
 import torch
+from nitorch.core.optim import mps_dot
+
+
+def _dot(x, y):
+    """Sum of x * y as a 0-dim tensor (`torch.dot` is wrong on long mps vectors)."""
+    x = x.flatten()
+    y = y.flatten()
+    return mps_dot(x, y) if x.device.type == 'mps' else x.dot(y)
 
 
 #: Default relative tolerance on the loss below which the zoom phase of the
@@ -88,7 +96,7 @@ class StrongWolfe(FirstOrder):
         # initialization
         ls_iter = 0
         a1, f1, g1 = a0, f0, g0
-        dg0 = dg1 = delta.flatten().dot(g0.flatten())
+        dg0 = dg1 = _dot(delta, g0)
 
         def update_bracket_init(a_new, f_new, dg_new, f_old):
             # Here, we're just looking for an upper bound on `a`:
@@ -173,14 +181,14 @@ class StrongWolfe(FirstOrder):
             # to be finite) while the loss or its derivative is non-finite
             nonlocal ls_iter
             f, g = closure(a, grad=True)
-            dg = delta.flatten().dot(g.flatten())
+            dg = _dot(delta, g)
             while not finite(f, dg):
                 if ls_iter >= self.max_iter:
                     return None
                 ls_iter += 1
                 a = 0.5 * (a + a_low)
                 f, g = closure(a, grad=True)
-                dg = delta.flatten().dot(g.flatten())
+                dg = _dot(delta, g)
             return a, f, g, dg
 
         if not finite(f0, dg0):
@@ -255,7 +263,7 @@ class StrongWolfe(FirstOrder):
             ls_iter += 1
             new_a, progress = self.check_progress(new_a, (a, a1), progress)
             new_f, new_g = closure(new_a, grad=True)
-            new_dg = delta.flatten().dot(new_g.flatten())
+            new_dg = _dot(delta, new_g)
             if not finite(new_f, new_dg):
                 # non-finite inside the bracket: stop and keep the best point
                 break
