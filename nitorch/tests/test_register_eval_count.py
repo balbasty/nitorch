@@ -19,7 +19,8 @@ import pytest
 from nitorch import spatial
 from nitorch.tools.registration import objects
 from nitorch.tools.registration.losses import MSE, MAD
-from nitorch.tools.registration.optim.wolfe import StrongWolfe
+from nitorch.tools.registration.optim.wolfe import (
+    StrongWolfe, StrongWolfeLineSearch)
 from nitorch.tools.registration.pairwise_impl import (
     PairwiseRegister, PairwiseRegisterStep)
 from nitorch.tools.registration.pairwise_makeobj import (
@@ -220,7 +221,9 @@ def _runs(calls):
 
 
 @pytest.mark.parametrize('kind', ['affine', 'nonlin'])
-def test_hessian_is_recomputed_at_each_step(kind):
+def test_hessian_is_recomputed_at_each_step(kind, monkeypatch):
+    # without the speculative Hessian of the first trial
+    monkeypatch.setattr(StrongWolfeLineSearch, 'speculative_hessian', False)
     calls, *_ = _trace(kind, max_iter=3)
     normal = [c for c in calls if not c[3]]
     # one normal evaluation with the Hessian per step (no line-search
@@ -229,6 +232,69 @@ def test_hessian_is_recomputed_at_each_step(kind):
     assert not (normal[-1][1] or normal[-1][2]), normal
     assert len(normal) - 1 == 3, normal
     assert not any(c[2] for c in calls if c[3])
+
+
+@pytest.mark.parametrize('kind', ['affine', 'nonlin'])
+def test_speculative_hessian_gives_the_same_result_with_fewer_evaluations(kind, monkeypatch):
+    # The first trial of a line search also computes the Hessian. When that
+    # trial is accepted, the next step does not evaluate it again; a
+    # loss-only normal evaluation commits the side effects instead.
+    monkeypatch.setattr(StrongWolfeLineSearch, 'speculative_hessian', False)
+    calls_off, affine_off, nonlin_off = _trace(kind, max_iter=3)
+    monkeypatch.setattr(StrongWolfeLineSearch, 'speculative_hessian', True)
+    calls_on, affine_on, nonlin_on = _trace(kind, max_iter=3)
+    if affine_off is not None:
+        assert torch.equal(affine_on.exp(), affine_off.exp())
+    if nonlin_off is not None:
+        assert torch.equal(nonlin_on.exp(), nonlin_off.exp())
+    full = lambda calls: [c for c in calls if not c[3] and c[2]]
+    assert any(c[3] and c[2] for c in calls_on)          # a trial with the Hessian
+    assert not any(c[3] and c[2] for c in calls_off)
+    assert len(full(calls_on)) <= len(full(calls_off))
+    # every trial that asks for the Hessian is the first one of its search
+    trial_runs = [c for c in calls_on if c[3]]
+    assert sum(c[2] for c in trial_runs) <= 3
+    # the last evaluation of each step is a normal one
+    assert not calls_on[-1][3]
+
+
+def _newton_on_a_quartic(speculative):
+    from nitorch.tools.registration.optim.newton import GaussNewton
+    from nitorch.tools.registration.optim.base import OptimIterator
+    calls = []
+
+    def closure(x, grad=False, hess=False, in_line_search=False):
+        calls.append((grad, hess, in_line_search))
+        f = 0.25 * x.square().square().sum()
+        out = [f]
+        if grad or hess:
+            out.append(x ** 3)
+        if hess:
+            out.append((3 * x.square()).reshape(1, 1))
+        return tuple(out) if len(out) > 1 else f
+
+    gn = GaussNewton(lr=1)
+    gn.search = StrongWolfeLineSearch(speculative_hessian=speculative)
+    gn.iter = OptimIterator(max_iter=4, tol=0)
+    x = torch.full((1,), 2.0, dtype=dt)
+    x, *_ = gn.iter(x, closure)
+    return x, calls
+
+
+def test_speculative_hessian_saves_the_evaluation_after_an_accepted_first_trial():
+    # Newton steps on x^4 shrink x by 2/3 and the first trial is accepted
+    x_off, off = _newton_on_a_quartic(False)
+    x_on, on = _newton_on_a_quartic(True)
+    assert torch.equal(x_on, x_off)
+    normal_off = [c for c in off if not c[2]]
+    normal_on = [c for c in on if not c[2]]
+    assert sum(c[1] for c in normal_off) == 4          # a fresh Hessian per step
+    assert sum(c[1] for c in normal_on) == 1           # only the first step
+    assert sum(c[1] for c in on if c[2]) == 4          # one per first trial
+    # three loss-only commits (steps 1-3, accepted first trials) and the
+    # last step's commit
+    assert normal_on.count((False, False, False)) == 4
+    assert len(on) < len(off) + 4
 
 
 def test_joint_blocks_start_each_turn_with_fresh_derivatives():

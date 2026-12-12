@@ -139,6 +139,9 @@ kernel void push_linear_zero_fixed(device const float* inp [[buffer(0)]],
                                    constant int& out_y [[buffer(11)]],
                                    constant int& out_z [[buffer(12)]],
                                    device uint* bad [[buffer(13)]],
+                                   constant int& in_batch_stride [[buffer(14)]],
+                                   constant int& in_channel_stride [[buffer(15)]],
+                                   constant int& in_point_stride [[buffer(16)]],
                                    uint i [[thread_position_in_grid]]) {
     int b = (int)i / npoints;
     int p = (int)i % npoints;
@@ -189,7 +192,7 @@ kernel void push_linear_zero_fixed(device const float* inp [[buffer(0)]],
                 float weight = wx * wy * wz;
                 int voxel = (x * out_y + y) * out_z + z;
                 for (int c = 0; c < channels; ++c) {
-                    float value = inp[(in_b * channels + c) * npoints + p];
+                    float value = inp[in_b * in_batch_stride + c * in_channel_stride + p * in_point_stride];
                     int q = (int)rint(value * weight * scale[c]);
                     if (q == 0) continue;
                     int index = (b * channels + c) * out_size + voxel;
@@ -281,6 +284,22 @@ def can_use(input: torch.Tensor, grid: torch.Tensor, shape) -> bool:
     return True
 
 
+def _input_layout(input: torch.Tensor):
+    """(batch, channel, point) strides, in elements, of an input (B, C, X, Y, Z)
+    whose three spatial axes form one run of equal point strides, such as a
+    channels-last field seen channels first; None otherwise. The kernel then
+    reads such a view without a copy (the copy was 4-6 ms per call on a
+    176x256x256 grid)."""
+    batch, channels, size_x, size_y, size_z = input.shape
+    stride_b, stride_c, stride_x, stride_y, stride_z = input.stride()
+    if min(size_x, size_y, size_z) < 2:
+        return (channels * size_x * size_y * size_z, size_x * size_y * size_z, 1) \
+            if input.is_contiguous() else None
+    if stride_y != size_z * stride_z or stride_x != size_y * stride_y:
+        return None
+    return stride_b, stride_c, stride_z
+
+
 def push_linear_zero(input: torch.Tensor, grid: torch.Tensor, shape) -> torch.Tensor:
     """Splat a batch of 3D images onto a grid of voxel coordinates on mps.
 
@@ -290,8 +309,11 @@ def push_linear_zero(input: torch.Tensor, grid: torch.Tensor, shape) -> torch.Te
     shape: the three output sizes (Ox, Oy, Oz), each at least 2.
     Returns float32 on mps with shape (max(B, Bg), C, Ox, Oy, Oz).
     """
-    input = input.contiguous()
     grid = grid.contiguous()
+    layout = _input_layout(input) if DETERMINISTIC else None
+    if layout is None:
+        input = input.contiguous()
+        layout = _input_layout(input)
     batch_count = max(input.shape[0], grid.shape[0])
     channels = input.shape[1]
     npoints = math.prod(input.shape[2:])
@@ -312,8 +334,10 @@ def push_linear_zero(input: torch.Tensor, grid: torch.Tensor, shape) -> torch.Te
 
     # Largest absolute value of each (input batch, channel), for the scale.
     # The infinity norm keeps NaN and inf, which make the channel NaN.
-    peak = torch.linalg.vector_norm(input.reshape(input.shape[0] * channels, npoints),
-                                    ord=float('inf'), dim=1).contiguous()
+    # (batch, point, channel): a view for a channels-last field, so no copy
+    points_last = input.movedim(1, -1).reshape(input.shape[0], npoints, channels)
+    peak = torch.linalg.vector_norm(points_last, ord=float('inf'),
+                                    dim=1).reshape(-1).contiguous()
     # Two separate tensors: a view of one tensor would pass the whole buffer
     # to the kernel without the offset.
     # The low words start at 2^31 (the int32 bit pattern of -2^31).
@@ -325,7 +349,7 @@ def push_linear_zero(input: torch.Tensor, grid: torch.Tensor, shape) -> torch.Te
     library.push_linear_zero_fixed(input, grid, low_words, high_words, peak,
                                    npoints, channels, batch_count,
                                    int(input.shape[0] > 1), int(grid.shape[0] > 1),
-                                   out_x, out_y, out_z, bad,
+                                   out_x, out_y, out_z, bad, *layout,
                                    threads=batch_count * npoints)
     out = torch.empty((batch_count, channels, out_x, out_y, out_z),
                       dtype=torch.float32, device='mps')

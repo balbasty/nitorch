@@ -195,6 +195,71 @@ kernel void grad3(device const float* inp [[buffer(0)]],
         o[2] = dz;
     }
 }
+
+// One thread per output point, for a channels-last field of 3-vectors
+// (nx, ny, nz, 3), no batch: out = pull(inp at grid) + grid, then, when
+// use_affine is 1, out = mat * out + translation (mat is (3, 4)). The same
+// operations in the same order as pull3, the addition `psi += right` and
+// affine_matvec_3d one after the other, so the bits are the same.
+kernel void pull_field_composed(device const float* inp [[buffer(0)]],
+                                device const float* grid [[buffer(1)]],
+                                device const float* mat [[buffer(2)]],
+                                device float* out [[buffer(3)]],
+                                constant int& nx [[buffer(4)]],
+                                constant int& ny [[buffer(5)]],
+                                constant int& nz [[buffer(6)]],
+                                constant int& npoints [[buffer(7)]],
+                                constant int& bound_code [[buffer(8)]],
+                                constant int& masked [[buffer(9)]],
+                                constant float& lower [[buffer(10)]],
+                                constant float& upper_x [[buffer(11)]],
+                                constant float& upper_y [[buffer(12)]],
+                                constant float& upper_z [[buffer(13)]],
+                                constant int& use_affine [[buffer(14)]],
+                                uint p [[thread_position_in_grid]]) {
+    if ((int)p >= npoints) return;
+    device const float* g = grid + 3 * (int)p;
+    float gx = g[0];
+    float gy = g[1];
+    float gz = g[2];
+    float result[3] = {0.0f, 0.0f, 0.0f};
+
+    if (!(masked != 0 && !inside_mask(gx, gy, gz, lower, upper_x, upper_y, upper_z))) {
+        int ix[2], iy[2], iz[2];
+        float sx[2], sy[2], sz[2], wx[2], wy[2], wz[2];
+        axis_nodes(gx, nx, bound_code, ix, sx, wx);
+        axis_nodes(gy, ny, bound_code, iy, sy, wy);
+        axis_nodes(gz, nz, bound_code, iz, sz, wz);
+        for (int c = 0; c < 3; ++c) {
+            float sum = 0.0f;
+            for (int a = 0; a < 2; ++a) {
+                for (int k = 0; k < 2; ++k) {
+                    for (int l = 0; l < 2; ++l) {
+                        float sign = sx[a] * sy[k] * sz[l];
+                        float weight = wx[a] * wy[k] * wz[l];
+                        int offset = (ix[a] * ny + iy[k]) * nz + iz[l];
+                        sum += sign * weight * inp[3 * offset + c];
+                    }
+                }
+            }
+            result[c] = sum;
+        }
+    }
+    float v0 = result[0] + gx;
+    float v1 = result[1] + gy;
+    float v2 = result[2] + gz;
+    device float* o = out + 3 * (int)p;
+    if (use_affine != 0) {
+        for (int r = 0; r < 3; ++r) {
+            device const float* row = mat + 4 * r;
+            o[r] = row[0] * v0 + row[1] * v1 + row[2] * v2 + row[3];
+        }
+    } else {
+        o[0] = v0;
+        o[1] = v1;
+        o[2] = v2;
+    }
+}
 '''
 
 # Set to False to switch the Metal path off (tests do this to compare
@@ -346,3 +411,51 @@ def grad(inp: torch.Tensor, grid: torch.Tensor, bound, extrapolate) -> torch.Ten
     out = torch.empty((batch_count, channels, npoints, 3), dtype=torch.float32, device='mps')
     _get_library().grad3(inp, grid, out, *arguments, threads=batch_count * npoints)
     return out.reshape(batch_count, channels, *output_shape, 3)
+
+
+def can_use_field_composed(field: torch.Tensor, grid: torch.Tensor, interpolation,
+                           bound, extrapolate) -> bool:
+    """True for `pull_field_composed`: a contiguous channels-last field
+    (X, Y, Z, 3) and a contiguous grid (oX, oY, oZ, 3), float32 on mps, no
+    batch axes, linear interpolation, bound dct2 or zero."""
+    if not ENABLED:
+        return False
+    for tensor in (field, grid):
+        if tensor.device.type != 'mps' or tensor.dtype != torch.float32:
+            return False
+        if tensor.dim() != 4 or tensor.shape[-1] != 3:
+            return False
+        if not tensor.is_contiguous() or tensor.storage_offset() != 0:
+            return False
+        if tensor.numel() == 0:
+            return False
+        if torch.is_grad_enabled() and tensor.requires_grad:
+            return False
+    if _extrapolate_flag(extrapolate) is None:
+        return False
+    return _is_linear(interpolation) and _supported_bound(bound) is not None
+
+
+def pull_field_composed(field: torch.Tensor, grid: torch.Tensor, bound, extrapolate,
+                        affine: torch.Tensor = None) -> torch.Tensor:
+    """`pull(field, grid) + grid`, then `affine` applied if given, in one
+    kernel, on a channels-last field (see `can_use_field_composed`).
+
+    affine: None, or float32 on mps with shape (3, 4).
+    Returns float32 on mps with the shape of `grid`.
+    """
+    bound_name = _supported_bound(bound)
+    size_x, size_y, size_z = field.shape[:3]
+    output_shape = tuple(grid.shape[:-1])
+    npoints = math.prod(output_shape)
+    masked = int(_extrapolate_flag(extrapolate) == 0)
+    lower = -MASK_TOLERANCE_VOXELS
+    out = torch.empty(grid.shape, dtype=torch.float32, device='mps')
+    rows = affine.contiguous() if affine is not None else field
+    _get_library().pull_field_composed(
+        field, grid, rows, out, size_x, size_y, size_z, npoints,
+        BOUND_CODES[bound_name], masked, lower,
+        size_x - 1 + MASK_TOLERANCE_VOXELS, size_y - 1 + MASK_TOLERANCE_VOXELS,
+        size_z - 1 + MASK_TOLERANCE_VOXELS, int(affine is not None),
+        threads=npoints)
+    return out

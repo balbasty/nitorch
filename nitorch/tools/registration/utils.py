@@ -5,7 +5,8 @@ module (?).
 
 from nitorch.core import py, utils, linalg
 from nitorch import spatial
-from nitorch.spatial import _metal_affine, _metal_affine_grad, _metal_jac
+from nitorch.spatial import _metal_affine, _metal_affine_grad, _metal_jac, _metal_grid
+from nitorch.spatial._affine import affine_del_homogeneous
 import torch
 from . import optim as optm
 
@@ -127,6 +128,42 @@ def smart_pull_grid(vel, grid, type='disp', *args, **kwargs):
         id = spatial.identity_grid(vel.shape[-dim-1:-1], **utils.backend(vel))
         vel += id
     return vel
+
+
+def smart_pull_grid_composed(vel, grid, affine=None, **kwargs):
+    """`smart_pull_grid(vel, grid) + grid`, followed by `affine_matvec(affine)`
+    if an affine is given, in one Metal kernel on mps.
+
+    This is the full warp of the registration: the displacement pulled at
+    the right grid, plus that grid, then the left affine. The kernel reads
+    and writes channels last and takes the same steps in the same order as
+    the three calls, so the result is bit-identical; two copies of the field
+    are saved.
+
+    Returns None when the kernel does not apply (not mps, not float32, batch
+    axes, not contiguous, not linear interpolation, ...): the caller then
+    does the three calls itself.
+    """
+    if vel is None or grid is None:
+        return None
+    kwargs.setdefault('bound', 'dft')
+    kwargs.setdefault('extrapolate', True)
+    kwargs.setdefault('interpolation', 1)
+    if set(kwargs) - {'bound', 'extrapolate', 'interpolation'}:
+        return None
+    if not _metal_grid.can_use_field_composed(
+            vel, grid, kwargs['interpolation'], kwargs['bound'],
+            kwargs['extrapolate']):
+        return None
+    rows = None
+    if affine is not None:
+        rows = affine_del_homogeneous(affine).to(
+            dtype=vel.dtype, device=vel.device)
+        if (tuple(rows.shape) != (3, 4) or rows.dtype != torch.float32
+                or (torch.is_grad_enabled() and rows.requires_grad)):
+            return None
+    return _metal_grid.pull_field_composed(
+        vel, grid, kwargs['bound'], kwargs['extrapolate'], rows)
 
 
 def smart_pull_jac(jac, grid, *args, **kwargs):
