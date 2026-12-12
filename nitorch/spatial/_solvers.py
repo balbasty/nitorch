@@ -45,7 +45,7 @@ from functools import partial
 from nitorch import compiled_backend
 from nitorch.core import utils, py, optim as optimizers
 from nitorch.core.linalg import sym_matvec, sym_solve
-from . import _metal_pull, _metal_stencil
+from . import _metal_pull, _metal_restrict, _metal_stencil
 from ._grid import grid_pull, grid_push
 from ._regularisers import (absolute, membrane, bending,
                             absolute_grid, membrane_grid, bending_grid,
@@ -379,16 +379,50 @@ def restrict(x, shape=None, bound='dct2', order=1, dim=None, grid=None):
 _RESTRICT_MATRIX_CACHE = {}
 
 
+_RESTRICT_BANDS_CACHE = {}
+
+
+def _restrict_bands(fine, coarse, bound, device):
+    """Nonzero taps of the 1D restriction matrix, one row per coarse voxel.
+
+    Returns (index, weight) on device: index int32 and weight float32, both
+    of shape (coarse, width), where width is the largest number of nonzero
+    taps in a row. Shorter rows are padded with index 0 and weight 0.
+    Built from the float64 matrix once per key and cached.
+    """
+    key = (fine, coarse, bound, torch.device(device))
+    if key not in _RESTRICT_BANDS_CACHE:
+        if len(_RESTRICT_BANDS_CACHE) >= _STENCIL_CACHE_SIZE:
+            _RESTRICT_BANDS_CACHE.clear()
+        matrix = _restrict_matrix(fine, coarse, bound, torch.float64, 'cpu')
+        taps_per_row = [torch.nonzero(row).flatten().tolist() for row in matrix]
+        width = max(len(taps) for taps in taps_per_row)
+        index = torch.zeros((coarse, width), dtype=torch.int32)
+        weight = torch.zeros((coarse, width), dtype=torch.float32)
+        for row_number, taps in enumerate(taps_per_row):
+            for slot, fine_index in enumerate(taps):
+                index[row_number, slot] = fine_index
+                weight[row_number, slot] = matrix[row_number, fine_index]
+        _RESTRICT_BANDS_CACHE[key] = (index.to(device), weight.to(device))
+    return _RESTRICT_BANDS_CACHE[key]
+
+
 def _restrict_separable(x, coarse_shape, bound, dim):
     """Linear restriction on the regular grid, one 1D matrix product per axis.
 
     A linear push on a meshgrid is the tensor product of 1D pushes (weights
     and boundaries are per axis), and the normalisation factor is a product
-    of per-axis factors. On mps this replaces many small grid_push kernels.
+    of per-axis factors. On mps this replaces many small grid_push kernels;
+    for 3D float32 mps fields one Metal kernel does all three axes at once.
     x: (..., *spatial, K); returns (..., *coarse_shape, K).
     """
     bounds = py.ensure_list(bound, dim)
     fine_shape = x.shape[-dim-1:-1]
+    if _metal_restrict.can_use(x, dim):
+        bands = [_restrict_bands(fine_shape[axis], coarse_shape[axis],
+                                 bounds[axis], x.device)
+                 for axis in range(dim)]
+        return _metal_restrict.apply(x, bands, coarse_shape)
     for axis in range(dim):
         matrix = _restrict_matrix(fine_shape[axis], coarse_shape[axis], bounds[axis],
                                   x.dtype, x.device)
