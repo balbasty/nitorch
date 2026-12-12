@@ -424,6 +424,10 @@ def make_grid(highshape=None, lowshape=None, **backend):
 class _FMG:
     """Base class for multi-grid solvers"""
 
+    # On mps, no coarser level whose largest side is below this (voxels);
+    # None: coarsen down to one voxel, as on the CPU.
+    mps_min_coarse_side = None
+
     def __init__(self, bound='dct2', nb_cycles=2, nb_iter=2, max_levels=16,
                  pool=2, optim='cg', tolerance=0, stop='max_gain', verbose=False,
                  matvec=None, matsolve=None, matdiag=None):
@@ -499,6 +503,10 @@ class _FMG:
 
             spatial1 = [math.ceil(s/self.pool) for s in pyrn[-1]]
             if all(s == 1 for s in spatial1):
+                break
+            if (self.gradient.device.type == 'mps'
+                    and self.mps_min_coarse_side is not None
+                    and max(spatial1) < self.mps_min_coarse_side):
                 break
             pyrt.append(make_grid(pyrn[-1], spatial1, **backend))
             pyrn.append(spatial1)
@@ -875,6 +883,12 @@ class _FieldFMG(_FMG):
 
 class _GridFMG(_FMG):
     """Specialized class for displacement fields"""
+
+    # Levels smaller than 4 voxels (2x3x2, 1x2x1, ...) cost about 10 ms of
+    # fixed GPU overhead each per solve and changed register's captured
+    # 3 mm solves by less than 2e-9 (relative, float64): see
+    # tests/test_fmg_coarsest_mps.py.
+    mps_min_coarse_side = 4
 
     def __init__(self, absolute=0, membrane=0, bending=0, lame=0, factor=1,
                  voxel_size=1, bound='dft', **kwargs):
