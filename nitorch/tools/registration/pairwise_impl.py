@@ -43,6 +43,14 @@ from .objects import (SVFModel, ShootModel, MeanSpace, Nonlin2dModel,
 
 
 
+def _scaled_(x, factor):
+    """x *= factor in place, and nothing at all for the usual factor of 1
+    (each skipped multiplication saves a full pass over the field)."""
+    if isinstance(factor, (int, float)) and factor == 1:
+        return x
+    return x.mul_(factor)
+
+
 def _new_figure():
     """New matplotlib figure, or None (with a warning) if unavailable"""
     try:
@@ -437,6 +445,8 @@ def _nonlin_step_size(nonlin, targets):
 
 
 def _almost_identity(aff):
+    # on the host: `allclose` on the device waits for the GPU twice
+    aff = aff.detach().cpu()
     return torch.allclose(aff, torch.eye(*aff.shape, **utils.backend(aff)))
 
 
@@ -1013,19 +1023,32 @@ class PairwiseRegisterStep:
             # build full transform
             # ----------------------------------------------------------
             right = None
+            composed = False
             if _almost_identity(aff_right) and fixed.shape == self.nonlin.shape:
                 aff_right = None
                 psi = spatial.add_identity_grid(phi00)
                 disp = phi00
             else:
                 right = spatial.affine_grid(aff_right, fixed.shape)
-                psi = regutils.smart_pull_grid(phi00, right, bound='zero')
-                if do_print:
-                    disp = psi.clone()
-                psi += right
+                psi = None
+                if not do_print:
+                    # pull, add the right grid and apply the left affine in
+                    # one kernel (None where it does not apply)
+                    left_identity = (_almost_identity(aff_left)
+                                     and moving.shape == self.nonlin.shape)
+                    psi = regutils.smart_pull_grid_composed(
+                        phi00, right, None if left_identity else aff_left,
+                        bound='zero')
+                if psi is None:
+                    psi = regutils.smart_pull_grid(phi00, right, bound='zero')
+                    if do_print:
+                        disp = psi.clone()
+                    psi += right
+                else:
+                    composed = True
             if _almost_identity(aff_left) and moving.shape == self.nonlin.shape:
                 aff_left = None
-            else:
+            elif not composed:
                 psi = spatial.affine_matvec(aff_left, psi)
 
             # ----------------------------------------------------------
@@ -1112,12 +1135,12 @@ class PairwiseRegisterStep:
                     g, h = spatial.exp_backward(vel00, g, h,
                                                 steps=self.nonlin.steps)
 
-                sumgrad = (g.mul_(factor) if sumgrad is None else
+                sumgrad = (_scaled_(g, factor) if sumgrad is None else
                            sumgrad.add_(g, alpha=factor))
                 if hess:
-                    sumhess = (h.mul_(factor) if sumhess is None else
+                    sumhess = (_scaled_(h, factor) if sumhess is None else
                                sumhess.add_(h, alpha=factor))
-            sumloss = (llx.mul_(factor) if sumloss is None else
+            sumloss = (_scaled_(llx, factor) if sumloss is None else
                        sumloss.add_(llx, alpha=factor))
 
         # ==============================================================
@@ -1389,12 +1412,12 @@ class PairwiseRegisterStep:
 
                 if loss.backward:
                     g = g.neg_()
-                sumgrad = (g.mul_(factor) if sumgrad is None else
+                sumgrad = (_scaled_(g, factor) if sumgrad is None else
                            sumgrad.add_(g, alpha=factor))
                 if hess:
-                    sumhess = (h.mul_(factor) if sumhess is None else
+                    sumhess = (_scaled_(h, factor) if sumhess is None else
                                sumhess.add_(h, alpha=factor))
-            sumloss = (llx.mul_(factor) if sumloss is None else
+            sumloss = (_scaled_(llx, factor) if sumloss is None else
                        sumloss.add_(llx, alpha=factor))
 
         if self.affine.penalty is not None:
@@ -1601,12 +1624,12 @@ class PairwiseRegisterStep:
 
                 if loss.backward:
                     g = g.neg_()
-                sumgrad = (g.mul_(factor) if sumgrad is None else
+                sumgrad = (_scaled_(g, factor) if sumgrad is None else
                            sumgrad.add_(g, alpha=factor))
                 if hess:
-                    sumhess = (h.mul_(factor) if sumhess is None else
+                    sumhess = (_scaled_(h, factor) if sumhess is None else
                                sumhess.add_(h, alpha=factor))
-            sumloss = (llx.mul_(factor) if sumloss is None else
+            sumloss = (_scaled_(llx, factor) if sumloss is None else
                        sumloss.add_(llx, alpha=factor))
 
         if self.affine.penalty is not None:

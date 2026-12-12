@@ -75,12 +75,18 @@ def exp_forward(vel, inverse=False, steps=8, interpolation='linear',
 
     """
     backend = utils.backend(vel)
-    vel = -vel if inverse else vel.clone()
+    # one pass: negate or copy and divide by 2**steps at once (a power of two
+    # divides exactly, so this equals the two-step version bit for bit)
+    vel = (-vel if inverse else vel) / (2**steps)
 
     # Precompute identity + aliases
     dim = vel.shape[-1]
     spatial = vel.shape[-1-dim:-1]
-    id = identity_grid(spatial, **backend)
+    # the Metal squaring needs no identity and a displacement is returned as is
+    metal_steps = (not jacobian
+                   and _metal_svf.can_square(vel, bound, interpolation))
+    id = (None if metal_steps and displacement
+          else identity_grid(spatial, **backend))
     jac = torch.eye(dim, **backend).expand([*vel.shape[:-1], dim, dim])
     opt = {'interpolation': interpolation, 'bound': bound}
 
@@ -89,10 +95,7 @@ def exp_forward(vel, inverse=False, steps=8, interpolation='linear',
     else:
         iadd = lambda x, y: x.add_(y)
 
-    vel /= (2**steps)
     # On mps, each squaring step is one fused Metal kernel (same operations)
-    metal_steps = (not jacobian
-                   and _metal_svf.can_square(vel, bound, interpolation))
     for i in range(steps if metal_steps else 0):
         vel = _metal_svf.square_step(vel)
     for i in range(0 if metal_steps else steps):

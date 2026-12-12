@@ -342,3 +342,32 @@ def test_error_is_float_level_relative_to_the_peak_even_with_one_huge_value():
     cpu = grid_push(input.double(), grid.double(), shape=shape, **PUSH)
     assert (metal.double() - cpu).abs().max() < 1e-7 * 1e4
 
+
+
+@pytest.mark.parametrize('batch_count', [1, 2])
+@pytest.mark.parametrize('channels', [1, 3, 6])
+def test_channels_last_input_is_read_without_a_copy(batch_count, channels):
+    """A channels-last field seen channels first (the layout of the registration's
+    gradients) gives the same bits as its contiguous copy, and the kernel reads
+    it in place."""
+    inshape = (7, 6, 5)
+    generator = torch.Generator().manual_seed(4)
+    last = torch.randn(batch_count, *inshape, channels, generator=generator).to('mps')
+    view = last.movedim(-1, 1)
+    assert _metal_push._input_layout(view) is not None
+    grid = random_grid(inshape, inshape, 1).to('mps')
+    from_view = grid_push(view, grid, shape=inshape, **PUSH)
+    from_copy = grid_push(view.contiguous(), grid, shape=inshape, **PUSH)
+    assert torch.equal(from_view, from_copy)
+
+
+@pytest.mark.parametrize('shape', [(1, 6, 5), (7, 1, 5), (7, 6, 1)])
+def test_view_with_a_spatial_axis_of_size_one_falls_back_to_a_copy(shape):
+    generator = torch.Generator().manual_seed(5)
+    last = torch.randn(1, *shape, 3, generator=generator).to('mps')
+    view = last.movedim(-1, 1)
+    assert _metal_push._input_layout(view) is None
+    grid = random_grid(shape, tuple(max(s, 2) for s in shape), 1).to('mps')
+    out_shape = tuple(max(s, 2) for s in shape)
+    assert torch.equal(grid_push(view, grid, shape=out_shape, **PUSH),
+                       grid_push(view.contiguous(), grid, shape=out_shape, **PUSH))
