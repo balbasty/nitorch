@@ -1107,7 +1107,13 @@ class _GridFMG(_FMG):
                     s = tuple(s)
                 return s
 
+            # With the default matvec, H x is added inside the stencil
+            # kernel on mps: one pass instead of three.
+            fusable = stencil is not None and self.matvec is sym_matvec
+
             def forward(x):
+                if fusable and _metal_stencil.can_use_fused(stencil, h, x, factor):
+                    return _metal_stencil.apply_plus_symmatvec(stencil, h, x, factor)
                 return regulariser(x).add_(self.matvec(h, x))
 
             def precond(x, s=Ellipsis):
