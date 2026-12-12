@@ -101,3 +101,26 @@ def test_other_cases_keep_torch_path(case, count_metal):
                                          dtype=torch.float32, device='cpu')
         st(torch.randn(6, 5, 4, 3))
     assert count_metal == []
+
+
+@pytest.mark.parametrize('ny, rows', [
+    (1, 1), (7, 7), (19, 19), (24, 24), (33, 33), (36, 18), (37, 37), (66, 33),
+    (70, 14), (73, 73), (132, 33), (264, 33), (34, 17),
+])
+def test_block_rows(ny, rows):
+    assert _metal_stencil.block_rows(ny) == rows
+
+
+@pytest.mark.parametrize('lead', [(5, 24, 6), (3, 36, 5), (2, 4, 48, 7), (2, 70, 3)])
+def test_y_blocks_in_the_thread_order(lead):
+    """The stencil alone and with the Hessian term, on grids whose y size
+    gives blocks of rows (and a z size that is no multiple of the run)."""
+    from nitorch.core.linalg import sym_matvec
+    st = stencil(PENALTY_SETS[0], [1.0, 1.5, 2.5])
+    x = torch.randn(*lead, 3, device='mps')
+    h = torch.rand(*lead, 6, device='mps') * 0.2 - 0.1
+    h[..., :3] += 1.0
+    expected = torch_path(st, x)
+    assert relative_difference(st, x, _metal_stencil.apply(st, x), expected) < RELATIVE_TOLERANCE
+    fused = _metal_stencil.apply_plus_symmatvec(st, h, x, 1.5)
+    assert relative_difference(st, x, fused, expected * 1.5 + sym_matvec(h, x)) < RELATIVE_TOLERANCE

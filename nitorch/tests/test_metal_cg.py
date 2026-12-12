@@ -400,3 +400,19 @@ def test_every_cg_of_a_solve_is_fused(count_fused, monkeypatch):
     make_fmg(h, torch.randn(*shape, 3, device='mps')).solve()
     assert len(count_fused) > 0
     assert cg_calls == []
+
+
+@pytest.mark.parametrize('shape', [(5, 24, 6), (3, 36, 5), (2, 70, 3)])
+def test_start_kernel_with_y_blocks(shape):
+    """Grids whose y size gives blocks of rows in the thread order."""
+    torch.manual_seed(1)
+    h = random_hessian(shape)
+    h_smo = random_hessian(shape)
+    b = torch.randn(*shape, 3, device='mps')
+    x = torch.randn(*shape, 3, device='mps')
+    stencil = make_stencil()
+    r, p, rz = _metal_cg.start(stencil, h, h_smo, 1.5, b, x)
+    r_expected = b - (stencil(x) * 1.5 + sym_matvec(h, x))
+    z_expected = sym_solve(h_smo, r_expected, fallback=True)
+    assert relative_difference(r, r_expected) < KERNEL_TOLERANCE
+    assert relative_difference(p, z_expected) < KERNEL_TOLERANCE

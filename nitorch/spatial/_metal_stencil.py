@@ -34,16 +34,24 @@ inline int wrap(int t, int n) {
 }
 
 // The thread index t of a launch covers RUN_LENGTH consecutive z voxels of
-// one row: t = (row * blocks_per_row + block), the row being (batch, ix, iy).
+// one row, the row being (batch, ix, iy). The order of the threads is: batch,
+// y block of `by` rows (by divides ny), x, row in the block, z block. A
+// block of rows is one slab of an x plane, so the x planes within the
+// stencil's reach are still cached when the next x needs them (whole x
+// planes first: the fused kernel was 13% slower on 176x264x264).
 // Voxels past the end of the row (iz >= nz) are skipped by the caller.
-inline void locate_run(int t, int nx, int ny, int nz, thread int& b,
+inline void locate_run(int t, int nx, int ny, int nz, int by, thread int& b,
                        thread int& ix, thread int& iy, thread int& iz0) {
     int blocks = (nz + RUN_LENGTH - 1) / RUN_LENGTH;
-    int row = t / blocks;
-    iz0 = (t % blocks) * RUN_LENGTH;
-    iy = row % ny;
-    ix = (row / ny) % nx;
-    b = row / (nx * ny);
+    int slab = by * blocks;            // threads of one (y block, x)
+    int per_batch = nx * ny * blocks;
+    b = t / per_batch;
+    int r = t % per_batch;
+    int yblock = r / (nx * slab);
+    int rem = r % (nx * slab);
+    ix = rem / slab;
+    iy = yblock * by + (rem / blocks) % by;
+    iz0 = (rem % blocks) * RUN_LENGTH;
 }
 
 // The stencil at the RUN_LENGTH voxels (ix, iy, iz0 + r) of the batch item
@@ -105,10 +113,11 @@ kernel void stencil3(device const float* x [[buffer(0)]],    // (batch, nx, ny, 
                      constant int& ny [[buffer(4)]],
                      constant int& nz [[buffer(5)]],
                      constant int& threads_used [[buffer(6)]],  // see run_thread_count
+                     constant int& by [[buffer(7)]],            // see block_rows
                      uint t [[thread_position_in_grid]]) {
     if ((int)t >= threads_used) return;
     int b, ix, iy, iz0;
-    locate_run((int)t, nx, ny, nz, b, ix, iy, iz0);
+    locate_run((int)t, nx, ny, nz, by, b, ix, iy, iz0);
     float y[3 * RUN_LENGTH];
     stencil_run(x + 3 * b * nx * ny * nz, w, nx, ny, nz, ix, iy, iz0, y);
     for (int r = 0; r < RUN_LENGTH; ++r) {
@@ -133,10 +142,11 @@ kernel void stencil_plus_symmatvec(
         constant int& ny [[buffer(6)]],
         constant int& nz [[buffer(7)]],
         constant int& threads_used [[buffer(8)]],  // see run_thread_count
+        constant int& by [[buffer(9)]],            // see block_rows
         uint t [[thread_position_in_grid]]) {
     if ((int)t >= threads_used) return;
     int b, ix, iy, iz0;
-    locate_run((int)t, nx, ny, nz, b, ix, iy, iz0);
+    locate_run((int)t, nx, ny, nz, by, b, ix, iy, iz0);
     float y[3 * RUN_LENGTH];
     stencil_run(x + 3 * b * nx * ny * nz, w, nx, ny, nz, ix, iy, iz0, y);
     for (int r = 0; r < RUN_LENGTH; ++r) {
@@ -202,6 +212,14 @@ def _packed_weights(stencil) -> torch.Tensor:
     return weights
 
 
+def block_rows(ny: int) -> int:
+    """Rows per y block of the thread order (see `locate_run`): the largest
+    divisor of ny up to 33 when that is at least 12 (264, 132 and 66 give 33),
+    else ny (whole x planes, no blocking)."""
+    best = max(rows for rows in range(1, min(ny, 33) + 1) if ny % rows == 0)
+    return best if best >= 12 else ny
+
+
 def run_thread_count(count: int, nz: int) -> int:
     """Threads needed for `count` voxels of grids with z size nz: one per
     run of RUN_LENGTH consecutive z voxels (the last run of a row may be
@@ -220,7 +238,8 @@ def apply(stencil, x: torch.Tensor) -> torch.Tensor:
     # sizes go in as Python ints: a tensor built from Python numbers on mps
     # would make the host wait for all queued GPU work
     _get_library().stencil3(field, _packed_weights(stencil), out,
-                            nx, ny, nz, threads_used, threads=threads_used)
+                            nx, ny, nz, threads_used, block_rows(ny),
+                            threads=threads_used)
     return out.reshape(x.shape)
 
 
@@ -255,5 +274,5 @@ def apply_plus_symmatvec(stencil, hessian: torch.Tensor, x: torch.Tensor,
     threads_used = run_thread_count(count, nz)
     _get_library().stencil_plus_symmatvec(
         field, _packed_weights(stencil), matrix, out, float(factor),
-        nx, ny, nz, threads_used, threads=threads_used)
+        nx, ny, nz, threads_used, block_rows(ny), threads=threads_used)
     return out.reshape(x.shape)

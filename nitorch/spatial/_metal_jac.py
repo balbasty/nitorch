@@ -19,6 +19,7 @@ import math
 
 import torch
 
+from . import _metal_stencil
 from ._grid import grid_jacobian
 
 # Most channels K the kernel keeps in registers per voxel.
@@ -61,11 +62,23 @@ kernel void jac_products(
         constant int& ny [[buffer(11)]],
         constant int& nz [[buffer(12)]],
         constant int& count [[buffer(13)]],      // batch * nx * ny * nz
-        uint i [[thread_position_in_grid]]) {
-    if ((int)i >= count) return;
+        constant int& by [[buffer(14)]],         // rows per y block, divides ny
+        uint tid [[thread_position_in_grid]]) {
+    if ((int)tid >= count) return;
     ulong voxels = (ulong)nx * ny * nz;
-    ulong b = (ulong)i / voxels;
-    ulong v = (ulong)i % voxels;
+    ulong b = (ulong)tid / voxels;
+    // Thread order: y block, x, row of the block, z. A block is one slab of
+    // an x plane, so the planes x +- 1 that the central differences read
+    // are still cached when the next x needs them.
+    int r = (int)((ulong)tid % voxels);
+    int slab = by * nz;
+    int yblock = r / (nx * slab);
+    int rem = r % (nx * slab);
+    int ix = rem / slab;
+    int iy = yblock * by + (rem / nz) % by;
+    int iz = rem % nz;
+    ulong v = ((ulong)ix * ny + iy) * nz + iz;
+    ulong i = b * voxels + v;
 
     float J[3][MAX_K];
     if (jac_mode == 0) {
@@ -74,9 +87,6 @@ kernel void jac_products(
             for (int d = 0; d < 3; ++d) J[d][k] = jv[d];
         }
     } else {
-        int ix = (int)(v / ((ulong)ny * nz));
-        int iy = (int)((v / nz) % ny);
-        int iz = (int)(v % nz);
         for (int d = 0; d < 3; ++d) {
             int px = d == 0 ? wrap(ix + 1, nx) : ix;
             int py = d == 1 ? wrap(iy + 1, ny) : iy;
@@ -280,5 +290,5 @@ def apply(jac, grad, hess, dim: int):
     _get_library().jac_products(
         jac_buffer, grad_buffer, hess_buffer, out_g, out_h,
         channels, hess_count, jac_mode, int(has_grad), int(has_hess),
-        nx, ny, nz, count, threads=count)
+        nx, ny, nz, count, _metal_stencil.block_rows(ny), threads=count)
     return (out_g if has_grad else None, out_h if has_hess else None)
