@@ -46,7 +46,7 @@ from nitorch.core import utils, py, optim as optimizers
 from nitorch.core.linalg import sym_matvec, sym_solve
 # CG and relaxation preconditioners need positive-definite 3x3 blocks.
 from nitorch.core._linalg_sym import sym_solve_pd
-from . import _metal_pull, _metal_restrict, _metal_stencil
+from . import _metal_cg, _metal_pull, _metal_restrict, _metal_stencil
 from ._grid import grid_pull, grid_push
 from ._regularisers import (absolute, membrane, bending,
                             absolute_grid, membrane_grid, bending_grid,
@@ -1160,7 +1160,18 @@ class _GridFMG(_FMG):
                 prm['scheme'] = (3 if self.bending else 'checkerboard')
                 prm['dim'] = self.dim
 
+            # cg with the fused kernels of _metal_cg: only for the plain
+            # periodic problem with the default forward and preconditioner
+            # and without early stopping (cg then runs max_iter steps)
+            fused_cg = (fusable and self.matsolve is sym_solve_pd
+                        and self.optim == 'cg' and not self.tolerance
+                        and not prm['verbose'])
+
             def solve(b, x0=None):
+                if fused_cg and _metal_cg.can_use(stencil, h, h_smo, factor,
+                                                  b, x0, self.nb_iter):
+                    return _metal_cg.cg_fused(stencil, h, h_smo, factor, b,
+                                              x0, self.nb_iter)
                 return optim(forward, b, x=x0, precond=precond, **prm)
 
             return solve, forward

@@ -10,6 +10,7 @@ import pytest
 import torch
 from nitorch.core import optim
 from nitorch.core.optim import cg, get_gain
+from nitorch.spatial import _metal_cg
 
 
 MPS = pytest.mark.skipif(not torch.backends.mps.is_available(),
@@ -273,6 +274,8 @@ def test_mps_solve_grid_fmg_matches_reference(monkeypatch):
         return cg_reference(*args, **kwargs)
 
     monkeypatch.setattr(optim, 'cg', cg_old)
+    # the fused cg of _metal_cg would bypass optim.cg
+    monkeypatch.setattr(_metal_cg, 'ENABLED', False)
     old = solve_grid_fmg(hessian, gradient, absolute=1e-4, membrane=1e-3,
                          optim='cg', nb_cycles=2, nb_iter=2)
     assert old is not None
