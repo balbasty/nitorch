@@ -308,3 +308,37 @@ def test_each_batch_item_has_its_own_scale(batch_grid):
     cpu = grid_push(input.double(), grid.double(), shape=shape, **PUSH)
     for item in range(2):
         check_close(metal[item], cpu[item], input[item])
+
+
+@pytest.mark.parametrize('bad', [float('nan'), float('inf'), float('-inf')])
+@pytest.mark.parametrize('coordinate', [0, 1, 2])
+def test_a_grid_point_with_a_non_finite_coordinate_makes_its_batch_item_nan(bad, coordinate):
+    """A diverged grid must not be dropped silently: the channels of the batch
+    item with the bad point are NaN, the other batch item stays right (the
+    grid_push of the other item is the reference)."""
+    input, grid, shape = overlapping_case(2, 2, shape=(7, 8, 9))
+    grid[0, 3, 4, 5, coordinate] = bad
+    metal = _metal_push.push_linear_zero(input.to('mps'), grid.to('mps'), shape).cpu()
+    assert torch.isnan(metal[0]).all()
+    cpu = grid_push(input[1:].double(), grid[1:].double(), shape=shape, **PUSH)
+    check_close(metal[1:], cpu, input[1:])
+
+
+def test_a_nan_grid_point_with_a_shared_grid_makes_every_item_nan():
+    input, grid, shape = overlapping_case(1, 2, shape=(7, 8, 9))
+    input = input.expand(2, -1, -1, -1, -1).contiguous()
+    grid[0, 0, 0, 0, 1] = float('nan')
+    metal = _metal_push.push_linear_zero(input.to('mps'), grid.to('mps'), shape).cpu()
+    assert torch.isnan(metal).all()
+
+
+def test_error_is_float_level_relative_to_the_peak_even_with_one_huge_value():
+    """The documented accuracy: the largest error is about 2^-28 of the
+    channel's peak, however small the other values are."""
+    input, grid, shape = overlapping_case(1, 1, shape=(12, 12, 12))
+    input[:] = 1e-2
+    input[0, 0, 5, 5, 5] = 1e4
+    metal = _metal_push.push_linear_zero(input.to('mps'), grid.to('mps'), shape).cpu()
+    cpu = grid_push(input.double(), grid.double(), shape=shape, **PUSH)
+    assert (metal.double() - cpu).abs().max() < 1e-7 * 1e4
+

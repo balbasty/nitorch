@@ -13,6 +13,18 @@ so two calls with the same input give the same bits. The other one adds floats
 with atomics, which is a little faster, but the order of the additions changes
 from call to call, so the last bits of the result change from call to call.
 Set DETERMINISTIC to False to use the float one.
+
+Accuracy of the deterministic kernel: every contribution is rounded to a step
+of about 2^-28 times the largest absolute value of its channel, so the error
+of an output voxel is at most about that step times the square root of the
+number of contributions. Relative to the channel's peak this is as good as
+float32. A voxel that is more than about 1e5 times smaller than the peak of
+its channel can be off by more than float32 rounding (for example 0.2% for
+a channel with one value of 1e4 and all others 1e-2); the float kernel does
+not have this limit.
+
+A channel is NaN in the whole output if it holds a value that is not finite,
+or if a grid point of its batch item has a coordinate that is not finite.
 """
 import math
 
@@ -101,10 +113,12 @@ kernel void push_linear_zero(device const float* inp [[buffer(0)]],
 // by the total. lo starts at 2^31 so that a running sum near zero, positive
 // or negative, stays inside one 32-bit word and the second atomic is rare.
 // push_finalize takes the 2^31 off and scales back to float. A channel whose
-// peak is not finite is written as NaN.
+// peak is not finite, or whose batch item has a grid point with a
+// non-finite coordinate, is written as NaN.
 //   lo, hi (batch, channel, out_x, out_y, out_z), contiguous, int32,
 //          lo filled with -2^31 (the bits of 2^31), hi zeroed
 //   peak   (input batch or 1) * channels, float32
+//   bad    batch * channels, int32, zeroed; set to 1 by a non-finite grid point
 int fixed_shift(float peak) {
     int e;
     frexp(peak, e);
@@ -124,11 +138,23 @@ kernel void push_linear_zero_fixed(device const float* inp [[buffer(0)]],
                                    constant int& out_x [[buffer(10)]],
                                    constant int& out_y [[buffer(11)]],
                                    constant int& out_z [[buffer(12)]],
+                                   device uint* bad [[buffer(13)]],
                                    uint i [[thread_position_in_grid]]) {
     int b = (int)i / npoints;
     int p = (int)i % npoints;
     int in_b = input_batched ? b : 0;
     int grid_b = grid_batched ? b : 0;
+
+    // A grid point with a non-finite coordinate marks the channels of its
+    // batch item; push_finalize makes them NaN. Every thread that finds one
+    // stores the same value, so the race is harmless.
+    device const float* point = grid + 3 * (grid_b * npoints + p);
+    if (!isfinite(point[0]) || !isfinite(point[1]) || !isfinite(point[2])) {
+        for (int c = 0; c < channels; ++c) {
+            bad[b * channels + c] = 1u;
+        }
+        return;
+    }
 
     float scale[8];
     for (int c = 0; c < channels; ++c) {
@@ -190,11 +216,12 @@ kernel void push_finalize(device const uint* lo [[buffer(0)]],
                           constant int& channels [[buffer(4)]],
                           constant int& input_batched [[buffer(5)]],
                           constant int& out_size [[buffer(6)]],
+                          device const uint* bad [[buffer(7)]],
                           uint i [[thread_position_in_grid]]) {
     int batch_channel = (int)i / out_size;
     int peak_index = input_batched ? batch_channel : batch_channel % channels;
     float channel_peak = peak[peak_index];
-    if (!isfinite(channel_peak)) {
+    if (!isfinite(channel_peak) || bad[batch_channel] != 0u) {
         out[i] = NAN;
         return;
     }
@@ -293,15 +320,16 @@ def push_linear_zero(input: torch.Tensor, grid: torch.Tensor, shape) -> torch.Te
     low_words = torch.full((batch_count, channels, out_x, out_y, out_z), -(2 ** 31),
                            dtype=torch.int32, device='mps')
     high_words = torch.zeros_like(low_words)
+    bad = torch.zeros(batch_count * channels, dtype=torch.int32, device='mps')
     out_size = out_x * out_y * out_z
     library.push_linear_zero_fixed(input, grid, low_words, high_words, peak,
                                    npoints, channels, batch_count,
                                    int(input.shape[0] > 1), int(grid.shape[0] > 1),
-                                   out_x, out_y, out_z,
+                                   out_x, out_y, out_z, bad,
                                    threads=batch_count * npoints)
     out = torch.empty((batch_count, channels, out_x, out_y, out_z),
                       dtype=torch.float32, device='mps')
     library.push_finalize(low_words, high_words, peak, out, channels,
-                          int(input.shape[0] > 1), out_size,
+                          int(input.shape[0] > 1), out_size, bad,
                           threads=batch_count * channels * out_size)
     return out
