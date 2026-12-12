@@ -70,6 +70,7 @@ kernel void cg_start(
         constant int& ny [[buffer(10)]],
         constant int& nz [[buffer(11)]],
         constant int& threads_used [[buffer(12)]],  // see run_thread_count
+        constant int& by [[buffer(13)]],            // see block_rows
         uint t_grid [[thread_position_in_grid]],
         uint t [[thread_position_in_threadgroup]],
         uint group [[threadgroup_position_in_grid]]) {
@@ -77,7 +78,7 @@ kernel void cg_start(
     float product = 0.0f;
     if ((int)t_grid < threads_used) {
         int bi, ix, iy, iz0;
-        locate_run((int)t_grid, nx, ny, nz, bi, ix, iy, iz0);
+        locate_run((int)t_grid, nx, ny, nz, by, bi, ix, iy, iz0);
         int voxels = nx * ny * nz;
         float y[3 * RUN_LENGTH];
         stencil_run(x + 3 * bi * voxels, w, nx, ny, nz, ix, iy, iz0, y);
@@ -219,6 +220,7 @@ def start(stencil, hessian: torch.Tensor, precond_blocks: torch.Tensor,
     _get_library().cg_start(
         field, _metal_stencil._packed_weights(stencil), forward_matrix, blocks,
         rhs, r, p, partial, float(factor), nx, ny, nz, threads_used,
+        _metal_stencil.block_rows(ny),
         threads=threads, group_size=GROUP_SIZE)
     return r.reshape(b.shape), p.reshape(b.shape), _total(partial)
 

@@ -17,7 +17,9 @@ has_mps = (getattr(torch.backends, 'mps', None) is not None
            and torch.backends.mps.is_available())
 pytestmark = pytest.mark.skipif(not has_mps, reason='needs mps')
 
-SHAPES = [(5, 6, 7), (16, 19, 16), (31, 37, 31)]
+# the y sizes 24 and 36 give blocks of rows in the thread order of the
+# fused Jacobian (`_metal_stencil.block_rows`)
+SHAPES = [(5, 6, 7), (16, 19, 16), (31, 37, 31), (5, 24, 6), (3, 36, 5)]
 # float32 sums in another order: relative to the largest expected value
 RELATIVE_TOLERANCE = 1e-5
 # (K, number of Hessian components): scaled identity, diagonal, full

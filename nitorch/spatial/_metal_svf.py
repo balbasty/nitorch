@@ -35,14 +35,27 @@ kernel void svf_backward_step(device const float* vel [[buffer(0)]],    // (batc
                               constant int& nz [[buffer(8)]],
                               constant int& count [[buffer(9)]],   // batch * nx * ny * nz
                               constant int& has_hess [[buffer(10)]],
-                              uint i [[thread_position_in_grid]]) {
-    if ((int)i >= count) return;
+                              constant int& by [[buffer(11)]],     // rows per y block
+                              uint tid [[thread_position_in_grid]]) {
+    // Thread order: y block, then x, then the rows of the block, then z. A
+    // block is by * nz voxels of one x plane, so the planes x + floor(vx) and
+    // x +- 1 that this block reads are still in the cache when the next x
+    // needs them; with whole x planes first they were not (about 1.6 times
+    // slower). Threads of padded rows (y >= ny) do nothing.
     int n[3] = {nx, ny, nz};
     int voxels = nx * ny * nz;
-    int b = (int)i / voxels;
-    int r = (int)i % voxels;
-    int p[3] = {r / (ny * nz), (r / nz) % ny, r % nz};
+    int blocks = (ny + by - 1) / by;
+    int padded = nx * blocks * by * nz;
+    if ((int)tid >= count / voxels * padded) return;
+    int b = (int)tid / padded;
+    int r = (int)tid % padded;
+    int slab = by * nz;
+    int yblock = r / (nx * slab);
+    int rem = r % (nx * slab);
+    int p[3] = {rem / slab, yblock * by + (rem / nz) % by, rem % nz};
+    if (p[1] >= ny) return;
     int base = b * voxels;
+    int i = base + (p[0] * ny + p[1]) * nz + p[2];
 
     // Jacobian of Id + v by central differences: jac[c][d] = d v_c / d x_d + delta
     float jac[3][3];
@@ -311,6 +324,18 @@ def backward_setup(vel, grad, scale):
     return vel_out, grad_out
 
 
+def y_block_rows(ny: int) -> int:
+    """Rows of the y block of `svf_backward_step`: the largest divisor of ny
+    up to 33 when that is at least 12 (264, 132 and 66 give 33), the whole y
+    axis when ny <= 33, else 32 (the last block then has padded rows). The
+    cache reuse is best from about 24 rows up (12.4 ms at 24, 12.3 at 33 and
+    66 on a 176x264x264 grid; 19.8 ms with whole x planes)."""
+    if ny <= 33:
+        return ny
+    best = max(rows for rows in range(1, 34) if ny % rows == 0)
+    return best if best >= 12 else 32
+
+
 def backward_step(vel, grad, hess):
     """One squaring step: returns new (vel, grad, hess) tensors of the input
     shapes (hess may be None); the inputs are not modified."""
@@ -328,7 +353,10 @@ def backward_step(vel, grad, hess):
         hess_out = torch.empty_like(hess_in)
     # sizes go in as Python ints: a tensor built from Python numbers on mps
     # would make the host wait for all queued GPU work
+    rows = y_block_rows(ny)
+    threads = count // (nx * ny * nz) * nx * math.ceil(ny / rows) * rows * nz
     _get_library().svf_backward_step(vel, grad, hess_in, vel_out, grad_out,
                                      hess_out, nx, ny, nz, count,
-                                     int(hess is not None), threads=count)
+                                     int(hess is not None), rows,
+                                     threads=threads)
     return vel_out, grad_out, (None if hess is None else hess_out)

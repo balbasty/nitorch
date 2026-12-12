@@ -122,3 +122,28 @@ def test_other_cases_keep_torch_path(case, count_metal):
         assert not _metal_svf.can_use(vel, torch.randn_like(vel), None,
                                       'dft', 'linear')
     assert count_metal == []
+
+
+@pytest.mark.parametrize('ny, rows', [
+    (1, 1), (7, 7), (33, 33), (34, 17), (37, 32), (66, 33), (70, 14),
+    (132, 33), (264, 33), (73, 32),
+])
+def test_y_block_rows(ny, rows):
+    assert _metal_svf.y_block_rows(ny) == rows
+
+
+@pytest.mark.parametrize('lead', [
+    (4, 33, 3), (3, 34, 3), (3, 37, 3), (2, 4, 70, 3), (5, 66, 2),
+])
+def test_y_blocks_with_and_without_padded_rows(lead, count_metal):
+    """Rows per block that divide ny, and padded rows when none does."""
+    vel = smooth_velocity(lead, 2.0)
+    g = torch.Generator().manual_seed(3)
+    grad = torch.randn(*lead, 3, generator=g).to('mps')
+    hess = torch.rand(*lead, 6, generator=g).to('mps')
+    hess[..., :3] += 1
+    expected = torch_path(vel, grad, hess, steps=3)
+    actual = _svf.exp_backward(vel, grad, hess, steps=3)
+    assert len(count_metal) == 3
+    for a, e in zip(actual, expected):
+        assert relative_difference(a, e) < RELATIVE_TOLERANCE
