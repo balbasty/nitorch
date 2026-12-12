@@ -13,6 +13,7 @@ from nitorch._C.grid import (
 from ._affine import affine_resize, affine_lmdiv, _resize_shape_single
 from ._finite_differences import diff
 from . import _metal_grid
+from . import _metal_pull_cubic
 from . import _metal_affine
 from . import _metal_push
 
@@ -215,6 +216,8 @@ def grid_pull(input, grid, interpolation='linear', bound='zero',
                                     bound=bound, dim=dim)
         if _metal_grid.can_use(input, grid, interpolation, bound, extrapolate):
             out = _metal_grid.pull(input, grid, bound, extrapolate)
+        elif _metal_pull_cubic.can_use(input, grid, interpolation, bound, extrapolate):
+            out = _metal_pull_cubic.pull_cubic_dft(input, grid)
         else:
             out = GridPull.apply(input, grid, interpolation, bound, extrapolate)
 
