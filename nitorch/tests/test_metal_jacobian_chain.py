@@ -136,3 +136,25 @@ def test_not_used_where_it_would_differ_and_the_torch_code_runs_there():
     matrix, jac, vector = (t.detach().cpu().double() for t in (matrix, jac, vector))
     out = regutils.jacobian_chain(matrix, jac, vector)
     assert relative_difference(out, reference(matrix, jac, vector)) < 1e-12
+
+
+def test_the_kernel_is_used_when_the_vector_has_a_leading_axis_of_size_one(monkeypatch):
+    # the registration passes the gradient as (1, X, Y, Z, 3) and the
+    # Jacobian as (X, Y, Z, 3, 3); the kernel did not run for that layout
+    matrix, jac, vector = random_inputs((5, 6, 7))
+    vector = vector[None]
+    calls = []
+    real = _metal_affine.jacobian_chain_metal
+
+    def counting(*args):
+        calls.append(1)
+        return real(*args)
+
+    monkeypatch.setattr(_metal_affine, 'jacobian_chain_metal', counting)
+    out = regutils.jacobian_chain(matrix, jac, vector)
+    assert len(calls) == 1
+    assert out.shape == vector.shape
+    expected = torch_version(matrix, jac, vector)
+    assert expected.shape == out.shape
+    assert relative_difference(out, expected) < RELATIVE_TOLERANCE
+

@@ -430,6 +430,13 @@ def jacobian_chain(matrix, jac, vector):
     tensor. On mps (3D, float32) one kernel does it without the
     (..., D, D) intermediate.
     """
+    # the gradient may carry leading axes of size 1 that `jac` lacks
+    extra = vector.dim() - (jac.dim() - 1)
+    if extra > 0 and all(size == 1 for size in vector.shape[:extra]):
+        flat = vector.reshape(vector.shape[extra:])
+        if _metal_affine.can_use_jacobian_chain(matrix, jac, flat):
+            out = _metal_affine.jacobian_chain_metal(matrix, jac, flat)
+            return out.reshape(vector.shape)
     if _metal_affine.can_use_jacobian_chain(matrix, jac, vector):
         return _metal_affine.jacobian_chain_metal(matrix, jac, vector)
     return linalg.matvec(torch.matmul(matrix, jac).transpose(-1, -2), vector)
