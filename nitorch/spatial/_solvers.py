@@ -348,6 +348,8 @@ def restrict(x, shape=None, bound='dct2', order=1, dim=None, grid=None):
     dim = dim or (x.dim() - 1)
     out_spatial = x.shape[-dim-1:-1]
     in_spatial = shape or [math.ceil(s/2) for s in out_spatial]
+    if grid is None and order == 1:
+        return _restrict_separable(x, in_spatial, bound, dim)
     if grid is None:
         backend = utils.backend(x)
         shifts = [0.5 * (inshp / outshp - 1)
@@ -363,6 +365,46 @@ def restrict(x, shape=None, bound='dct2', order=1, dim=None, grid=None):
     # normalize by change or resolution
     x = x.mul_(py.prod(in_spatial)/py.prod(out_spatial))
     return x
+
+
+_RESTRICT_MATRIX_CACHE = {}
+
+
+def _restrict_separable(x, coarse_shape, bound, dim):
+    """Linear restriction on the regular grid, one 1D matrix product per axis.
+
+    A linear push on a meshgrid is the tensor product of 1D pushes (weights
+    and boundaries are per axis), and the normalisation factor is a product
+    of per-axis factors. On mps this replaces many small grid_push kernels.
+    x: (..., *spatial, K); returns (..., *coarse_shape, K).
+    """
+    bounds = py.ensure_list(bound, dim)
+    fine_shape = x.shape[-dim-1:-1]
+    for axis in range(dim):
+        matrix = _restrict_matrix(fine_shape[axis], coarse_shape[axis], bounds[axis],
+                                  x.dtype, x.device)
+        position = x.dim() - dim - 1 + axis
+        x = torch.tensordot(matrix, x, dims=([1], [position]))
+        x = torch.movedim(x, 0, position)
+    return x.contiguous()
+
+
+def _restrict_matrix(fine, coarse, bound, dtype, device):
+    """(coarse, fine) matrix of the 1D linear restriction, cached per key.
+
+    Built in float64 on the CPU from the impulse responses of the grid_push
+    restriction, normalisation included.
+    """
+    key = (fine, coarse, bound, dtype, torch.device(device))
+    if key not in _RESTRICT_MATRIX_CACHE:
+        if len(_RESTRICT_MATRIX_CACHE) >= _STENCIL_CACHE_SIZE:
+            _RESTRICT_MATRIX_CACHE.clear()
+        impulses = torch.eye(fine, dtype=torch.float64)[:, :, None]   # (fine batch, fine, 1 channel)
+        grid = make_grid([fine], [coarse], dtype=torch.float64)
+        responses = restrict(impulses, [coarse], bound=bound, dim=1, grid=grid)
+        matrix = responses[:, :, 0].T.contiguous()
+        _RESTRICT_MATRIX_CACHE[key] = matrix.to(dtype=dtype, device=device)
+    return _RESTRICT_MATRIX_CACHE[key]
 
 
 def make_grid(highshape=None, lowshape=None, **backend):
@@ -425,7 +467,7 @@ class _FMG:
         return prolong(x, shape, bound=self.bound, dim=self.dim, grid=grid)
 
     def restrict(self, x, grid, shape):
-        return restrict(x, shape, bound=self.bound, dim=self.dim, grid=grid)
+        return restrict(x, shape, bound=self.bound, dim=self.dim, grid=None)  # regular grid: separable path
 
     prolong_h = prolong
     prolong_g = prolong
@@ -863,13 +905,13 @@ class _GridFMG(_FMG):
     def restrict_g(self, x, grid, shape):
         shape0 = x.shape[-self.dim-1:-1]
         scale = [s0/s for s0, s in zip(shape0, shape)]
-        x = restrict(x, shape, bound=self.bound, dim=self.dim, grid=grid)
+        x = restrict(x, shape, bound=self.bound, dim=self.dim, grid=None)  # regular grid: separable path
         return self._scale_gradient_(x, scale)
 
     def restrict_h(self, x, grid, shape):
         shape0 = x.shape[-self.dim-1:-1]
         scale = [s0/s for s0, s in zip(shape0, shape)]
-        x = restrict(x, shape, bound=self.bound, dim=self.dim, grid=grid)
+        x = restrict(x, shape, bound=self.bound, dim=self.dim, grid=None)  # regular grid: separable path
         return self._scale_hessian_(x, scale)
 
     def _scale_gradient_(self, x, scale):
