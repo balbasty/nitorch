@@ -14,6 +14,7 @@ from ._affine import affine_resize, affine_lmdiv, _resize_shape_single
 from ._finite_differences import diff
 from . import _metal_grid
 from . import _metal_affine
+from . import _metal_push
 
 
 __all__ = ['grid_pull', 'grid_push', 'grid_count', 'grid_grad',
@@ -259,7 +260,16 @@ def grid_push(input, grid, shape=None, interpolation='linear', bound='zero',
     if shape is None:
         shape = tuple(input.shape[2:])
 
-    out = GridPush.apply(input, grid, shape, interpolation, bound, extrapolate)
+    is_linear = all(i in ('linear', 1, InterpolationType.linear)
+                    for i in make_list(interpolation))
+    is_zero = all(b in ('zero', 'zeros', BoundType.zero, BoundType.zeros)
+                 for b in make_list(bound))
+    if (is_linear and is_zero and extrapolate is True
+            and _metal_push.can_use(input, grid, shape)):
+        out = _metal_push.push_linear_zero(input, grid, shape)
+    else:
+        out = GridPush.apply(input, grid, shape, interpolation, bound,
+                             extrapolate)
     if prefilter:
         out = spline_coeff_nd(out, interpolation=interpolation, bound=bound,
                               dim=dim, inplace=True)
