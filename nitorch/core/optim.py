@@ -19,14 +19,38 @@ def _ssq(x):
     return _dot(x, x)
 
 
+# On mps, `torch.dot` of more than about 4 million numbers sometimes (roughly
+# 1 call in 50 at 8 million to 36 million numbers) returns a wrong value. It
+# was right in 3000 of 3000 calls up to 4,194,304 numbers. Longer vectors are
+# therefore summed in pieces of this size.
+MPS_DOT_CHUNK = 1 << 20
+
+
+def mps_dot(x, y):
+    """Return the sum of x*y over all elements as a 0-dim tensor, on mps.
+
+    As `torch.dot`, which is fast on mps, but a long vector is split into
+    pieces of `MPS_DOT_CHUNK` numbers, because `torch.dot` is sometimes wrong
+    for more than about 4 million numbers. The sum is not bit-identical to
+    the one `torch.dot` returns, but it is the same from call to call.
+    """
+    x = x.reshape(-1)
+    y = y.reshape(-1)
+    if x.numel() <= MPS_DOT_CHUNK:
+        return torch.dot(x, y)
+    pieces = [torch.dot(a, b) for a, b in
+              zip(x.split(MPS_DOT_CHUNK), y.split(MPS_DOT_CHUNK))]
+    return torch.stack(pieces).sum()
+
+
 def _inner(x, y):
     """Return the sum of x*y as a 0-dim tensor.
 
-    On mps, `torch.dot` is faster than the scripted `_dot`. Elsewhere `_dot`
+    On mps, `mps_dot` is faster than the scripted `_dot`. Elsewhere `_dot`
     is kept, so that the results do not change.
     """
     if x.device.type == 'mps':
-        return torch.dot(x.reshape(-1), y.reshape(-1))
+        return mps_dot(x, y)
     return _dot(x, y)
 
 
