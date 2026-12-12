@@ -53,6 +53,36 @@ kernel void affine_matvec_3d(device const float* mat [[buffer(0)]],
         out[3 * (int)p + r] = row[0] * v[0] + row[1] * v[1] + row[2] * v[2] + row[3];
     }
 }
+
+// One thread per point: out = J' (A' m), the chain of a per-point 3x3
+// Jacobian J and a fixed 3x3 matrix A applied to a 3-vector m, i.e.
+// out[j] = sum_c J[c, j] * v[c] with v[c] = sum_i mat[i, c] * m[i].
+//   mat   (3, 3), contiguous, float32
+//   jac   J[c, j] of point p is jac[p * point_stride + c * row_stride + j]
+//         (contiguous (point_count, 3, 3): strides 9 and 3; rows first,
+//         (3, point_count, 3): strides 3 and 3 * point_count)
+//   vec   (point_count, 3), contiguous, float32
+//   out   (point_count, 3), contiguous, float32
+kernel void jacobian_chain_3d(device const float* mat [[buffer(0)]],
+                              device const float* jac [[buffer(1)]],
+                              device const float* vec [[buffer(2)]],
+                              device float* out [[buffer(3)]],
+                              constant int& point_count [[buffer(4)]],
+                              constant int& point_stride [[buffer(5)]],
+                              constant int& row_stride [[buffer(6)]],
+                              uint p [[thread_position_in_grid]]) {
+    if ((int)p >= point_count) return;
+    device const float* m = vec + 3 * (long)p;
+    device const float* J = jac + (long)point_stride * (long)p;
+    float v[3];
+    for (int c = 0; c < 3; ++c) {
+        v[c] = mat[c] * m[0] + mat[3 + c] * m[1] + mat[6 + c] * m[2];
+    }
+    for (int j = 0; j < 3; ++j) {
+        out[3 * (long)p + j] = J[j] * v[0] + J[row_stride + j] * v[1]
+                             + J[2 * row_stride + j] * v[2];
+    }
+}
 '''
 
 # Set to False to switch the Metal path off (tests do this to compare
@@ -151,4 +181,60 @@ def affine_matvec_metal(affine: torch.Tensor, vector: torch.Tensor) -> torch.Ten
     out = torch.empty(vector.shape, dtype=torch.float32, device='mps')
     _get_library().affine_matvec_3d(matrix_rows, vector_flat, out, point_count,
                                     threads=point_count)
+    return out
+
+
+def can_use_jacobian_chain(matrix: torch.Tensor, jac: torch.Tensor,
+                           vector: torch.Tensor) -> bool:
+    """Return True when jacobian_chain_metal gives the same answer as
+    `linalg.matvec(torch.matmul(matrix, jac).transpose(-1, -2), vector)`.
+
+    matrix must be float32 on mps with shape (3, 3), jac float32 on mps with
+    shape (..., 3, 3) and vector float32 on mps with shape (..., 3), the
+    same leading axes. None of them may need a gradient while grad mode is on.
+    """
+    if not ENABLED:
+        return False
+    tensors = (matrix, jac, vector)
+    if any(t.device.type != 'mps' or t.dtype != torch.float32 for t in tensors):
+        return False
+    if tuple(matrix.shape) != (3, 3):
+        return False
+    if vector.dim() < 1 or vector.shape[-1] != 3:
+        return False
+    if tuple(jac.shape) != tuple(vector.shape) + (3,):
+        return False
+    if torch.is_grad_enabled() and any(t.requires_grad for t in tensors):
+        return False
+    return True
+
+
+def _jacobian_layout(jac: torch.Tensor, point_count: int):
+    """(tensor, point_stride, row_stride) to read the (..., 3, 3) Jacobian
+    without a copy when its memory is (..., 3, 3) or (3, ..., 3) (the second
+    is what `grid_jacobian` returns); otherwise a contiguous copy."""
+    if jac.storage_offset() == 0:
+        if jac.is_contiguous():
+            return jac, 9, 3
+        rows_first = jac.movedim(-2, 0)
+        if rows_first.is_contiguous():
+            return rows_first, 3, 3 * point_count
+    return jac.contiguous(), 9, 3
+
+
+def jacobian_chain_metal(matrix: torch.Tensor, jac: torch.Tensor,
+                         vector: torch.Tensor) -> torch.Tensor:
+    """out[..., j] = sum_c jac[..., c, j] * v[..., c], v = matrix' vector,
+    on mps (float32). Same as
+    `linalg.matvec(torch.matmul(matrix, jac).transpose(-1, -2), vector)`,
+    without the (..., 3, 3) intermediate. Inputs may be non-contiguous.
+    Returns float32 on mps with the shape of vector.
+    """
+    point_count = vector.numel() // 3
+    out = torch.empty(vector.shape, dtype=torch.float32, device='mps')
+    jac_buffer, point_stride, row_stride = _jacobian_layout(jac, point_count)
+    # Sizes go in as plain Python ints (see affine_grid_metal).
+    _get_library().jacobian_chain_3d(
+        matrix.contiguous(), jac_buffer, vector.contiguous(), out,
+        point_count, point_stride, row_stride, threads=point_count)
     return out
