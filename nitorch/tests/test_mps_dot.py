@@ -72,3 +72,59 @@ def test_inner_uses_the_safe_sum_on_mps():
              (optim._inner(x, y).item() for _ in range(300))
              if abs(value - reference) > ATOL]
     assert wrong == []
+
+
+def test_registration_penalty_never_sends_a_long_vector_to_torch_dot(monkeypatch):
+    # `_nonlin_penalty` of the registration used plain `torch.dot` on the
+    # whole velocity field, so the penalty was sometimes wrong on mps and the
+    # optimiser took different steps from run to run
+    from nitorch.tools.registration.pairwise_impl import PairwiseRegisterStep
+
+    class Model:
+        @staticmethod
+        def regulariser(vel):
+            return 2 * vel
+
+    class Step:
+        nonlin = Model()
+
+    real_dot = torch.dot
+    sizes = []
+
+    def checked_dot(x, y):
+        sizes.append(x.numel())
+        return real_dot(x, y)
+
+    monkeypatch.setattr(torch, 'dot', checked_dot)
+    monkeypatch.setattr(torch.Tensor, 'dot',
+                        lambda x, y: checked_dot(x, y))
+    n = 3 * optim.MPS_DOT_CHUNK + 5
+    vel = torch.randn(n)
+    reference = (vel.double() ** 2).sum().item()
+    value = PairwiseRegisterStep._nonlin_penalty(Step(), vel.to('mps'))
+    assert max(sizes) <= optim.MPS_DOT_CHUNK
+    assert value.item() == pytest.approx(reference, rel=1e-4)
+
+
+def test_line_search_slope_never_sends_a_long_vector_to_torch_dot(monkeypatch):
+    # the Wolfe line search took its slope with plain `torch.dot`, so a wrong
+    # value changed the step size and the next field from run to run on mps
+    from nitorch.tools.registration.optim import wolfe
+
+    real_dot = torch.dot
+    sizes = []
+
+    def checked_dot(x, y):
+        sizes.append(x.numel())
+        return real_dot(x, y)
+
+    monkeypatch.setattr(torch, 'dot', checked_dot)
+    monkeypatch.setattr(torch.Tensor, 'dot', lambda x, y: checked_dot(x, y))
+    n = 3 * optim.MPS_DOT_CHUNK + 5
+    x = torch.randn(n)
+    y = torch.randn(n)
+    reference = (x.double() * y.double()).sum().item()
+    value = wolfe._dot(x.to('mps'), y.to('mps').reshape(1, -1))
+    assert max(sizes) <= optim.MPS_DOT_CHUNK
+    assert value.item() == pytest.approx(reference, abs=ATOL)
+

@@ -6,6 +6,13 @@ bound='zero', extrapolate=True) up to float32 rounding. Each input point
 adds its value times 8 linear weights to the output voxels around its
 coordinate. Output voxels outside the output field of view are dropped,
 which is the zero boundary.
+
+Two kernels exist. The default one is deterministic: it adds fixed-point
+integers, and integer addition does not depend on the order of the additions,
+so two calls with the same input give the same bits. The other one adds floats
+with atomics, which is a little faster, but the order of the additions changes
+from call to call, so the last bits of the result change from call to call.
+Set DETERMINISTIC to False to use the float one.
 """
 import math
 
@@ -78,11 +85,132 @@ kernel void push_linear_zero(device const float* inp [[buffer(0)]],
         }
     }
 }
+
+// Deterministic version. Each (batch, channel) of the input has its own
+// fixed-point scale 2^shift, with shift = 29 - e where 2^e is the smallest
+// power of two above the channel's peak (its largest absolute value, from
+// the infinity norm). A contribution has |value * weight| <= peak, so it becomes
+// an integer q with |q| < 2^29. Every voxel keeps a 64-bit integer in two
+// 32-bit words (lo, hi), and a contribution is added like this:
+//   lo gets q with a 32-bit atomic add. If that add wraps around, one is
+//   carried into hi (a borrow subtracts one).
+//   hi gets the high word of q plus the carry, and is only touched when that
+//   is not zero.
+// The 64-bit total of all the q is the same in whatever order the additions
+// happen: integer addition is exact, and the number of wrap-arounds is fixed
+// by the total. lo starts at 2^31 so that a running sum near zero, positive
+// or negative, stays inside one 32-bit word and the second atomic is rare.
+// push_finalize takes the 2^31 off and scales back to float. A channel whose
+// peak is not finite is written as NaN.
+//   lo, hi (batch, channel, out_x, out_y, out_z), contiguous, int32,
+//          lo filled with -2^31 (the bits of 2^31), hi zeroed
+//   peak   (input batch or 1) * channels, float32
+int fixed_shift(float peak) {
+    int e;
+    frexp(peak, e);
+    return min(29 - e, 126);
+}
+
+kernel void push_linear_zero_fixed(device const float* inp [[buffer(0)]],
+                                   device const float* grid [[buffer(1)]],
+                                   device atomic_uint* lo [[buffer(2)]],
+                                   device atomic_uint* hi [[buffer(3)]],
+                                   device const float* peak [[buffer(4)]],
+                                   constant int& npoints [[buffer(5)]],
+                                   constant int& channels [[buffer(6)]],
+                                   constant int& batch_count [[buffer(7)]],
+                                   constant int& input_batched [[buffer(8)]],
+                                   constant int& grid_batched [[buffer(9)]],
+                                   constant int& out_x [[buffer(10)]],
+                                   constant int& out_y [[buffer(11)]],
+                                   constant int& out_z [[buffer(12)]],
+                                   uint i [[thread_position_in_grid]]) {
+    int b = (int)i / npoints;
+    int p = (int)i % npoints;
+    int in_b = input_batched ? b : 0;
+    int grid_b = grid_batched ? b : 0;
+
+    float scale[8];
+    for (int c = 0; c < channels; ++c) {
+        float channel_peak = peak[in_b * channels + c];
+        // A channel with a non-finite peak adds nothing; push_finalize makes
+        // it NaN.
+        scale[c] = isfinite(channel_peak) ? ldexp(1.0f, fixed_shift(channel_peak)) : 0.0f;
+    }
+
+    device const float* g = grid + 3 * (grid_b * npoints + p);
+    int first[3];
+    float frac[3];
+    for (int a = 0; a < 3; ++a) {
+        float f = floor(g[a]);
+        first[a] = (int)f;
+        frac[a] = g[a] - f;
+    }
+
+    int out_size = out_x * out_y * out_z;
+    for (int kx = 0; kx < 2; ++kx) {
+        int x = first[0] + kx;
+        if (x < 0 || x > out_x - 1) continue;
+        float wx = (kx == 0) ? 1.0f - frac[0] : frac[0];
+        for (int ky = 0; ky < 2; ++ky) {
+            int y = first[1] + ky;
+            if (y < 0 || y > out_y - 1) continue;
+            float wy = (ky == 0) ? 1.0f - frac[1] : frac[1];
+            for (int kz = 0; kz < 2; ++kz) {
+                int z = first[2] + kz;
+                if (z < 0 || z > out_z - 1) continue;
+                float wz = (kz == 0) ? 1.0f - frac[2] : frac[2];
+                float weight = wx * wy * wz;
+                int voxel = (x * out_y + y) * out_z + z;
+                for (int c = 0; c < channels; ++c) {
+                    float value = inp[(in_b * channels + c) * npoints + p];
+                    int q = (int)rint(value * weight * scale[c]);
+                    if (q == 0) continue;
+                    int index = (b * channels + c) * out_size + voxel;
+                    uint q_low = (uint)q;
+                    uint q_high = (q < 0) ? 0xFFFFFFFFu : 0u;
+                    uint before = atomic_fetch_add_explicit(lo + index, q_low, memory_order_relaxed);
+                    uint carry = (before + q_low < before) ? 1u : 0u;
+                    uint add_high = q_high + carry;
+                    if (add_high != 0u) {
+                        atomic_fetch_add_explicit(hi + index, add_high, memory_order_relaxed);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// One thread per output element: turns the (hi, lo) integer pair back into a
+// float.
+kernel void push_finalize(device const uint* lo [[buffer(0)]],
+                          device const uint* hi [[buffer(1)]],
+                          device const float* peak [[buffer(2)]],
+                          device float* out [[buffer(3)]],
+                          constant int& channels [[buffer(4)]],
+                          constant int& input_batched [[buffer(5)]],
+                          constant int& out_size [[buffer(6)]],
+                          uint i [[thread_position_in_grid]]) {
+    int batch_channel = (int)i / out_size;
+    int peak_index = input_batched ? batch_channel : batch_channel % channels;
+    float channel_peak = peak[peak_index];
+    if (!isfinite(channel_peak)) {
+        out[i] = NAN;
+        return;
+    }
+    ulong word = ((ulong)hi[i] << 32) | (ulong)lo[i];
+    long total = (long)word - 2147483648L;
+    out[i] = (float)total * ldexp(1.0f, -fixed_shift(channel_peak));
+}
 '''
 
 # Set to False to switch the Metal path off (tests do this to compare
 # against the GridPush.apply fallback).
 ENABLED = True
+
+# True: the fixed-point kernel, same bits in every call. False: the float
+# atomics kernel, a little faster but the last bits change from call to call.
+DETERMINISTIC = True
 
 # Compiled on the first call of push_linear_zero, then kept here.
 _library = None
@@ -144,11 +272,36 @@ def push_linear_zero(input: torch.Tensor, grid: torch.Tensor, shape) -> torch.Te
 
     # The sizes go in as plain Python ints: building a tensor from Python
     # numbers on mps would make the host wait for all queued GPU work.
-    # torch.zeros starts the output at zero; the kernel only adds to it.
-    out = torch.zeros((batch_count, channels, out_x, out_y, out_z),
+    library = _get_library()
+    if not DETERMINISTIC:
+        # torch.zeros starts the output at zero; the kernel only adds to it.
+        out = torch.zeros((batch_count, channels, out_x, out_y, out_z),
+                          dtype=torch.float32, device='mps')
+        library.push_linear_zero(input, grid, out, npoints, channels, batch_count,
+                                 int(input.shape[0] > 1), int(grid.shape[0] > 1),
+                                 out_x, out_y, out_z,
+                                 threads=batch_count * npoints)
+        return out
+
+    # Largest absolute value of each (input batch, channel), for the scale.
+    # The infinity norm keeps NaN and inf, which make the channel NaN.
+    peak = torch.linalg.vector_norm(input.reshape(input.shape[0] * channels, npoints),
+                                    ord=float('inf'), dim=1).contiguous()
+    # Two separate tensors: a view of one tensor would pass the whole buffer
+    # to the kernel without the offset.
+    # The low words start at 2^31 (the int32 bit pattern of -2^31).
+    low_words = torch.full((batch_count, channels, out_x, out_y, out_z), -(2 ** 31),
+                           dtype=torch.int32, device='mps')
+    high_words = torch.zeros_like(low_words)
+    out_size = out_x * out_y * out_z
+    library.push_linear_zero_fixed(input, grid, low_words, high_words, peak,
+                                   npoints, channels, batch_count,
+                                   int(input.shape[0] > 1), int(grid.shape[0] > 1),
+                                   out_x, out_y, out_z,
+                                   threads=batch_count * npoints)
+    out = torch.empty((batch_count, channels, out_x, out_y, out_z),
                       dtype=torch.float32, device='mps')
-    _get_library().push_linear_zero(input, grid, out, npoints, channels, batch_count,
-                                    int(input.shape[0] > 1), int(grid.shape[0] > 1),
-                                    out_x, out_y, out_z,
-                                    threads=batch_count * npoints)
+    library.push_finalize(low_words, high_words, peak, out, channels,
+                          int(input.shape[0] > 1), out_size,
+                          threads=batch_count * channels * out_size)
     return out
