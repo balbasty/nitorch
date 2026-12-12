@@ -6,7 +6,7 @@ These tests check it against the float64 CPU push, that the fast path is
 really taken, and that other options keep the general push."""
 import pytest
 import torch
-from nitorch.spatial import _grid, grid_push
+from nitorch.spatial import _grid, _metal_push, grid_push
 
 has_mps = (getattr(torch.backends, 'mps', None) is not None
            and torch.backends.mps.is_available())
@@ -43,6 +43,9 @@ def count_fast_path(monkeypatch):
         calls.append(1)
         return fast(*args)
     monkeypatch.setattr(_grid, '_push_linear_zero_grid_sample', spy)
+    # the Metal push (_metal_push) takes the 3D cases first; switch it off
+    # so these tests keep testing the grid_sample path
+    monkeypatch.setattr(_metal_push, 'ENABLED', False)
     return calls
 
 
