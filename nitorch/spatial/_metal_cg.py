@@ -21,6 +21,7 @@ import math
 
 import torch
 
+from nitorch.core.optim import mps_dot
 from nitorch.spatial import _metal_stencil
 
 GROUP_SIZE = 256      # threads per threadgroup; the reduction needs a power of 2
@@ -263,7 +264,7 @@ def cg_fused(stencil, hessian: torch.Tensor, precond_blocks: torch.Tensor,
     r, p, rz = start(stencil, hessian, precond_blocks, factor, b, solution)
     for n_iter in range(1, max_iter + 1):
         ap = _metal_stencil.apply_plus_symmatvec(stencil, hessian, p, factor)
-        p_ap = torch.dot(p.reshape(-1), ap.reshape(-1))
+        p_ap = mps_dot(p, ap)
         alpha = p_ap.clamp_min(MIN_DENOMINATOR).reciprocal_().mul_(rz)
         if n_iter == max_iter:
             # r, z, beta and p are never used again
