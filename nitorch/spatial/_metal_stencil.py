@@ -5,7 +5,7 @@ The stencil is a 3x3x3 block of 3x3 channel-mixing weights plus one 3x3
 weight per axis tap at distance 2, with periodic (dft) boundaries. The
 torch path needs a circular pad, a conv3d, six rolls, six 1x1x1 convs and
 layout copies (61x73x61: about 4.8 ms on mps); this kernel reads the
-channels-last field directly, one GPU thread per voxel.
+channels-last field directly, one GPU thread per run of 4 z voxels.
 """
 import math
 
@@ -19,105 +19,138 @@ import torch
 INNER_SIZE = 243
 WEIGHT_COUNT = 297
 
+# Consecutive z voxels one GPU thread computes (4 was fastest of 1, 2, 3, 4,
+# 6, 8 on a 176x264x264 grid; 3, 6 and 8 were slower than 2)
+RUN_LENGTH = 4
+
 METAL_SOURCE = '''
 using namespace metal;
+
+#define RUN_LENGTH @RUN_LENGTH@
 
 inline int wrap(int t, int n) {
     int r = t % n;
     return r < 0 ? r + n : r;
 }
 
-// The stencil at voxel (ix, iy, iz) of the batch item whose field starts at xb.
-inline float3 stencil_at(device const float* xb, device const float* w,
-                         int nx, int ny, int nz, int ix, int iy, int iz) {
-    float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f;
+// The thread index t of a launch covers RUN_LENGTH consecutive z voxels of
+// one row: t = (row * blocks_per_row + block), the row being (batch, ix, iy).
+// Voxels past the end of the row (iz >= nz) are skipped by the caller.
+inline void locate_run(int t, int nx, int ny, int nz, thread int& b,
+                       thread int& ix, thread int& iy, thread int& iz0) {
+    int blocks = (nz + RUN_LENGTH - 1) / RUN_LENGTH;
+    int row = t / blocks;
+    iz0 = (t % blocks) * RUN_LENGTH;
+    iy = row % ny;
+    ix = (row / ny) % nx;
+    b = row / (nx * ny);
+}
+
+// The stencil at the RUN_LENGTH voxels (ix, iy, iz0 + r) of the batch item
+// whose field starts at xb; y holds 3 values per voxel. Each loaded x value
+// of a row is used for all the voxels it reaches. Entries past the end of
+// the row are computed on wrapped data and must be ignored.
+inline void stencil_run(device const float* xb, constant float* w,
+                        int nx, int ny, int nz, int ix, int iy, int iz0,
+                        thread float* y) {
+    for (int i = 0; i < 3 * RUN_LENGTH; ++i) y[i] = 0.0f;
 
     for (int dx = 0; dx < 3; ++dx) {
         int jx = wrap(ix + dx - 1, nx);
         for (int dy = 0; dy < 3; ++dy) {
             int jy = wrap(iy + dy - 1, ny);
-            for (int dz = 0; dz < 3; ++dz) {
-                int jz = wrap(iz + dz - 1, nz);
-                device const float* xv = xb + 3 * ((jx * ny + jy) * nz + jz);
-                int k = dx * 9 + dy * 3 + dz;
-                for (int j = 0; j < 3; ++j) {
-                    float v = xv[j];
-                    y0 += w[(0 + j) * 27 + k] * v;
-                    y1 += w[(3 + j) * 27 + k] * v;
-                    y2 += w[(6 + j) * 27 + k] * v;
+            device const float* row = xb + 3 * ((jx * ny + jy) * nz);
+            // positions iz0 - 1 .. iz0 + RUN_LENGTH: the union of the 3 taps
+            for (int p = 0; p < RUN_LENGTH + 2; ++p) {
+                device const float* xv = row + 3 * wrap(iz0 + p - 1, nz);
+                float v0 = xv[0], v1 = xv[1], v2 = xv[2];
+                for (int r = 0; r < RUN_LENGTH; ++r) {
+                    int dz = p - r;
+                    if (dz < 0 || dz > 2) continue;
+                    int k = dx * 9 + dy * 3 + dz;
+                    for (int o = 0; o < 3; ++o) {
+                        y[3 * r + o] += w[(o * 3 + 0) * 27 + k] * v0
+                                      + w[(o * 3 + 1) * 27 + k] * v1
+                                      + w[(o * 3 + 2) * 27 + k] * v2;
+                    }
                 }
             }
         }
     }
 
-    for (int axis = 0; axis < 3; ++axis) {
-        for (int side = 0; side < 2; ++side) {
-            int shift = side == 0 ? -2 : 2;
-            int jx = axis == 0 ? wrap(ix + shift, nx) : ix;
-            int jy = axis == 1 ? wrap(iy + shift, ny) : iy;
-            int jz = axis == 2 ? wrap(iz + shift, nz) : iz;
-            device const float* xv = xb + 3 * ((jx * ny + jy) * nz + jz);
-            device const float* wt = w + 243 + (axis * 2 + side) * 9;
-            for (int j = 0; j < 3; ++j) {
-                float v = xv[j];
-                y0 += wt[0 + j] * v;
-                y1 += wt[3 + j] * v;
-                y2 += wt[6 + j] * v;
+    for (int r = 0; r < RUN_LENGTH; ++r) {
+        int iz = iz0 + r;
+        for (int axis = 0; axis < 3; ++axis) {
+            for (int side = 0; side < 2; ++side) {
+                int shift = side == 0 ? -2 : 2;
+                int jx = axis == 0 ? wrap(ix + shift, nx) : ix;
+                int jy = axis == 1 ? wrap(iy + shift, ny) : iy;
+                int jz = axis == 2 ? wrap(iz + shift, nz) : iz;
+                device const float* xv = xb + 3 * ((jx * ny + jy) * nz + jz);
+                constant float* wt = w + 243 + (axis * 2 + side) * 9;
+                float v0 = xv[0], v1 = xv[1], v2 = xv[2];
+                for (int o = 0; o < 3; ++o) {
+                    y[3 * r + o] += wt[3 * o] * v0 + wt[3 * o + 1] * v1
+                                  + wt[3 * o + 2] * v2;
+                }
             }
         }
     }
-    return float3(y0, y1, y2);
 }
 
 kernel void stencil3(device const float* x [[buffer(0)]],    // (batch, nx, ny, nz, 3)
-                     device const float* w [[buffer(1)]],    // 297 packed weights
+                     constant float* w [[buffer(1)]],        // 297 packed weights
                      device float* out [[buffer(2)]],        // (batch, nx, ny, nz, 3)
                      constant int& nx [[buffer(3)]],
                      constant int& ny [[buffer(4)]],
                      constant int& nz [[buffer(5)]],
-                     constant int& count [[buffer(6)]],      // batch * nx * ny * nz
-                     uint i [[thread_position_in_grid]]) {
-    if ((int)i >= count) return;
-    int voxels = nx * ny * nz;
-    int b = (int)i / voxels;
-    int r = (int)i % voxels;
-    int ix = r / (ny * nz);
-    int iy = (r / nz) % ny;
-    int iz = r % nz;
-    float3 y = stencil_at(x + 3 * b * voxels, w, nx, ny, nz, ix, iy, iz);
-    out[3 * i] = y.x;
-    out[3 * i + 1] = y.y;
-    out[3 * i + 2] = y.z;
+                     constant int& threads_used [[buffer(6)]],  // see run_thread_count
+                     uint t [[thread_position_in_grid]]) {
+    if ((int)t >= threads_used) return;
+    int b, ix, iy, iz0;
+    locate_run((int)t, nx, ny, nz, b, ix, iy, iz0);
+    float y[3 * RUN_LENGTH];
+    stencil_run(x + 3 * b * nx * ny * nz, w, nx, ny, nz, ix, iy, iz0, y);
+    for (int r = 0; r < RUN_LENGTH; ++r) {
+        int iz = iz0 + r;
+        if (iz >= nz) break;
+        int i = b * nx * ny * nz + (ix * ny + iy) * nz + iz;
+        out[3 * i] = y[3 * r];
+        out[3 * i + 1] = y[3 * r + 1];
+        out[3 * i + 2] = y[3 * r + 2];
+    }
 }
 
 // out = factor * stencil(x) + H x, with H stored per voxel as
 // [a00, a11, a22, a01, a02, a12] (the solver's layout).
 kernel void stencil_plus_symmatvec(
         device const float* x [[buffer(0)]],    // (batch, nx, ny, nz, 3)
-        device const float* w [[buffer(1)]],    // 297 packed weights
+        constant float* w [[buffer(1)]],        // 297 packed weights
         device const float* h [[buffer(2)]],    // (batch, nx, ny, nz, 6)
         device float* out [[buffer(3)]],        // (batch, nx, ny, nz, 3)
         constant float& factor [[buffer(4)]],
         constant int& nx [[buffer(5)]],
         constant int& ny [[buffer(6)]],
         constant int& nz [[buffer(7)]],
-        constant int& count [[buffer(8)]],      // batch * nx * ny * nz
-        uint i [[thread_position_in_grid]]) {
-    if ((int)i >= count) return;
-    int voxels = nx * ny * nz;
-    int b = (int)i / voxels;
-    int r = (int)i % voxels;
-    int ix = r / (ny * nz);
-    int iy = (r / nz) % ny;
-    int iz = r % nz;
-    float3 y = stencil_at(x + 3 * b * voxels, w, nx, ny, nz, ix, iy, iz);
-    device const float* hv = h + 6 * i;
-    float x0 = x[3 * i], x1 = x[3 * i + 1], x2 = x[3 * i + 2];
-    out[3 * i]     = factor * y.x + (hv[0] * x0 + hv[3] * x1 + hv[4] * x2);
-    out[3 * i + 1] = factor * y.y + (hv[3] * x0 + hv[1] * x1 + hv[5] * x2);
-    out[3 * i + 2] = factor * y.z + (hv[4] * x0 + hv[5] * x1 + hv[2] * x2);
+        constant int& threads_used [[buffer(8)]],  // see run_thread_count
+        uint t [[thread_position_in_grid]]) {
+    if ((int)t >= threads_used) return;
+    int b, ix, iy, iz0;
+    locate_run((int)t, nx, ny, nz, b, ix, iy, iz0);
+    float y[3 * RUN_LENGTH];
+    stencil_run(x + 3 * b * nx * ny * nz, w, nx, ny, nz, ix, iy, iz0, y);
+    for (int r = 0; r < RUN_LENGTH; ++r) {
+        int iz = iz0 + r;
+        if (iz >= nz) break;
+        int i = b * nx * ny * nz + (ix * ny + iy) * nz + iz;
+        device const float* hv = h + 6 * i;
+        float x0 = x[3 * i], x1 = x[3 * i + 1], x2 = x[3 * i + 2];
+        out[3 * i]     = factor * y[3 * r] + (hv[0] * x0 + hv[3] * x1 + hv[4] * x2);
+        out[3 * i + 1] = factor * y[3 * r + 1] + (hv[3] * x0 + hv[1] * x1 + hv[5] * x2);
+        out[3 * i + 2] = factor * y[3 * r + 2] + (hv[4] * x0 + hv[5] * x1 + hv[2] * x2);
+    }
 }
-'''
+'''.replace('@RUN_LENGTH@', str(RUN_LENGTH))
 
 # Set to False to switch the Metal path off (tests do this to compare
 # against the torch path).
@@ -169,6 +202,13 @@ def _packed_weights(stencil) -> torch.Tensor:
     return weights
 
 
+def run_thread_count(count: int, nz: int) -> int:
+    """Threads needed for `count` voxels of grids with z size nz: one per
+    run of RUN_LENGTH consecutive z voxels (the last run of a row may be
+    shorter)."""
+    return count // nz * math.ceil(nz / RUN_LENGTH)
+
+
 def apply(stencil, x: torch.Tensor) -> torch.Tensor:
     """The stencil applied to x: (..., nx, ny, nz, 3) float32 on mps, may be
     non-contiguous; x is not modified. Returns a new tensor of x's shape."""
@@ -176,10 +216,11 @@ def apply(stencil, x: torch.Tensor) -> torch.Tensor:
     field = x.reshape((-1, nx, ny, nz, 3)).contiguous()
     count = math.prod(field.shape[:-1])
     out = torch.empty_like(field)
+    threads_used = run_thread_count(count, nz)
     # sizes go in as Python ints: a tensor built from Python numbers on mps
     # would make the host wait for all queued GPU work
     _get_library().stencil3(field, _packed_weights(stencil), out,
-                            nx, ny, nz, count, threads=count)
+                            nx, ny, nz, threads_used, threads=threads_used)
     return out.reshape(x.shape)
 
 
@@ -211,7 +252,8 @@ def apply_plus_symmatvec(stencil, hessian: torch.Tensor, x: torch.Tensor,
     matrix = hessian.reshape((-1, nx, ny, nz, 6)).contiguous()
     count = math.prod(field.shape[:-1])
     out = torch.empty_like(field)
+    threads_used = run_thread_count(count, nz)
     _get_library().stencil_plus_symmatvec(
         field, _packed_weights(stencil), matrix, out, float(factor),
-        nx, ny, nz, count, threads=count)
+        nx, ny, nz, threads_used, threads=threads_used)
     return out.reshape(x.shape)

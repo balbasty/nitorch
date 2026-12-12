@@ -25,7 +25,7 @@ from nitorch.spatial import _metal_stencil
 GROUP_SIZE = 256      # threads per threadgroup; the reduction needs a power of 2
 MIN_DENOMINATOR = 1e-12   # as in optim.cg
 
-# stencil_at (and wrap) come from the stencil source
+# stencil_run, locate_run and wrap come from the stencil source
 METAL_SOURCE = _metal_stencil.METAL_SOURCE + '''
 // z = M^-1 r for the block m = [a00, a11, a22, a01, a02, a12]. A block with
 // det <= 0 divides by the diagonal (sym_solve_pd, see _metal_sym_solve.py).
@@ -57,7 +57,7 @@ inline void store_group_sum(threadgroup float* scratch, float value, uint t,
 
 kernel void cg_start(
         device const float* x [[buffer(0)]],
-        device const float* w [[buffer(1)]],
+        constant float* w [[buffer(1)]],
         device const float* h [[buffer(2)]],      // (count, 6) forward Hessian
         device const float* hs [[buffer(3)]],     // (count, 6) preconditioner blocks
         device const float* b [[buffer(4)]],
@@ -68,31 +68,34 @@ kernel void cg_start(
         constant int& nx [[buffer(9)]],
         constant int& ny [[buffer(10)]],
         constant int& nz [[buffer(11)]],
-        constant int& count [[buffer(12)]],
-        uint i [[thread_position_in_grid]],
+        constant int& threads_used [[buffer(12)]],  // see run_thread_count
+        uint t_grid [[thread_position_in_grid]],
         uint t [[thread_position_in_threadgroup]],
         uint group [[threadgroup_position_in_grid]]) {
     threadgroup float scratch[256];
     float product = 0.0f;
-    if ((int)i < count) {
+    if ((int)t_grid < threads_used) {
+        int bi, ix, iy, iz0;
+        locate_run((int)t_grid, nx, ny, nz, bi, ix, iy, iz0);
         int voxels = nx * ny * nz;
-        int bi = (int)i / voxels;
-        int rem = (int)i % voxels;
-        int ix = rem / (ny * nz);
-        int iy = (rem / nz) % ny;
-        int iz = rem % nz;
-        float3 y = stencil_at(x + 3 * bi * voxels, w, nx, ny, nz, ix, iy, iz);
-        device const float* hv = h + 6 * i;
-        float x0 = x[3 * i], x1 = x[3 * i + 1], x2 = x[3 * i + 2];
-        float3 ax = float3(
-            factor * y.x + (hv[0] * x0 + hv[3] * x1 + hv[4] * x2),
-            factor * y.y + (hv[3] * x0 + hv[1] * x1 + hv[5] * x2),
-            factor * y.z + (hv[4] * x0 + hv[5] * x1 + hv[2] * x2));
-        float3 res = float3(b[3 * i], b[3 * i + 1], b[3 * i + 2]) - ax;
-        float3 z = solve_pd(hs + 6 * i, res);
-        r[3 * i] = res.x;  r[3 * i + 1] = res.y;  r[3 * i + 2] = res.z;
-        p[3 * i] = z.x;    p[3 * i + 1] = z.y;    p[3 * i + 2] = z.z;
-        product = res.x * z.x + res.y * z.y + res.z * z.z;
+        float y[3 * RUN_LENGTH];
+        stencil_run(x + 3 * bi * voxels, w, nx, ny, nz, ix, iy, iz0, y);
+        for (int k = 0; k < RUN_LENGTH; ++k) {
+            int iz = iz0 + k;
+            if (iz >= nz) break;
+            int i = bi * voxels + (ix * ny + iy) * nz + iz;
+            device const float* hv = h + 6 * i;
+            float x0 = x[3 * i], x1 = x[3 * i + 1], x2 = x[3 * i + 2];
+            float3 ax = float3(
+                factor * y[3 * k] + (hv[0] * x0 + hv[3] * x1 + hv[4] * x2),
+                factor * y[3 * k + 1] + (hv[3] * x0 + hv[1] * x1 + hv[5] * x2),
+                factor * y[3 * k + 2] + (hv[4] * x0 + hv[5] * x1 + hv[2] * x2));
+            float3 res = float3(b[3 * i], b[3 * i + 1], b[3 * i + 2]) - ax;
+            float3 z = solve_pd(hs + 6 * i, res);
+            r[3 * i] = res.x;  r[3 * i + 1] = res.y;  r[3 * i + 2] = res.z;
+            p[3 * i] = z.x;    p[3 * i + 1] = z.y;    p[3 * i + 2] = z.z;
+            product += res.x * z.x + res.y * z.y + res.z * z.z;
+        }
     }
     store_group_sum(scratch, product, t, group, partial);
 }
@@ -207,13 +210,14 @@ def start(stencil, hessian: torch.Tensor, precond_blocks: torch.Tensor,
     forward_matrix = hessian.reshape((-1, nx, ny, nz, 6)).contiguous()
     blocks = precond_blocks.reshape((-1, nx, ny, nz, 6)).contiguous()
     count = math.prod(field.shape[:-1])
-    threads, groups = _launch_size(count)
+    threads_used = _metal_stencil.run_thread_count(count, nz)
+    threads, groups = _launch_size(threads_used)
     r = torch.empty_like(rhs)
     p = torch.empty_like(rhs)
     partial = torch.empty(groups, dtype=torch.float32, device='mps')
     _get_library().cg_start(
         field, _metal_stencil._packed_weights(stencil), forward_matrix, blocks,
-        rhs, r, p, partial, float(factor), nx, ny, nz, count,
+        rhs, r, p, partial, float(factor), nx, ny, nz, threads_used,
         threads=threads, group_size=GROUP_SIZE)
     return r.reshape(b.shape), p.reshape(b.shape), _total(partial)
 
