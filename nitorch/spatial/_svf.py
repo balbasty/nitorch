@@ -1,6 +1,7 @@
 """Integrate stationary velocity fields."""
 
 from ._grid import grid_pull, grid_push, identity_grid, grid_jacobian
+from . import _metal_svf
 from nitorch.core import utils, py, linalg
 from nitorch.core.jit_policy import maybe_jit
 import torch
@@ -289,7 +290,12 @@ def exp_backward(vel, *gradhess, inverse=False, steps=8,
     grad = linalg.small_solve(ijac.transpose(-1, -2), grad)
     del ijac
 
-    for step in range(steps):
+    # On mps, each step below is one fused Metal kernel (same operations)
+    metal_steps = _metal_svf.can_use(vel, grad, hess, bound, interpolation)
+    for step in range(steps if metal_steps else 0):
+        vel, grad, hess = _metal_svf.backward_step(vel, grad, hess)
+
+    for step in range(0 if metal_steps else steps):
         if step:
             # Jacobian of the squared displacement, by finite differences
             # (rather than composing the Jacobians, which requires pulling
