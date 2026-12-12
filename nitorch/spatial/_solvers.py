@@ -45,7 +45,7 @@ from functools import partial
 from nitorch import compiled_backend
 from nitorch.core import utils, py, optim as optimizers
 from nitorch.core.linalg import sym_matvec, sym_solve
-from . import _metal_pull
+from . import _metal_pull, _metal_stencil
 from ._grid import grid_pull, grid_push
 from ._regularisers import (absolute, membrane, bending,
                             absolute_grid, membrane_grid, bending_grid,
@@ -83,6 +83,8 @@ class _PeriodicStencil:
         self.dim = dim
 
     def __call__(self, x):
+        if _metal_stencil.can_use(self, x):
+            return _metal_stencil.apply(self, x)
         dim = self.dim
         spatial = x.shape[-dim-1:-1]
         conv = torch.nn.functional.conv3d if dim == 3 else torch.nn.functional.conv2d
