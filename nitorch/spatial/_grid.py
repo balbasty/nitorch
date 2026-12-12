@@ -254,11 +254,63 @@ def grid_push(input, grid, shape=None, interpolation='linear', bound='zero',
     if shape is None:
         shape = tuple(input.shape[2:])
 
-    out = GridPush.apply(input, grid, shape, interpolation, bound, extrapolate)
+    if _can_push_with_grid_sample(input, grid, shape, interpolation, bound,
+                                  extrapolate):
+        out = _push_linear_zero_grid_sample(input, grid, shape)
+    else:
+        out = GridPush.apply(input, grid, shape, interpolation, bound,
+                             extrapolate)
     if prefilter:
         out = spline_coeff_nd(out, interpolation=interpolation, bound=bound,
                               dim=dim, inplace=True)
     return _postproc(out, shape_info, mode='push')
+
+
+def _can_push_with_grid_sample(input, grid, shape, interpolation, bound,
+                               extrapolate):
+    """True for a linear push with the zero boundary and extrapolation on
+    mps, in 2D or 3D, with every output side at least 2 voxels and no
+    gradient needed.
+
+    On mps the general push issues many scatter_add jobs; the backward of
+    torch's grid_sample does the same splat in one kernel (61x73x61, three
+    channels: about 13 -> 2 ms). The CPU keeps the general push."""
+    if input.device.type != 'mps' or grid.shape[-1] not in (2, 3):
+        return False
+    if torch.is_grad_enabled() and (input.requires_grad or grid.requires_grad):
+        return False
+    linear = ('linear', 1, InterpolationType.linear)
+    zero = ('zero', 'zeros', BoundType.zero, BoundType.zeros)
+    is_linear = all(i in linear for i in make_list(interpolation))
+    is_zero = all(b in zero for b in make_list(bound))
+    sides_ok = all(s >= 2 for s in shape)
+    return is_linear and is_zero and extrapolate is True and sides_ok
+
+
+def _push_linear_zero_grid_sample(input, grid, shape):
+    """Linear push with the zero boundary through grid_sample's backward.
+
+    input: (batch, channel, *inshape); grid: (batch, *inshape, dim), voxel
+    coordinates into `shape`. With align_corners=True, voxel i of a side n
+    sits at 2 i / (n - 1) - 1; grid_sample wants the axes in reverse order.
+    Zero padding drops the corners outside the field of view, as the zero
+    boundary with extrapolation does."""
+    batch = max(input.shape[0], grid.shape[0])
+    # scaled with Python floats: a device tensor made from Python numbers
+    # waits on mps for all queued GPU work
+    axes = []
+    for axis, n in reversed(list(enumerate(shape))):
+        axes.append(grid[..., axis] * (2.0 / (n - 1)) - 1)
+    grid = torch.stack(axes, -1).expand(batch, *grid.shape[1:])
+    input = input.expand(batch, *input.shape[1:])
+    with torch.enable_grad():
+        target = input.new_zeros((batch, input.shape[1], *shape),
+                                 requires_grad=True)
+        pulled = torch.nn.functional.grid_sample(
+            target, grid, mode='bilinear', padding_mode='zeros',
+            align_corners=True)
+        (pushed,) = torch.autograd.grad(pulled, target, input)
+    return pushed
 
 
 def grid_count(grid, shape=None, interpolation='linear', bound='zero',
