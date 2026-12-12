@@ -90,7 +90,12 @@ def exp_forward(vel, inverse=False, steps=8, interpolation='linear',
         iadd = lambda x, y: x.add_(y)
 
     vel /= (2**steps)
-    for i in range(steps):
+    # On mps, each squaring step is one fused Metal kernel (same operations)
+    metal_steps = (not jacobian
+                   and _metal_svf.can_square(vel, bound, interpolation))
+    for i in range(steps if metal_steps else 0):
+        vel = _metal_svf.square_step(vel)
+    for i in range(0 if metal_steps else steps):
         if jacobian:
             jac = _composition_jac(jac, vel, type='displacement', identity=id)
         vel = iadd(vel, _pull_vel(vel, id + vel, **opt))

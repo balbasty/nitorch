@@ -125,6 +125,51 @@ kernel void svf_backward_step(device const float* vel [[buffer(0)]],    // (batc
         }
     }
 }
+kernel void svf_square_step(device const float* vel [[buffer(0)]],   // (batch, nx, ny, nz, 3)
+                            device float* vel_out [[buffer(1)]],
+                            constant int& nx [[buffer(2)]],
+                            constant int& ny [[buffer(3)]],
+                            constant int& nz [[buffer(4)]],
+                            constant int& count [[buffer(5)]],   // batch * nx * ny * nz
+                            uint i [[thread_position_in_grid]]) {
+    // v'(p) = v(p) + v(p + v(p)), linear interpolation, wrapped (dft)
+    if ((int)i >= count) return;
+    int n[3] = {nx, ny, nz};
+    int voxels = nx * ny * nz;
+    int b = (int)i / voxels;
+    int r = (int)i % voxels;
+    int p[3] = {r / (ny * nz), (r / nz) % ny, r % nz};
+    int base = b * voxels;
+    float v[3] = {vel[3 * i], vel[3 * i + 1], vel[3 * i + 2]};
+    int lo[3];
+    int hi[3];
+    float frac[3];
+    for (int d = 0; d < 3; ++d) {
+        float x = (float)p[d] + v[d];
+        float size = (float)n[d];
+        x = x - size * floor(x / size);
+        float f = floor(x);
+        frac[d] = x - f;
+        lo[d] = wrap((int)f, n[d]);
+        hi[d] = wrap(lo[d] + 1, n[d]);
+    }
+    float vq[3] = {0.0f, 0.0f, 0.0f};
+    for (int corner = 0; corner < 8; ++corner) {
+        int cx = (corner >> 2) & 1;
+        int cy = (corner >> 1) & 1;
+        int cz = corner & 1;
+        float weight = (cx ? frac[0] : 1.0f - frac[0])
+                     * (cy ? frac[1] : 1.0f - frac[1])
+                     * (cz ? frac[2] : 1.0f - frac[2]);
+        int j = base + ((cx ? hi[0] : lo[0]) * ny + (cy ? hi[1] : lo[1])) * nz + (cz ? hi[2] : lo[2]);
+        for (int c = 0; c < 3; ++c) {
+            vq[c] += weight * vel[3 * j + c];
+        }
+    }
+    for (int c = 0; c < 3; ++c) {
+        vel_out[3 * i + c] = v[c] + vq[c];
+    }
+}
 '''
 
 # Set to False to switch the Metal path off (tests do this to compare
@@ -162,6 +207,30 @@ def can_use(vel, grad, hess, bound, interpolation) -> bool:
     if hess is not None and hess.shape != vel.shape[:-1] + (6,):
         return False
     return True
+
+
+def can_square(vel, bound, interpolation) -> bool:
+    """True for a 3D float32 velocity on mps with the dft boundary and
+    linear interpolation that needs no autograd (exp_forward's loop)."""
+    if not ENABLED or vel.device.type != 'mps' or vel.dtype != torch.float32:
+        return False
+    if vel.dim() < 4 or vel.shape[-1] != 3:
+        return False
+    if bound != 'dft' or interpolation not in ('linear', 1):
+        return False
+    return not (torch.is_grad_enabled() and vel.requires_grad)
+
+
+def square_step(vel):
+    """One squaring step v + v(Id + v); returns a new tensor of vel's shape,
+    vel is not modified."""
+    nx, ny, nz = vel.shape[-4:-1]
+    count = math.prod(vel.shape[:-1])
+    vel = vel.contiguous()
+    vel_out = torch.empty_like(vel)
+    _get_library().svf_square_step(vel, vel_out, nx, ny, nz, count,
+                                   threads=count)
+    return vel_out
 
 
 def backward_step(vel, grad, hess):
