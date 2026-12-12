@@ -13,6 +13,7 @@ from nitorch._C.grid import (
 from ._affine import affine_resize, affine_lmdiv, _resize_shape_single
 from ._finite_differences import diff
 from . import _metal_grid
+from . import _metal_affine
 
 
 __all__ = ['grid_pull', 'grid_push', 'grid_count', 'grid_grad',
@@ -621,6 +622,8 @@ def affine_grid(mat, shape, jitter=False):
         raise ValueError('First argument should be matrces of shape '
                          '(..., {0}, {1}) or (..., {1], {1}) but got {2}.'
                          .format(nb_dim, nb_dim+1, mat.shape))
+    if _metal_affine.can_use_grid(mat, shape, jitter):
+        return _metal_affine.affine_grid_metal(mat, shape)
     batch_shape = mat.shape[:-2]
     grid = identity_grid(shape, mat.dtype, mat.device, jitter=jitter)
     if batch_shape:
