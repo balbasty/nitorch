@@ -1098,8 +1098,7 @@ class PairwiseRegisterStep:
                     inv=loss.backward, psi=psi)
                 del psi, right
                 if mugrad is not None:
-                    g = regutils.jg(mugrad, g)
-                    h = regutils.jhj(mugrad, h)
+                    g, h = regutils.jg_jhj(mugrad, g, h)
                 else:
                     # already wrt the displacement: channels last
                     g = utils.fast_movedim(g, 0, -1)
@@ -1332,8 +1331,7 @@ class PairwiseRegisterStep:
                 # Note that `h` can be `None`, but the functions I
                 # use deal with this case correctly.
                 dim = g_mu.shape[-1]
-                g = regutils.jg(g_mu, g)
-                h = regutils.jhj(g_mu, h)
+                g, h = regutils.jg_jhj(g_mu, g, h)
                 g, h = regutils.affine_grid_backward(g, h, grid=grid)
                 dim2 = dim * (dim + 1)
                 g = g.reshape([*g.shape[:-2], dim2])
@@ -1577,8 +1575,7 @@ class PairwiseRegisterStep:
                 # Note that `h` can be `None`, but the functions I
                 # use deal with this case correctly.
                 dim = g_mu.shape[-1]
-                g = regutils.jg(g_mu, g)
-                h = regutils.jhj(g_mu, h)
+                g, h = regutils.jg_jhj(g_mu, g, h)
                 g, h = regutils.affine_grid_backward(g, h, grid=grid)
                 dim2 = dim * (dim + 1)
                 g = g.reshape([*g.shape[:-2], dim2])
