@@ -5,7 +5,7 @@ module (?).
 
 from nitorch.core import py, utils, linalg
 from nitorch import spatial
-from nitorch.spatial import _metal_jac
+from nitorch.spatial import _metal_affine, _metal_affine_grad, _metal_jac
 import torch
 from . import optim as optm
 
@@ -330,6 +330,38 @@ def _identity_chunk(shape, start, stop, **backend):
     return torch.stack(coords[::-1], -1).to(**backend)
 
 
+def _affine_grid_backward_chunked(grad, hess, grid, dim, shape, nvox, pairs):
+    """The sums of `affine_grid_backward` by chunks of voxels, with torch ops:
+    (g, hblocks) with g (B, dim, dim+1) and hblocks (B, len(pairs), dim+1,
+    dim+1), None without `hess`."""
+    backend = utils.backend(grad)
+    grad = grad.reshape([-1, nvox, dim])
+    if grid is not None:
+        grid = grid.reshape([nvox, dim]).to(**backend)
+    hblocks = None
+    if hess is not None:
+        hess = hess.reshape([-1, nvox, dim*(dim+1)//2])
+        hblocks = grad.new_zeros([hess.shape[0], len(pairs), dim+1, dim+1])
+
+    g = grad.new_zeros([grad.shape[0], dim, dim+1])
+    chunk = _affine_grid_backward_chunk(grad.device)
+    for start in range(0, nvox, chunk):
+        stop = min(start + chunk, nvox)
+        if grid is None:
+            x = _identity_chunk(shape, start, stop, **backend)
+        else:
+            x = grid[start:stop]
+        x = torch.cat([x, x.new_ones([len(x), 1])], -1)     # (n, dim+1)
+        # (B, dim, n) @ (n, dim+1)
+        g += grad[:, start:stop].transpose(-1, -2).matmul(x)
+        if hess is not None:
+            # (B, C, n, dim+1)^T @ (n, dim+1) -> (B, C, dim+1, dim+1)
+            hx = hess[:, start:stop].transpose(-1, -2).unsqueeze(-1) * x
+            hblocks += hx.transpose(-1, -2).matmul(x)
+            del hx
+    return g, hblocks
+
+
 def affine_grid_backward(*grad_hess, grid=None):
     """Converts ∇ wrt dense displacement into ∇ wrt affine matrix
 
@@ -370,34 +402,15 @@ def affine_grid_backward(*grad_hess, grid=None):
     shape = list(grad.shape[-dim-1:-1])
     batch = grad.shape[:-dim-1]
     nvox = py.prod(shape)
-    backend = utils.backend(grad)
-    grad = grad.reshape([-1, nvox, dim])
-    if grid is not None:
-        grid = grid.reshape([nvox, dim]).to(**backend)
-    if hess is not None:
-        hess = hess.reshape([-1, nvox, dim*(dim+1)//2])
-        # unique components of the symmetric Hessian, in storage order:
-        # diagonal first, then the upper triangle, row by row
-        pairs = [(i, i) for i in range(dim)]
-        pairs += [(i, k) for i in range(dim) for k in range(i+1, dim)]
-        hblocks = grad.new_zeros([hess.shape[0], len(pairs), dim+1, dim+1])
-
-    g = grad.new_zeros([grad.shape[0], dim, dim+1])
-    chunk = _affine_grid_backward_chunk(grad.device)
-    for start in range(0, nvox, chunk):
-        stop = min(start + chunk, nvox)
-        if grid is None:
-            x = _identity_chunk(shape, start, stop, **backend)
-        else:
-            x = grid[start:stop]
-        x = torch.cat([x, x.new_ones([len(x), 1])], -1)     # (n, dim+1)
-        # (B, dim, n) @ (n, dim+1)
-        g += grad[:, start:stop].transpose(-1, -2).matmul(x)
-        if hess is not None:
-            # (B, C, n, dim+1)^T @ (n, dim+1) -> (B, C, dim+1, dim+1)
-            hx = hess[:, start:stop].transpose(-1, -2).unsqueeze(-1) * x
-            hblocks += hx.transpose(-1, -2).matmul(x)
-            del hx
+    # unique components of the symmetric Hessian, in storage order:
+    # diagonal first, then the upper triangle, row by row
+    pairs = [(i, i) for i in range(dim)]
+    pairs += [(i, k) for i in range(dim) for k in range(i+1, dim)]
+    if _metal_affine_grad.can_use(grad, hess, grid, dim):
+        g, hblocks = _metal_affine_grad.apply(grad, hess, grid)
+    else:
+        g, hblocks = _affine_grid_backward_chunked(
+            grad, hess, grid, dim, shape, nvox, pairs)
 
     g = g.reshape([*batch, dim, dim+1])
     if hess is None:
@@ -408,6 +421,18 @@ def affine_grid_backward(*grad_hess, grid=None):
         h[:, k, :, i, :] = hblocks[:, c].transpose(-1, -2)
     h = h.reshape([*batch, dim, dim+1, dim, dim+1])
     return g, h
+
+
+def jacobian_chain(matrix, jac, vector):
+    """`linalg.matvec(torch.matmul(matrix, jac).transpose(-1, -2), vector)`.
+
+    matrix : (D, D) tensor, jac : (..., D, D) tensor, vector : (..., D)
+    tensor. On mps (3D, float32) one kernel does it without the
+    (..., D, D) intermediate.
+    """
+    if _metal_affine.can_use_jacobian_chain(matrix, jac, vector):
+        return _metal_affine.jacobian_chain_metal(matrix, jac, vector)
+    return linalg.matvec(torch.matmul(matrix, jac).transpose(-1, -2), vector)
 
 
 def jg(jac, grad, dim=None):
