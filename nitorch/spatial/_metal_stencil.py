@@ -27,22 +27,9 @@ inline int wrap(int t, int n) {
     return r < 0 ? r + n : r;
 }
 
-kernel void stencil3(device const float* x [[buffer(0)]],    // (batch, nx, ny, nz, 3)
-                     device const float* w [[buffer(1)]],    // 297 packed weights
-                     device float* out [[buffer(2)]],        // (batch, nx, ny, nz, 3)
-                     constant int& nx [[buffer(3)]],
-                     constant int& ny [[buffer(4)]],
-                     constant int& nz [[buffer(5)]],
-                     constant int& count [[buffer(6)]],      // batch * nx * ny * nz
-                     uint i [[thread_position_in_grid]]) {
-    if ((int)i >= count) return;
-    int voxels = nx * ny * nz;
-    int b = (int)i / voxels;
-    int r = (int)i % voxels;
-    int ix = r / (ny * nz);
-    int iy = (r / nz) % ny;
-    int iz = r % nz;
-    device const float* xb = x + 3 * b * voxels;
+// The stencil at voxel (ix, iy, iz) of the batch item whose field starts at xb.
+inline float3 stencil_at(device const float* xb, device const float* w,
+                         int nx, int ny, int nz, int ix, int iy, int iz) {
     float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f;
 
     for (int dx = 0; dx < 3; ++dx) {
@@ -79,16 +66,66 @@ kernel void stencil3(device const float* x [[buffer(0)]],    // (batch, nx, ny, 
             }
         }
     }
+    return float3(y0, y1, y2);
+}
 
-    out[3 * i] = y0;
-    out[3 * i + 1] = y1;
-    out[3 * i + 2] = y2;
+kernel void stencil3(device const float* x [[buffer(0)]],    // (batch, nx, ny, nz, 3)
+                     device const float* w [[buffer(1)]],    // 297 packed weights
+                     device float* out [[buffer(2)]],        // (batch, nx, ny, nz, 3)
+                     constant int& nx [[buffer(3)]],
+                     constant int& ny [[buffer(4)]],
+                     constant int& nz [[buffer(5)]],
+                     constant int& count [[buffer(6)]],      // batch * nx * ny * nz
+                     uint i [[thread_position_in_grid]]) {
+    if ((int)i >= count) return;
+    int voxels = nx * ny * nz;
+    int b = (int)i / voxels;
+    int r = (int)i % voxels;
+    int ix = r / (ny * nz);
+    int iy = (r / nz) % ny;
+    int iz = r % nz;
+    float3 y = stencil_at(x + 3 * b * voxels, w, nx, ny, nz, ix, iy, iz);
+    out[3 * i] = y.x;
+    out[3 * i + 1] = y.y;
+    out[3 * i + 2] = y.z;
+}
+
+// out = factor * stencil(x) + H x, with H stored per voxel as
+// [a00, a11, a22, a01, a02, a12] (the solver's layout).
+kernel void stencil_plus_symmatvec(
+        device const float* x [[buffer(0)]],    // (batch, nx, ny, nz, 3)
+        device const float* w [[buffer(1)]],    // 297 packed weights
+        device const float* h [[buffer(2)]],    // (batch, nx, ny, nz, 6)
+        device float* out [[buffer(3)]],        // (batch, nx, ny, nz, 3)
+        constant float& factor [[buffer(4)]],
+        constant int& nx [[buffer(5)]],
+        constant int& ny [[buffer(6)]],
+        constant int& nz [[buffer(7)]],
+        constant int& count [[buffer(8)]],      // batch * nx * ny * nz
+        uint i [[thread_position_in_grid]]) {
+    if ((int)i >= count) return;
+    int voxels = nx * ny * nz;
+    int b = (int)i / voxels;
+    int r = (int)i % voxels;
+    int ix = r / (ny * nz);
+    int iy = (r / nz) % ny;
+    int iz = r % nz;
+    float3 y = stencil_at(x + 3 * b * voxels, w, nx, ny, nz, ix, iy, iz);
+    device const float* hv = h + 6 * i;
+    float x0 = x[3 * i], x1 = x[3 * i + 1], x2 = x[3 * i + 2];
+    out[3 * i]     = factor * y.x + (hv[0] * x0 + hv[3] * x1 + hv[4] * x2);
+    out[3 * i + 1] = factor * y.y + (hv[3] * x0 + hv[1] * x1 + hv[5] * x2);
+    out[3 * i + 2] = factor * y.z + (hv[4] * x0 + hv[5] * x1 + hv[2] * x2);
 }
 '''
 
 # Set to False to switch the Metal path off (tests do this to compare
 # against the torch path).
 ENABLED = True
+
+# Set to False to keep the stencil kernel but not the fused one that also
+# adds the Hessian term (tests do this to compare the two).
+FUSED_ENABLED = True
 
 # Compiled on the first call of apply, then kept here.
 _library = None
@@ -143,4 +180,38 @@ def apply(stencil, x: torch.Tensor) -> torch.Tensor:
     # would make the host wait for all queued GPU work
     _get_library().stencil3(field, _packed_weights(stencil), out,
                             nx, ny, nz, count, threads=count)
+    return out.reshape(x.shape)
+
+
+def can_use_fused(stencil, hessian: torch.Tensor, x: torch.Tensor,
+                  factor) -> bool:
+    """True where `can_use` holds and `hessian` is a float32 mps tensor of
+    shape x.shape[:-1] + (6,) (the solver's per-voxel symmetric 3x3 layout,
+    not broadcast) and `factor` is a Python number."""
+    if not FUSED_ENABLED or not can_use(stencil, x):
+        return False
+    if not isinstance(factor, (int, float)):
+        return False
+    if hessian.device.type != 'mps' or hessian.dtype != torch.float32:
+        return False
+    if hessian.shape != x.shape[:-1] + (6,):
+        return False
+    if torch.is_grad_enabled() and hessian.requires_grad:
+        return False
+    return True
+
+
+def apply_plus_symmatvec(stencil, hessian: torch.Tensor, x: torch.Tensor,
+                         factor: float) -> torch.Tensor:
+    """factor * stencil(x) + H x in one pass, for what `can_use_fused`
+    accepts. x and hessian are not modified. Returns a new tensor of x's
+    shape."""
+    nx, ny, nz = x.shape[-4:-1]
+    field = x.reshape((-1, nx, ny, nz, 3)).contiguous()
+    matrix = hessian.reshape((-1, nx, ny, nz, 6)).contiguous()
+    count = math.prod(field.shape[:-1])
+    out = torch.empty_like(field)
+    _get_library().stencil_plus_symmatvec(
+        field, _packed_weights(stencil), matrix, out, float(factor),
+        nx, ny, nz, count, threads=count)
     return out.reshape(x.shape)
