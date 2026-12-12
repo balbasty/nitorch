@@ -16,6 +16,7 @@ from nitorch.core import py
 from nitorch.core import itertools
 from nitorch.core import linalg
 from nitorch.core import constants
+from . import _metal_affine
 import math
 
 
@@ -1592,6 +1593,8 @@ def affine_matvec(affine, vector):
     backend = dict(dtype=vector.dtype, device=vector.device)
     affine = affine.to(**backend)
     ndims_in = affine.shape[-1] - 1
+    if _metal_affine.can_use_matvec(affine, vector):
+        return as_euclidean(_metal_affine.affine_matvec_metal(affine, vector))
     is_h = vector.shape[-1] == ndims_in + 1
     zoom = affine[..., :, :-1]
     translation = affine[..., :, -1]
