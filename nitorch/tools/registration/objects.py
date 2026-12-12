@@ -1,6 +1,6 @@
 """Object-oriented representation of images, losses, transforms, etc."""
 from nitorch import spatial, io
-from nitorch.spatial import _metal_jac
+from nitorch.spatial import _metal_jac, _metal_affine
 from nitorch.core import py, utils, linalg
 import torch
 from . import losses, utils as regutils
@@ -1360,6 +1360,14 @@ def _rotate_grad(grad, aff=None, dense=None):
             jac = torch.matmul(aff[:dim, :dim], jac)
     else:
         jac = aff[:dim, :dim]
+        # On mps one kernel does the per-voxel 3x3 times 3-vector product
+        # (the torch matmul of a 3x3 with a 176x256x256x3 grid takes
+        # about 24 ms); the affine kernel with a zero translation.
+        if dim == 3 and tuple(jac.shape) == (3, 3):
+            rows = torch.cat([jac.transpose(-1, -2),
+                              jac.new_zeros(3, 1)], dim=-1)
+            if _metal_affine.can_use_matvec(rows, grad):
+                return _metal_affine.affine_matvec_metal(rows, grad)
     grad = linalg.matvec(jac.transpose(-1, -2), grad)
     return grad
 
