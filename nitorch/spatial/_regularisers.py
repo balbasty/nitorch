@@ -221,6 +221,11 @@ def _membrane_l2(field, voxel_size=1, bound='dct2', dim=None):
     dim = dim or field.dim()
     if torch.is_tensor(voxel_size):
         voxel_size = make_vector(voxel_size, dim, **backend)
+    else:
+        # `diff` turns a plain list into float32, which rounds a voxel size
+        # such as 1.3 and loses float64 precision. A host tensor in the
+        # field's dtype keeps the value (and needs no read-back from a GPU).
+        voxel_size = make_vector(voxel_size, dim, dtype=field.dtype)
 
     dims = list(range(field.dim()-dim, field.dim()))
     fieldf = diff(field, dim=dims, voxel_size=voxel_size, side='f', bound=bound)
