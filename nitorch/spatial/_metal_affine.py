@@ -87,7 +87,7 @@ kernel void jacobian_chain_3d(device const float* mat [[buffer(0)]],
 
 # Set to False to switch the Metal path off (tests do this to compare
 # against the existing code).
-ENABLED = True
+ENABLED = hasattr(getattr(torch, 'mps', None), 'compile_shader')
 
 # Compiled on the first call, then kept here.
 _library = None

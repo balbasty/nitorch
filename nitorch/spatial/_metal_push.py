@@ -233,7 +233,7 @@ kernel void push_finalize(device const uint* lo [[buffer(0)]],
 
 # Set to False to switch the Metal path off (tests do this to compare
 # against the grid_sample path).
-ENABLED = True
+ENABLED = hasattr(getattr(torch, 'mps', None), 'compile_shader')
 
 # True: the fixed-point kernel, same bits in every call. False: the float
 # atomics kernel, a little faster but the last bits change from call to call.

@@ -26,7 +26,7 @@ ACCUMULATORS = GRADIENT_ENTRIES + HESSIAN_COMPONENTS * BLOCK_ENTRIES
 
 # Set to False to switch the Metal path off (tests do this to compare
 # against the torch code).
-ENABLED = True
+ENABLED = hasattr(getattr(torch, 'mps', None), 'compile_shader')
 
 METAL_SOURCE = '''
 using namespace metal;
