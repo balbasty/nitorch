@@ -18,6 +18,42 @@ import contextlib
 Tensor = torch.Tensor
 
 
+_dtype_support_cache = {}
+
+
+def device_supports_dtype(device, dtype):
+    """Whether a tensor of this dtype can be created and used on this device.
+
+    Generic replacement for a literal ``device.type == 'mps'`` check: some
+    backends (e.g. mps) raise only when a tensor of the dtype is actually
+    created, not when the device is selected, so this probes once per
+    (device type, dtype) and caches the result.
+
+    Parameters
+    ----------
+    device : torch.device or str
+        Device to test.
+    dtype : torch.dtype
+        Data type to test.
+
+    Returns
+    -------
+    supported : bool
+        True if tensors of `dtype` work on `device`.
+
+    """
+    device = torch.device(device)
+    key = (device.type, dtype)
+    if key not in _dtype_support_cache:
+        try:
+            torch.zeros(1, dtype=dtype, device=device)
+            supported = True
+        except TypeError:
+            supported = False
+        _dtype_support_cache[key] = supported
+    return _dtype_support_cache[key]
+
+
 def as_tensor(input, dtype=None, device=None):
     """Convert object to tensor.
 
