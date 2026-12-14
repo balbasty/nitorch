@@ -312,11 +312,11 @@ def _image_weights(image):
     """Weights of an image's voxels: its mask if any, else ones."""
     dat = image.dat
     if image.masked:
-        w = image.mask.to(device=dat.device, dtype=torch.double)
+        w = image.mask.to(device=dat.device, dtype=torch.float32)
         while w.dim() > image.dim:      # channels: valid in any channel
             w = w.amax(0)
-        return (w > 0).double()
-    return torch.ones(image.shape, dtype=torch.double, device=dat.device)
+        return (w > 0).float()
+    return torch.ones(image.shape, dtype=torch.float32, device=dat.device)
 
 
 def _step_targets(losses):
