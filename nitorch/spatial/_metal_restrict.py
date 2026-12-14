@@ -66,7 +66,7 @@ MAX_CHANNELS = 8
 
 # Set to False to switch the Metal path off (tests do this to compare
 # against the tensordot path).
-ENABLED = True
+ENABLED = hasattr(getattr(torch, 'mps', None), 'compile_shader')
 
 # Compiled on the first call of apply, then kept here.
 _library = None

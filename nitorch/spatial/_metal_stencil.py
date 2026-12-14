@@ -154,7 +154,7 @@ kernel void stencil_plus_symmatvec(
 
 # Set to False to switch the Metal path off (tests do this to compare
 # against the torch path).
-ENABLED = True
+ENABLED = hasattr(getattr(torch, 'mps', None), 'compile_shader')
 
 # Set to False to keep the stencil kernel but not the fused one that also
 # adds the Hessian term (tests do this to compare the two).
