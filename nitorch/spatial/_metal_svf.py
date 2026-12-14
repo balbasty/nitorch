@@ -233,7 +233,7 @@ kernel void svf_square_step(device const float* vel [[buffer(0)]],   // (batch, 
 
 # Set to False to switch the Metal path off (tests do this to compare
 # against the torch loop).
-ENABLED = True
+ENABLED = hasattr(getattr(torch, 'mps', None), 'compile_shader')
 
 # Set to False to run only the setup of `exp_backward` in torch (tests do
 # this to compare the setup kernel against it); the steps stay on Metal.
