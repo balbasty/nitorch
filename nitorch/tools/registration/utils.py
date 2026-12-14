@@ -10,9 +10,9 @@ from . import optim as optm
 
 
 def wide_dtype(device):
-    """Widest float type the device can hold: double, but single on the
-    Apple GPU (mps), which has no 64-bit floats."""
-    return torch.float32 if torch.device(device).type == 'mps' else torch.double
+    """Widest float type the device can hold: double, but single on a
+    device that has no 64-bit floats (e.g. the Apple GPU, mps)."""
+    return torch.double if utils.device_supports_dtype(device, torch.double) else torch.float32
 
 
 def wide(x):

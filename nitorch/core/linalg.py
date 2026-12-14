@@ -224,8 +224,8 @@ def meanm(mats, max_iter=1024, tol=1e-20):
     dim = mats.shape[-1] - 1
     dtype = mats.dtype
     device = mats.device
-    # mps has no float64: do the (tiny) computation on the CPU
-    compute_device = torch.device('cpu') if device.type == 'mps' else device
+    # some devices (e.g. mps) have no float64: do the (tiny) computation on the CPU
+    compute_device = device if utils.device_supports_dtype(device, torch.double) else torch.device('cpu')
     # (move first, then convert: the conversion itself cannot run on mps)
     mats = mats.to(compute_device).double()
 
