@@ -8,8 +8,12 @@ layout copies (61x73x61: about 4.8 ms on mps); this kernel reads the
 channels-last field directly, one GPU thread per run of 4 z voxels.
 """
 import math
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+if TYPE_CHECKING:
+    from nitorch.spatial._solvers import _PeriodicStencil
 
 # Weights, float32, packed once per stencil:
 #   [0, 243): inner block, index ((out * 3 + in) * 27 + (dx * 9 + dy * 3 + dz)),
@@ -174,7 +178,7 @@ FUSED_ENABLED = True
 _library = None
 
 
-def _get_library():
+def _get_library() -> Any:
     """Compile the Metal shader on first use and return the cached library."""
     global _library
     if _library is None:
@@ -182,7 +186,7 @@ def _get_library():
     return _library
 
 
-def can_use(stencil, x: torch.Tensor) -> bool:
+def can_use(stencil: '_PeriodicStencil', x: torch.Tensor) -> bool:
     """True for a 3D stencil on mps and a float32 (..., nx, ny, nz, 3)
     field that needs no gradient, with float32 weights."""
     if not ENABLED or stencil.dim != 3:
@@ -196,7 +200,7 @@ def can_use(stencil, x: torch.Tensor) -> bool:
     return True
 
 
-def _packed_weights(stencil) -> torch.Tensor:
+def _packed_weights(stencil: '_PeriodicStencil') -> torch.Tensor:
     """The stencil's weights in the kernel's layout, packed on first use
     and kept on the stencil object (stencils are cached and reused)."""
     weights = getattr(stencil, '_metal_weights', None)
@@ -208,7 +212,7 @@ def _packed_weights(stencil) -> torch.Tensor:
         side = 0 if shift < 0 else 1
         taps[axis, side] = weight.reshape(9)
     weights = torch.cat([inner, taps.reshape(-1)]).contiguous()
-    stencil._metal_weights = weights
+    setattr(stencil, '_metal_weights', weights)
     return weights
 
 
@@ -227,7 +231,7 @@ def run_thread_count(count: int, nz: int) -> int:
     return count // nz * math.ceil(nz / RUN_LENGTH)
 
 
-def apply(stencil, x: torch.Tensor) -> torch.Tensor:
+def apply(stencil: '_PeriodicStencil', x: torch.Tensor) -> torch.Tensor:
     """The stencil applied to x: (..., nx, ny, nz, 3) float32 on mps, may be
     non-contiguous; x is not modified. Returns a new tensor of x's shape."""
     nx, ny, nz = x.shape[-4:-1]
@@ -243,8 +247,8 @@ def apply(stencil, x: torch.Tensor) -> torch.Tensor:
     return out.reshape(x.shape)
 
 
-def can_use_fused(stencil, hessian: torch.Tensor, x: torch.Tensor,
-                  factor) -> bool:
+def can_use_fused(stencil: '_PeriodicStencil', hessian: torch.Tensor,
+                  x: torch.Tensor, factor: float | torch.Tensor) -> bool:
     """True where `can_use` holds and `hessian` is a float32 mps tensor of
     shape x.shape[:-1] + (6,) (the solver's per-voxel symmetric 3x3 layout,
     not broadcast) and `factor` is a Python number."""
@@ -261,8 +265,8 @@ def can_use_fused(stencil, hessian: torch.Tensor, x: torch.Tensor,
     return True
 
 
-def apply_plus_symmatvec(stencil, hessian: torch.Tensor, x: torch.Tensor,
-                         factor: float) -> torch.Tensor:
+def apply_plus_symmatvec(stencil: '_PeriodicStencil', hessian: torch.Tensor,
+                         x: torch.Tensor, factor: float) -> torch.Tensor:
     """factor * stencil(x) + H x in one pass, for what `can_use_fused`
     accepts. x and hessian are not modified. Returns a new tensor of x's
     shape."""

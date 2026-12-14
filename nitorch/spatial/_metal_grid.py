@@ -7,6 +7,7 @@ outside the field of view, is identical. Only linear interpolation with the
 dct2 or zero boundary is handled; every other case falls back to the old path.
 """
 import math
+from typing import Any
 
 import torch
 
@@ -270,7 +271,7 @@ ENABLED = hasattr(getattr(torch, 'mps', None), 'compile_shader')
 _library = None
 
 
-def _get_library():
+def _get_library() -> Any:
     """Compile the Metal shader on first use and return the cached library."""
     global _library
     if _library is None:
@@ -278,7 +279,7 @@ def _get_library():
     return _library
 
 
-def _supported_bound(bound):
+def _supported_bound(bound: Any) -> str | None:
     """Return 'dct2' or 'zero' when bound is one of them on all three axes,
     else None. Aliases such as 'reflect' or 'constant' are converted first."""
     names = bound_to_nitorch(make_list(bound))
@@ -291,7 +292,7 @@ def _supported_bound(bound):
     return names[0]
 
 
-def _is_linear(interpolation):
+def _is_linear(interpolation: Any) -> bool:
     """True when the interpolation order is 1 (linear) on all three axes."""
     orders = inter_to_nitorch(make_list(interpolation), as_type='int')
     if len(orders) == 1:
@@ -299,7 +300,7 @@ def _is_linear(interpolation):
     return len(orders) == 3 and all(order == 1 for order in orders)
 
 
-def _extrapolate_flag(extrapolate):
+def _extrapolate_flag(extrapolate: Any) -> int | None:
     """0 for no extrapolation, 1 for extrapolation, None for any other value
     (the 'hist' mode of value 2 is not handled here)."""
     if extrapolate in (False, 0):
@@ -309,7 +310,8 @@ def _extrapolate_flag(extrapolate):
     return None
 
 
-def can_use(inp: torch.Tensor, grid: torch.Tensor, interpolation, bound, extrapolate) -> bool:
+def can_use(inp: torch.Tensor, grid: torch.Tensor, interpolation: Any,
+            bound: Any, extrapolate: Any) -> bool:
     """True when pull and grad can run here: float32 on mps, no gradient
     needed, 3D, linear interpolation, bound dct2 or zero on all axes, and
     extrapolate False or True. inp and grid are the preprocessed tensors,
@@ -332,7 +334,9 @@ def can_use(inp: torch.Tensor, grid: torch.Tensor, interpolation, bound, extrapo
     return _is_linear(interpolation) and _supported_bound(bound) is not None
 
 
-def _kernel_arguments(inp, grid, bound, extrapolate):
+def _kernel_arguments(inp: torch.Tensor, grid: torch.Tensor, bound: Any,
+                      extrapolate: Any,
+                      ) -> tuple[tuple[Any, ...], int, int, tuple[int, ...]]:
     """Check the shapes and options, and return the kernel arguments from
     buffer 3 on, with batch_count, npoints and the output shape.
 
@@ -379,7 +383,8 @@ def _kernel_arguments(inp, grid, bound, extrapolate):
     return arguments, batch_count, npoints, output_shape
 
 
-def pull(inp: torch.Tensor, grid: torch.Tensor, bound, extrapolate) -> torch.Tensor:
+def pull(inp: torch.Tensor, grid: torch.Tensor, bound: Any,
+         extrapolate: Any) -> torch.Tensor:
     """Linear interpolation of a batch of 3D images at voxel coordinates.
 
     inp: float32 on mps, shape (B, C, X, Y, Z); may be non-contiguous. The
@@ -398,7 +403,8 @@ def pull(inp: torch.Tensor, grid: torch.Tensor, bound, extrapolate) -> torch.Ten
     return out.reshape(batch_count, channels, *output_shape)
 
 
-def grad(inp: torch.Tensor, grid: torch.Tensor, bound, extrapolate) -> torch.Tensor:
+def grad(inp: torch.Tensor, grid: torch.Tensor, bound: Any,
+         extrapolate: Any) -> torch.Tensor:
     """Linear gradient of a batch of 3D images at voxel coordinates.
 
     Same arguments as pull. Returns float32 on mps with shape
@@ -413,8 +419,9 @@ def grad(inp: torch.Tensor, grid: torch.Tensor, bound, extrapolate) -> torch.Ten
     return out.reshape(batch_count, channels, *output_shape, 3)
 
 
-def can_use_field_composed(field: torch.Tensor, grid: torch.Tensor, interpolation,
-                           bound, extrapolate) -> bool:
+def can_use_field_composed(field: torch.Tensor, grid: torch.Tensor,
+                           interpolation: Any, bound: Any,
+                           extrapolate: Any) -> bool:
     """True for `pull_field_composed`: a contiguous channels-last field
     (X, Y, Z, 3) and a contiguous grid (oX, oY, oZ, 3), float32 on mps, no
     batch axes, linear interpolation, bound dct2 or zero."""
@@ -436,8 +443,9 @@ def can_use_field_composed(field: torch.Tensor, grid: torch.Tensor, interpolatio
     return _is_linear(interpolation) and _supported_bound(bound) is not None
 
 
-def pull_field_composed(field: torch.Tensor, grid: torch.Tensor, bound, extrapolate,
-                        affine: torch.Tensor = None) -> torch.Tensor:
+def pull_field_composed(field: torch.Tensor, grid: torch.Tensor, bound: Any,
+                        extrapolate: Any,
+                        affine: torch.Tensor | None = None) -> torch.Tensor:
     """`pull(field, grid) + grid`, then `affine` applied if given, in one
     kernel, on a channels-last field (see `can_use_field_composed`).
 
@@ -445,6 +453,7 @@ def pull_field_composed(field: torch.Tensor, grid: torch.Tensor, bound, extrapol
     Returns float32 on mps with the shape of `grid`.
     """
     bound_name = _supported_bound(bound)
+    assert bound_name is not None, 'can_use_field_composed accepts only dct2 or zero'
     size_x, size_y, size_z = field.shape[:3]
     output_shape = tuple(grid.shape[:-1])
     npoints = math.prod(output_shape)

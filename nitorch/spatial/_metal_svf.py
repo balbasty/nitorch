@@ -13,6 +13,7 @@ and layout copies per step (61x73x61: about 7 ms); this kernel reads the
 channels-last fields directly, one thread per voxel.
 """
 import math
+from typing import Any
 
 import torch
 
@@ -256,7 +257,7 @@ SETUP_ENABLED = True
 _library = None
 
 
-def _get_library():
+def _get_library() -> Any:
     """Compile the Metal shader on first use and return the cached library."""
     global _library
     if _library is None:
@@ -264,7 +265,8 @@ def _get_library():
     return _library
 
 
-def can_use(vel, grad, hess, bound, interpolation) -> bool:
+def can_use(vel: torch.Tensor, grad: torch.Tensor,
+            hess: torch.Tensor | None, bound: Any, interpolation: Any) -> bool:
     """True for 3D float32 fields on mps with the dft boundary and linear
     interpolation, gradient (and Hessian) on the velocity's lattice and
     batch, and no autograd."""
@@ -285,7 +287,7 @@ def can_use(vel, grad, hess, bound, interpolation) -> bool:
     return True
 
 
-def can_square(vel, bound, interpolation) -> bool:
+def can_square(vel: torch.Tensor, bound: Any, interpolation: Any) -> bool:
     """True for a 3D float32 velocity on mps with the dft boundary and
     linear interpolation that needs no autograd (exp_forward's loop)."""
     if not ENABLED or vel.device.type != 'mps' or vel.dtype != torch.float32:
@@ -297,7 +299,7 @@ def can_square(vel, bound, interpolation) -> bool:
     return not (torch.is_grad_enabled() and vel.requires_grad)
 
 
-def square_step(vel):
+def square_step(vel: torch.Tensor) -> torch.Tensor:
     """One squaring step v + v(Id + v); returns a new tensor of vel's shape,
     vel is not modified."""
     nx, ny, nz = vel.shape[-4:-1]
@@ -309,7 +311,8 @@ def square_step(vel):
     return vel_out
 
 
-def backward_setup(vel, grad, scale):
+def backward_setup(vel: torch.Tensor, grad: torch.Tensor,
+                   scale: float) -> tuple[torch.Tensor, torch.Tensor]:
     """Setup of `exp_backward`: returns new (vel * scale, rotated grad)
     tensors of the input shapes; scale is the Python float +-1/2**steps.
     The inputs are not modified."""
@@ -336,7 +339,9 @@ def y_block_rows(ny: int) -> int:
     return best if best >= 12 else 32
 
 
-def backward_step(vel, grad, hess):
+def backward_step(vel: torch.Tensor, grad: torch.Tensor,
+                  hess: torch.Tensor | None,
+                  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """One squaring step: returns new (vel, grad, hess) tensors of the input
     shapes (hess may be None); the inputs are not modified."""
     nx, ny, nz = vel.shape[-4:-1]

@@ -13,6 +13,8 @@ The reduction over the last axis of size 3 is slow in torch on mps (about
 writes each voxel once. The result is the same, bit for bit (a NaN in the
 diagonal gives NaN, as `max` does).
 """
+from typing import Any
+
 import torch
 
 METAL_SOURCE = '''
@@ -46,7 +48,7 @@ ENABLED = True
 _library = None
 
 
-def _get_library():
+def _get_library() -> Any:
     """Compile the Metal shader on first use and return the cached library."""
     global _library
     if _library is None:

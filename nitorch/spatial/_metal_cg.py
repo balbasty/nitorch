@@ -18,11 +18,15 @@ the GPU. The sums are taken in another order than in `cg`, so the result
 differs from `cg` by float32 rounding.
 """
 import math
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from nitorch.core.optim import mps_dot
 from nitorch.spatial import _metal_stencil
+
+if TYPE_CHECKING:
+    from nitorch.spatial._solvers import _PeriodicStencil
 
 GROUP_SIZE = 256      # threads per threadgroup; the reduction needs a power of 2
 MIN_DENOMINATOR = 1e-12   # as in optim.cg
@@ -157,7 +161,7 @@ ENABLED = hasattr(getattr(torch, 'mps', None), 'compile_shader')
 _library = None
 
 
-def _get_library():
+def _get_library() -> Any:
     """Compile the Metal shader on first use and return the cached library."""
     global _library
     if _library is None:
@@ -165,9 +169,9 @@ def _get_library():
     return _library
 
 
-def can_use(stencil, hessian: torch.Tensor, precond_blocks: torch.Tensor,
-            factor, b: torch.Tensor, x: torch.Tensor | None,
-            max_iter: int) -> bool:
+def can_use(stencil: '_PeriodicStencil', hessian: torch.Tensor,
+            precond_blocks: torch.Tensor, factor: float | torch.Tensor,
+            b: torch.Tensor, x: torch.Tensor | None, max_iter: int) -> bool:
     """True where `cg_fused` gives the answer of `cg` (tolerance 0, not
     verbose): the fused forward kernel accepts (stencil, hessian, b, factor),
     `precond_blocks` is a float32 mps tensor of shape b.shape[:-1] + (6,),
@@ -203,8 +207,9 @@ def _total(partial: torch.Tensor) -> torch.Tensor:
     return partial.sum()
 
 
-def start(stencil, hessian: torch.Tensor, precond_blocks: torch.Tensor,
-          factor: float, b: torch.Tensor, x: torch.Tensor):
+def start(stencil: '_PeriodicStencil', hessian: torch.Tensor,
+          precond_blocks: torch.Tensor, factor: float, b: torch.Tensor,
+          x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """r = b - (factor L x + H x), p = M^-1 r, and the sum of r*p, in one
     kernel. b and x are not modified. Returns (r, p, rz): two new tensors of
     b's shape and a 0-dim tensor."""
@@ -228,7 +233,8 @@ def start(stencil, hessian: torch.Tensor, precond_blocks: torch.Tensor,
 
 
 def update_residual(r: torch.Tensor, ap: torch.Tensor, alpha: torch.Tensor,
-                    precond_blocks: torch.Tensor):
+                    precond_blocks: torch.Tensor,
+                    ) -> tuple[torch.Tensor, torch.Tensor]:
     """r -= alpha * ap IN PLACE (r contiguous), z = M^-1 r, and the sum of
     r*z, in one kernel. alpha is a 0-dim float32 mps tensor. Returns
     (z, rz): a new tensor of r's shape and a 0-dim tensor."""
@@ -252,9 +258,9 @@ def update_direction(x: torch.Tensor, p: torch.Tensor, z: torch.Tensor,
                                        threads=count)
 
 
-def cg_fused(stencil, hessian: torch.Tensor, precond_blocks: torch.Tensor,
-             factor: float, b: torch.Tensor, x: torch.Tensor | None,
-             max_iter: int) -> torch.Tensor:
+def cg_fused(stencil: '_PeriodicStencil', hessian: torch.Tensor,
+             precond_blocks: torch.Tensor, factor: float, b: torch.Tensor,
+             x: torch.Tensor | None, max_iter: int) -> torch.Tensor:
     """Solve (factor L + H) x = b by preconditioned conjugate gradients, as
     `optim.cg` does with tolerance 0, for what `can_use` accepts. x (if
     given) is updated in place and returned, but a start x that is not

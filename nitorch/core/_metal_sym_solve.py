@@ -7,6 +7,7 @@ The result matches nitorch.core.linalg.sym_solve up to float32 rounding.
 Each voxel is one GPU thread, so the work is independent across voxels.
 """
 import math
+from typing import Any
 
 import torch
 
@@ -68,7 +69,7 @@ ENABLED = hasattr(getattr(torch, 'mps', None), 'compile_shader')
 _library = None
 
 
-def _get_library():
+def _get_library() -> Any:
     """Compile the Metal shader on first use and return the cached library."""
     global _library
     if _library is None:

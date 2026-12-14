@@ -9,6 +9,7 @@ and wraps indices periodically, so points outside the grid are kept, not
 masked. This is the case of Displacement.upsample_ in the registration.
 """
 import math
+from typing import Any
 
 import torch
 
@@ -93,7 +94,7 @@ ENABLED = hasattr(getattr(torch, 'mps', None), 'compile_shader')
 _library = None
 
 
-def _get_library():
+def _get_library() -> Any:
     """Compile the Metal shader on first use and return the cached library."""
     global _library
     if _library is None:
@@ -101,7 +102,7 @@ def _get_library():
     return _library
 
 
-def _is_cubic_dft(interpolation, bound) -> bool:
+def _is_cubic_dft(interpolation: Any, bound: Any) -> bool:
     """True when interpolation is 3 and bound is dft on all three axes
     (aliases such as 'wrap' or 'circular' are converted first)."""
     orders = list(inter_to_nitorch(make_list(interpolation), as_type='int'))
@@ -121,7 +122,8 @@ def _is_cubic_dft(interpolation, bound) -> bool:
     return True
 
 
-def can_use(inp: torch.Tensor, grid: torch.Tensor, interpolation, bound, extrapolate) -> bool:
+def can_use(inp: torch.Tensor, grid: torch.Tensor, interpolation: Any,
+            bound: Any, extrapolate: Any) -> bool:
     """True when pull_cubic_dft gives the same answer as grid_pull.
 
     inp and grid are the preprocessed tensors (B, C, X, Y, Z) and

@@ -27,6 +27,8 @@ A channel is NaN in the whole output if it holds a value that is not finite,
 or if a grid point of its batch item has a coordinate that is not finite.
 """
 import math
+from collections.abc import Sequence
+from typing import Any
 
 import torch
 
@@ -246,7 +248,7 @@ DETERMINISTIC = True
 _library = None
 
 
-def _get_library():
+def _get_library() -> Any:
     """Compile the Metal shader on first use and return the cached library."""
     global _library
     if _library is None:
@@ -254,7 +256,8 @@ def _get_library():
     return _library
 
 
-def can_use(input: torch.Tensor, grid: torch.Tensor, shape) -> bool:
+def can_use(input: torch.Tensor, grid: torch.Tensor,
+            shape: Sequence[int]) -> bool:
     """Return True when push_linear_zero gives the same answer as grid_push.
 
     input and grid are the tensors after the batch and channel reshaping of
@@ -284,7 +287,7 @@ def can_use(input: torch.Tensor, grid: torch.Tensor, shape) -> bool:
     return True
 
 
-def _input_layout(input: torch.Tensor):
+def _input_layout(input: torch.Tensor) -> tuple[int, int, int] | None:
     """(batch, channel, point) strides, in elements, of an input (B, C, X, Y, Z)
     whose three spatial axes form one run of equal point strides, such as a
     channels-last field seen channels first; None otherwise. The kernel then
@@ -300,7 +303,8 @@ def _input_layout(input: torch.Tensor):
     return stride_b, stride_c, stride_z
 
 
-def push_linear_zero(input: torch.Tensor, grid: torch.Tensor, shape) -> torch.Tensor:
+def push_linear_zero(input: torch.Tensor, grid: torch.Tensor,
+                     shape: Sequence[int]) -> torch.Tensor:
     """Splat a batch of 3D images onto a grid of voxel coordinates on mps.
 
     input: float32 on mps, shape (B, C, X, Y, Z), with C at most MAX_CHANNELS.
@@ -314,6 +318,7 @@ def push_linear_zero(input: torch.Tensor, grid: torch.Tensor, shape) -> torch.Te
     if layout is None:
         input = input.contiguous()
         layout = _input_layout(input)
+    assert layout is not None, 'a contiguous input always has a layout'
     batch_count = max(input.shape[0], grid.shape[0])
     channels = input.shape[1]
     npoints = math.prod(input.shape[2:])
