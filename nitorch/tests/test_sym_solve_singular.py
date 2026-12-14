@@ -8,10 +8,13 @@ diagonal in those voxels and leaves every other voxel unchanged.
 import pytest
 import torch
 
+from nitorch.core import _metal_sym_solve
 from nitorch.core._linalg_sym import sym_solve
 
 
 DEVICES = ['cpu']
+if torch.backends.mps.is_available():
+    DEVICES.append('mps')
 
 
 @pytest.mark.parametrize('device', DEVICES)
@@ -43,6 +46,15 @@ def test_regular_voxels_unchanged_next_to_singular_one(device):
     expected[17] = vec[17]
     result = sym_solve(mat.float().to(device), vec.float().to(device)).cpu()
     assert torch.allclose(result.double(), expected, rtol=1e-4, atol=1e-5)
+
+
+def test_metal_kernel_is_used_for_the_mps_case():
+    """The mps case above really runs the Metal kernel, not the fallback code."""
+    if 'mps' not in DEVICES:
+        pytest.skip('mps not available')
+    mat = torch.ones(2, 6, device='mps')
+    vec = torch.ones(2, 3, device='mps')
+    assert _metal_sym_solve.can_use(mat, vec, None)
 
 
 # [[1, 2, 0], [2, 2, 0], [0, 0, 4]]: det = 4 * (2 - 4) = -8, indefinite.
