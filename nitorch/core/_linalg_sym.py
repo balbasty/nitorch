@@ -194,12 +194,10 @@ def _sym_det2(diag, uppr):
 
 
 @torch.jit.script
-def _sym_solve2(diag, uppr, vec, shape: List[int]):
-    det = _sym_det2(diag, uppr)
+def _sym_adjugate_solve2(diag, uppr, vec, shape: List[int]):
     res = vec.new_empty(shape)
     res[0] = diag[1] * vec[0] - uppr[0] * vec[1]
     res[1] = diag[0] * vec[1] - uppr[0] * vec[0]
-    res /= det
     return res
 
 
@@ -213,8 +211,7 @@ def _sym_det3(diag, uppr):
 
 
 @torch.jit.script
-def _sym_solve3(diag, uppr, vec, shape: List[int]):
-    det = _sym_det3(diag, uppr)
+def _sym_adjugate_solve3(diag, uppr, vec, shape: List[int]):
     res = vec.new_empty(shape)
     res[0] = (diag[1] * diag[2] - _square(uppr[2])) * vec[0] \
            + (uppr[1] * uppr[2] - diag[2] * uppr[0]) * vec[1] \
@@ -225,14 +222,6 @@ def _sym_solve3(diag, uppr, vec, shape: List[int]):
     res[2] = (uppr[0] * uppr[2] - diag[1] * uppr[1]) * vec[0] \
            + (uppr[0] * uppr[1] - diag[0] * uppr[2]) * vec[1] \
            + (diag[0] * diag[1] - _square(uppr[0])) * vec[2]
-    res /= det
-    # A determinant that cancels to exactly zero (e.g. a rank-one
-    # Gauss-Newton Hessian in float32) would give inf/NaN, and one such
-    # voxel spreads NaN through a whole CG solve. Fall back to dividing
-    # by the diagonal in those voxels only.
-    singular = det == 0
-    if bool(singular.any()):
-        res = torch.where(singular, vec / diag, res)
     return res
 
 
@@ -259,8 +248,7 @@ def _sym_det4(diag, uppr):
 
 
 @torch.jit.script
-def _sym_solve4(diag, uppr, vec, shape: List[int]):
-    det = _sym_det4(diag, uppr)
+def _sym_adjugate_solve4(diag, uppr, vec, shape: List[int]):
     inv01 = (- diag[2] * diag[3] * uppr[0]
              + diag[2] * uppr[2] * uppr[4]
              + diag[3] * uppr[1] * uppr[3]
@@ -330,11 +318,18 @@ def _sym_solve4(diag, uppr, vec, shape: List[int]):
     res[3] += inv03 * vec[0]
     res[3] += inv13 * vec[1]
     res[3] += inv23 * vec[2]
-    res /= det
     return res
 
 
-def sym_solve(mat, vec, eps=None):
+# Order -> (determinant, unnormalized adjugate * vec) closed-form functions.
+_SYM_DET_ADJUGATE_SOLVE = {
+    2: (_sym_det2, _sym_adjugate_solve2),
+    3: (_sym_det3, _sym_adjugate_solve3),
+    4: (_sym_det4, _sym_adjugate_solve4),
+}
+
+
+def sym_solve(mat, vec, eps=None, fallback=False):
     r"""Left matrix division for sparse symmetric matrices.
 
     `>>> mat \ vec`
@@ -363,6 +358,18 @@ def sym_solve(mat, vec, eps=None):
         A vector
     eps : float or (M,) sequence[float], optional
         Smoothing term added to the diagonal of `mat`
+    fallback : bool, default=False
+        A voxel's determinant decides whether its closed-form solve is
+        used, or `vec / diag` instead. Without `fallback`, this applies
+        only where the determinant is exactly 0 (a rank-deficient block,
+        e.g. from a float32 Gauss-Newton Hessian), since the closed-form
+        solve would otherwise divide by zero and spread inf/NaN through
+        a whole CG solve; a nonzero but negative determinant (indefinite)
+        still gets its exact solution. With `fallback=True`, a
+        non-positive determinant (`<= 0`, singular or indefinite) always
+        falls back to `vec / diag`. Use this for a block-Jacobi
+        preconditioner in conjugate gradients, which needs every block
+        to be positive definite.
 
     Returns
     -------
@@ -391,12 +398,14 @@ def sym_solve(mat, vec, eps=None):
 
     if nb_prm == 1:
         res = vec / diag
-    elif nb_prm == 2:
-        res = _sym_solve2(diag, uppr, vec, shape)
-    elif nb_prm == 3:
-        res = _sym_solve3(diag, uppr, vec, shape)
-    elif nb_prm == 4:
-        res = _sym_solve4(diag, uppr, vec, shape)
+    elif nb_prm in _SYM_DET_ADJUGATE_SOLVE:
+        det_fn, adjugate_solve_fn = _SYM_DET_ADJUGATE_SOLVE[nb_prm]
+        det = det_fn(diag, uppr)
+        res = adjugate_solve_fn(diag, uppr, vec, shape)
+        res /= det
+        bad = det <= 0 if fallback else det == 0
+        if bool(bad.any()):
+            res = torch.where(bad, vec / diag, res)
     else:
         # Rebuild from diag so that the smoothing term eps is included.
         mat = torch.cat([diag, uppr])
@@ -406,35 +415,6 @@ def sym_solve(mat, vec, eps=None):
         return _solve_lu(mat, vec.unsqueeze(-1)).squeeze(-1)
 
     return utils.fast_movedim(res, 0, -1)
-
-
-def sym_solve_pd(mat, vec):
-    r"""Left matrix division for sparse symmetric positive-definite matrices.
-
-    For use as a block-Jacobi preconditioner in conjugate gradients, which
-    needs every block to be positive definite. Where a 3x3 block has a
-    determinant <= 0 (rank-deficient Gauss-Newton Hessian, float32 rounding),
-    this divides by the diagonal instead. Other sizes behave as `sym_solve`.
-
-    Parameters
-    ----------
-    mat : (..., M*(M+1)//2) tensor
-        [a00, a11, a22, a01, a02, a12] for M = 3.
-    vec : (..., M) tensor
-
-    Returns
-    -------
-    result : (..., M) tensor
-    """
-    res = sym_solve(mat, vec)
-    if vec.shape[-1] != 3:
-        return res
-    diag = utils.fast_movedim(mat[..., :3], -1, 0)
-    uppr = utils.fast_movedim(mat[..., 3:], -1, 0)
-    not_positive = (_sym_det3(diag, uppr) <= 0).unsqueeze(-1)
-    if bool(not_positive.any()):
-        res = torch.where(not_positive, vec / mat[..., :3], res)
-    return res
 
 
 def sym_det(mat):

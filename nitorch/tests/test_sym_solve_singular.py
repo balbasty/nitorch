@@ -8,7 +8,7 @@ diagonal in those voxels and leaves every other voxel unchanged.
 import pytest
 import torch
 
-from nitorch.core._linalg_sym import sym_solve, sym_solve_pd
+from nitorch.core._linalg_sym import sym_solve
 
 
 DEVICES = ['cpu']
@@ -61,35 +61,37 @@ def test_general_solve_keeps_exact_answer_for_indefinite_matrix(device):
 
 @pytest.mark.parametrize('device', DEVICES)
 def test_positive_definite_solve_uses_diagonal_for_indefinite_matrix(device):
-    """sym_solve_pd (CG preconditioners) uses vec / diag = [1, 1, 1] where det <= 0."""
+    """sym_solve(fallback=True) (CG preconditioners) uses vec / diag = [1, 1, 1] where det <= 0."""
     mat = torch.tensor(INDEFINITE, device=device)
     vec = torch.tensor(INDEFINITE_RHS, device=device)
-    result = sym_solve_pd(mat, vec).cpu()
+    result = sym_solve(mat, vec, fallback=True).cpu()
     assert torch.allclose(result, torch.tensor([[1.0, 1.0, 1.0]]), atol=1e-6)
 
 
 @pytest.mark.parametrize('device', DEVICES)
 def test_positive_definite_solve_matches_general_solve_for_spd(device):
-    """For SPD matrices sym_solve_pd gives the same answer as sym_solve."""
+    """For SPD matrices sym_solve(fallback=True) gives the same answer as sym_solve."""
     mat = torch.tensor([[2.0, 2.0, 2.0, 1.0, 0.0, 0.0]], device=device)
     vec = torch.tensor([[3.0, 3.0, 2.0]], device=device)
-    result = sym_solve_pd(mat, vec).cpu()
+    result = sym_solve(mat, vec, fallback=True).cpu()
     assert torch.allclose(result, torch.tensor([[1.0, 1.0, 1.0]]), atol=1e-6)
 
 
 def test_grid_multigrid_preconditioner_uses_positive_definite_solve(monkeypatch):
-    """solve_grid_fmg preconditions with sym_solve_pd, not the general solve."""
+    """solve_grid_fmg preconditions with sym_solve(fallback=True), not the general solve."""
     from nitorch import spatial
     from nitorch.spatial import _solvers
+
     calls = []
 
-    def counting(mat, vec):
-        calls.append(1)
-        return sym_solve_pd(mat, vec)
+    def counting(mat, vec, fallback=False):
+        calls.append(fallback)
+        return sym_solve(mat, vec, fallback=fallback)
 
-    monkeypatch.setattr(_solvers, 'sym_solve_pd', counting)
+    monkeypatch.setattr(_solvers, 'sym_solve', counting)
     hess = torch.rand(8, 8, 8, 6)
     hess[..., :3] += 2
     grad = torch.randn(8, 8, 8, 3)
     spatial.solve_grid_fmg(hess, grad, membrane=1e-3, bound='dft')
     assert len(calls) > 0
+    assert all(calls)
