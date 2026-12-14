@@ -6,6 +6,9 @@ fine voxel once: every coarse voxel sums the few fine voxels that its
 band of each axis names, weighted by the 1D matrix entries. The bands are
 built on the CPU by `_solvers._restrict_bands`.
 """
+from collections.abc import Sequence
+from typing import Any
+
 import torch
 
 METAL_SOURCE = '''
@@ -14,6 +17,11 @@ using namespace metal;
 // One thread per (batch, coarse voxel). Along each axis, coarse index i
 // reads the `width` fine indices and weights stored in its band row; short
 // rows are padded with index 0 and weight 0.
+//
+// A y-block thread reorder (as in _metal_svf.py, _metal_stencil.py,
+// _metal_cg.py, _metal_jac.py) was tried and measured here: no speed
+// change at 128^3 fine voxels, 3 channels, batch 2 (bandwidth-bound
+// already). Left out; see git history on this file for the tried version.
 kernel void restrict3(device const float* x [[buffer(0)]],        // (batch, fx, fy, fz, channels)
                       device const int* index_x [[buffer(1)]],    // (cx, width_x)
                       device const float* weight_x [[buffer(2)]], // (cx, width_x)
@@ -72,7 +80,7 @@ ENABLED = hasattr(getattr(torch, 'mps', None), 'compile_shader')
 _library = None
 
 
-def _get_library():
+def _get_library() -> Any:
     """Compile the Metal shader on first use and return the cached library."""
     global _library
     if _library is None:
@@ -94,7 +102,8 @@ def can_use(x: torch.Tensor, dim: int) -> bool:
     return True
 
 
-def apply(x: torch.Tensor, bands, coarse_shape) -> torch.Tensor:
+def apply(x: torch.Tensor, bands: Sequence[tuple[torch.Tensor, torch.Tensor]],
+          coarse_shape: Sequence[int]) -> torch.Tensor:
     """The restriction of x to coarse_shape, one band per axis.
 
     x: (..., nx, ny, nz, K) float32 on mps, may be non-contiguous; it is not

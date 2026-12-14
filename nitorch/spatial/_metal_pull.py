@@ -7,6 +7,7 @@ reads 27 input voxels (3 per axis) and wraps indices periodically, so
 points outside the grid are kept, not masked.
 """
 import math
+from typing import Any
 
 import torch
 
@@ -28,6 +29,12 @@ inline float quadratic_weight(float d) {
     return 0.5f * t * t;
 }
 
+// The thread index i covers one output point, p = i within the batch item.
+//
+// A y-block thread reorder (as in _metal_svf.py, _metal_stencil.py,
+// _metal_cg.py, _metal_jac.py) was tried and measured here: no speed
+// change at 128^3 output points, 3 channels, batch 2 (bandwidth-bound
+// already). Left out; see git history on this file for the tried version.
 kernel void pull_quadratic_dft(device const float* inp [[buffer(0)]],
                                device const float* grid [[buffer(1)]],
                                device float* out [[buffer(2)]],
@@ -88,7 +95,7 @@ ENABLED = hasattr(getattr(torch, 'mps', None), 'compile_shader')
 _library = None
 
 
-def _get_library():
+def _get_library() -> Any:
     """Compile the Metal shader on first use and return the cached library."""
     global _library
     if _library is None:
@@ -96,7 +103,8 @@ def _get_library():
     return _library
 
 
-def can_use(x: torch.Tensor, grid: torch.Tensor, bound, order, dim: int) -> bool:
+def can_use(x: torch.Tensor, grid: torch.Tensor, bound: Any, order: Any,
+            dim: int) -> bool:
     """Return True when pull_quadratic_dft gives the same answer as grid_pull.
 
     x and grid must be float32 on mps and need no gradient. The case must be
