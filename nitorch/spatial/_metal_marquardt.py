@@ -43,7 +43,7 @@ kernel void add_marquardt(device float* hess [[buffer(0)]],
 
 # Set to False to switch the Metal path off (tests do this to compare
 # against the torch path).
-ENABLED = True
+ENABLED = hasattr(getattr(torch, 'mps', None), 'compile_shader')
 
 _library = None
 
