@@ -16,6 +16,7 @@ type='disp')`) and is then computed inside the kernel from `disp`, which
 removes the dense (3, 3, *spatial) tensor altogether.
 """
 import math
+from typing import Any
 
 import torch
 
@@ -177,7 +178,7 @@ class DispJacobian:
     (3, nx, ny, nz, 3) tensor that `grid_jacobian(disp, type='disp')`
     moved to channels first would give."""
 
-    def __init__(self, disp: torch.Tensor):
+    def __init__(self, disp: torch.Tensor) -> None:
         self.disp = disp
 
     def dense(self) -> torch.Tensor:
@@ -186,7 +187,7 @@ class DispJacobian:
         return jac.movedim(-2, 0)
 
 
-def _get_library():
+def _get_library() -> Any:
     """Compile the Metal shader on first use and return the cached library."""
     global _library
     if _library is None:
@@ -208,7 +209,8 @@ def can_use_disp(disp: torch.Tensor) -> bool:
     return True
 
 
-def can_use(jac, grad, hess, dim: int) -> bool:
+def can_use(jac: torch.Tensor | DispJacobian, grad: torch.Tensor | None,
+            hess: torch.Tensor | None, dim: int) -> bool:
     """True where the kernel gives what the torch path gives: a 3D lattice
     (`dim` == 3), float32 mps tensors without gradient, at most
     MAX_CHANNELS channels, `jac` (..., K, *spatial, 3) (or a
@@ -254,7 +256,9 @@ def can_use(jac, grad, hess, dim: int) -> bool:
     return True
 
 
-def apply(jac, grad, hess, dim: int):
+def apply(jac: torch.Tensor | DispJacobian, grad: torch.Tensor | None,
+          hess: torch.Tensor | None,
+          dim: int) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """J'g and J'HJ for what `can_use` accepts; none of the inputs is
     modified. Returns (out_g, out_h): out_g (..., *spatial, 3) and out_h
     (..., *spatial, 6) new tensors, None where `grad` or `hess` is None."""

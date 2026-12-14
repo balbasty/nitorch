@@ -11,6 +11,7 @@ then adds the rows in a fixed order, so the result is the same in every run
 (no atomics).
 """
 import math
+from typing import Any
 
 import torch
 
@@ -108,7 +109,7 @@ kernel void affine_grid_backward_3d(
 _library = None
 
 
-def _get_library():
+def _get_library() -> Any:
     """Compile the Metal shader on first use and return the cached library."""
     global _library
     if _library is None:
@@ -116,7 +117,8 @@ def _get_library():
     return _library
 
 
-def can_use(grad: torch.Tensor, hess, grid, dim: int) -> bool:
+def can_use(grad: torch.Tensor, hess: torch.Tensor | None,
+            grid: torch.Tensor | None, dim: int) -> bool:
     """True when `apply` gives the answer of the torch `affine_grid_backward`:
     3D, float32 on mps, `grad` of shape (..., nx, ny, nz, 3), `hess` None or
     (..., nx, ny, nz, 6), `grid` None or (nx, ny, nz, 3), none of them
@@ -143,7 +145,9 @@ def group_count(voxels: int) -> int:
                       math.ceil(voxels / (GROUP_SIZE * VOXELS_PER_THREAD))))
 
 
-def apply(grad: torch.Tensor, hess, grid):
+def apply(grad: torch.Tensor, hess: torch.Tensor | None,
+          grid: torch.Tensor | None,
+          ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """(g, hblocks) of the torch `affine_grid_backward`, for what `can_use`
     accepts.
 

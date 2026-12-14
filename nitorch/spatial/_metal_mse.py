@@ -19,6 +19,8 @@ The sums are accumulated in a fixed order (per thread, then per SIMD group,
 then per threadgroup, then the partial sums by torch), so the same inputs give
 the same bits on every call. They differ from torch's `sum` in the last bits.
 """
+from typing import Any
+
 import torch
 
 #: Threads per group, and the numbers each thread adds up: a group covers
@@ -146,7 +148,7 @@ ENABLED = False
 _library = None
 
 
-def _get_library():
+def _get_library() -> Any:
     """Compile the Metal shader on first use and return the cached library."""
     global _library
     if _library is None:
@@ -158,7 +160,8 @@ def _groups(nvox: int) -> int:
     return (nvox + CHUNK - 1) // CHUNK
 
 
-def can_use(moving, fixed, mask) -> bool:
+def can_use(moving: torch.Tensor, fixed: torch.Tensor,
+            mask: torch.Tensor | None) -> bool:
     """Contiguous float32 mps images and a mask of the same shape."""
     if not ENABLED or mask is None:
         return False
@@ -174,7 +177,8 @@ def can_use(moving, fixed, mask) -> bool:
     return fixed.numel() > 0
 
 
-def moments(fixed, mask, rows: int, nvox: int):
+def moments(fixed: torch.Tensor, mask: torch.Tensor, rows: int,
+            nvox: int) -> torch.Tensor:
     """(rows, 2): sum(w f) and sum(w f f) per row."""
     groups = _groups(nvox)
     out = torch.empty(rows * groups * 2, dtype=torch.float32, device=fixed.device)
@@ -183,7 +187,9 @@ def moments(fixed, mask, rows: int, nvox: int):
     return out.reshape(rows, groups, 2).sum(1)
 
 
-def residual_sums(moving, fixed, mask, mean, rows: int, nvox: int):
+def residual_sums(moving: torch.Tensor, fixed: torch.Tensor,
+                  mask: torch.Tensor, mean: torch.Tensor, rows: int,
+                  nvox: int) -> torch.Tensor:
     """(rows, 2): sum(w (f - mean)^2) and sum(w (m - f)^2) per row.
     `mean` is (rows,) float32."""
     groups = _groups(nvox)
@@ -194,8 +200,11 @@ def residual_sums(moving, fixed, mask, mean, rows: int, nvox: int):
     return out.reshape(rows, groups, 2).sum(1)
 
 
-def grad_hess(moving, fixed, mask, lam, total, nvox: int,
-              want_grad: bool, want_hess: bool):
+def grad_hess(moving: torch.Tensor, fixed: torch.Tensor, mask: torch.Tensor,
+              lam: torch.Tensor, total: torch.Tensor, nvox: int,
+              want_grad: bool,
+              want_hess: bool,
+              ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Gradient (m - f) w lam / total and Hessian lam w / total, each with the
     shape of the images (None when not wanted). `lam` and `total` are
     (rows,) float32."""

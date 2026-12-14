@@ -6,6 +6,8 @@ The matrix is passed as a device buffer (a contiguous float32 mps tensor
 with the rows 0-2 of the affine). It is never read on the host, so the
 host does not wait for queued GPU work.
 """
+from typing import Any
+
 import torch
 
 # Metal source. Matrix layout: mat is 3 rows of 4 floats (row-major),
@@ -93,7 +95,7 @@ ENABLED = hasattr(getattr(torch, 'mps', None), 'compile_shader')
 _library = None
 
 
-def _get_library():
+def _get_library() -> Any:
     """Compile the Metal shaders on first use and return the cached library."""
     global _library
     if _library is None:
@@ -101,7 +103,7 @@ def _get_library():
     return _library
 
 
-def can_use_grid(mat: torch.Tensor, shape: list, jitter) -> bool:
+def can_use_grid(mat: torch.Tensor, shape: list, jitter: Any) -> bool:
     """Return True when affine_grid_metal gives the same answer as affine_grid.
 
     mat must be float32 on mps, with shape (3, 4) or (4, 4) (no batch axis),
@@ -167,7 +169,8 @@ def can_use_matvec(affine: torch.Tensor, vector: torch.Tensor) -> bool:
     return True
 
 
-def affine_matvec_metal(affine: torch.Tensor, vector: torch.Tensor) -> torch.Tensor:
+def affine_matvec_metal(affine: torch.Tensor,
+                        vector: torch.Tensor) -> torch.Tensor:
     """Apply a (3, 4) affine to euclidean points on mps (float32).
 
     affine: float32 on mps, shape (3, 4); out = affine[:, :3] @ v + affine[:, 3].
@@ -209,7 +212,8 @@ def can_use_jacobian_chain(matrix: torch.Tensor, jac: torch.Tensor,
     return True
 
 
-def _jacobian_layout(jac: torch.Tensor, point_count: int):
+def _jacobian_layout(jac: torch.Tensor,
+                     point_count: int) -> tuple[torch.Tensor, int, int]:
     """(tensor, point_stride, row_stride) to read the (..., 3, 3) Jacobian
     without a copy when its memory is (..., 3, 3) or (3, ..., 3) (the second
     is what `grid_jacobian` returns); otherwise a contiguous copy."""
