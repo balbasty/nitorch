@@ -174,21 +174,10 @@ def emmi_prepare(moving, fixed, weights, prior, dim):
     return moving, fixed, weights, prior, shape
 
 
-def _double(x):
-    """Cast a (small) tensor to float64, for a test or a printout
-    (a plain number is returned as is).
-
-    mps has no float64: such a tensor is moved to the CPU first.
-    """
-    if not torch.is_tensor(x):
-        return x
-    return x.cpu().double() if x.device.type == 'mps' else x.double()
-
-
 def _double_unless_mps(x):
-    """Cast a scalar loss to float64, except on mps (no float64 there:
-    it stays float32 on its device, like all other tensors of the loss)."""
-    return x if x.device.type == 'mps' else x.double()
+    """Cast a scalar loss to float64, except on a device that has no
+    float64 (it stays single there, like all other tensors of the loss)."""
+    return x.double() if utils.device_supports_dtype(x.device, torch.double) else x
 
 
 def em_converged(ll, ll_prev, tolerance, nvox):
@@ -197,11 +186,14 @@ def em_converged(ll, ll_prev, tolerance, nvox):
     With a smoothed histogram, EM is not monotonic, so a decrease of the
     log-likelihood does not mean that it has converged: stop only when
     the absolute change is small (or the value is not finite).
+
+    `ll`, `ll_prev` and `nvox` may be plain numbers or (any-device)
+    tensors; the test itself always runs on the host.
     """
-    if not torch.isfinite(ll).all():
+    ll, ll_prev, nvox = float(ll), float(ll_prev), float(nvox)
+    if ll != ll or abs(ll) == float('inf'):
         return True
-    change = (_double(ll) - _double(ll_prev)).abs()
-    return bool((change <= _double(tolerance * nvox)).all())
+    return abs(ll - ll_prev) <= tolerance * nvox
 
 
 def emmi_hard(moving, fixed, dim=None, prior=None, fwhm=None, max_iter=32,
@@ -223,7 +215,7 @@ def emmi_hard(moving, fixed, dim=None, prior=None, fwhm=None, max_iter=32,
     # ------------------------------------------------------------------
     #           EM LOOP
     # ------------------------------------------------------------------
-    ll = torch.as_tensor(-float('inf'), dtype=torch.double)
+    ll = float('-inf')
     # buffers reused across EM iterations and by the final objective
     z = moving.new_empty([*batch, K, N])
     norm = moving.new_empty([*batch, 1, N])
@@ -252,7 +244,8 @@ def emmi_hard(moving, fixed, dim=None, prior=None, fwhm=None, max_iter=32,
         # --------------------------------------------------------------
         norm = add_tiny_(torch.sum(z, -2, keepdim=True, out=norm), Nb)
         z /= norm
-        ll = _double_unless_mps(norm.log_().mul_(weights).sum())
+        # only feeds the python `if` below: convert to a plain number now
+        ll = norm.log_().mul_(weights).sum().item()
 
         z *= weights
 
@@ -371,7 +364,7 @@ def emmi_soft(moving, fixed, dim=None, prior=None, fwhm=None, max_iter=32,
     # ------------------------------------------------------------------
     #           EM LOOP
     # ------------------------------------------------------------------
-    ll = torch.as_tensor(-float('inf'), dtype=torch.double)
+    ll = float('-inf')
     for n_iter in range(max_iter):
         ll_prev = ll
         # E-step: responsibilities q(𝑦ₙ = 𝑘 | 𝑥ₙ = 𝑗) ∝ 𝐻ⱼₖ (𝜇 ∘ 𝜙)ₙₖ
@@ -379,8 +372,9 @@ def emmi_soft(moving, fixed, dim=None, prior=None, fwhm=None, max_iter=32,
         norm = marginal(prior, out=norm)
         # q(𝑥ₙ = 𝑗) / (𝑯(𝜇 ∘ 𝜙))ₙⱼ
         resp = torch.div(fixed, norm, out=resp)
-        # norm is recomputed at the next iteration: take its log in place
-        ll = _double_unless_mps(norm.log_().mul_(fixed).sum())
+        # norm is recomputed at the next iteration: take its log in place.
+        # only feeds the python `if` below: convert to a plain number now
+        ll = norm.log_().mul_(fixed).sum().item()
         # M-step: N p(𝑥 = 𝑗, 𝑦 = 𝑘) = ∑ₙ q(𝑥ₙ = 𝑗) q(𝑦ₙ = 𝑘 | 𝑥ₙ = 𝑗)
         prior0 = prior * torch.matmul(resp, moving.transpose(-1, -2))
         prior = prior0.add_(tiny)
