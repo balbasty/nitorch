@@ -10,6 +10,7 @@ import torch
 
 from nitorch import spatial
 from nitorch.cli import cli
+from nitorch.core import utils
 from nitorch.tools.registration.losses.utils_gmm2 import make_features, m_step
 from nitorch.tools.registration.pairwise_preproc import load_image
 
@@ -49,7 +50,10 @@ def test_gmm_m_step_on_mps_matches_cpu():
     z = torch.rand(20, 20, 20, 3, generator=g).softmax(-1)
     on_cpu = m_step(make_features(x, y, 3), z, 3)
     x, y, z = x.to('mps'), y.to('mps'), z.to('mps')
-    on_mps = m_step(make_features(x, y, 3), z, 3)
+    # the caller decides host_accumulate; sum_outer can't probe its own
+    # device (it's torch.jit.script'd, see device_supports_dtype's docstring)
+    host_accumulate = not utils.device_supports_dtype(x.device, torch.double)
+    on_mps = m_step(make_features(x, y, 3), z, 3, host_accumulate=host_accumulate)
     for stat_mps, stat_cpu in zip(on_mps, on_cpu):
         assert stat_mps.device.type == 'mps'
         assert stat_mps.dtype == torch.float32

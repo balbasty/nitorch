@@ -160,7 +160,11 @@ def fit_gmm2(x: Tensor, y: Tensor, bins: int = 6, max_iter: int = 20,
     """
     if z is None and not theta:
         theta = init_gmm2(x, y, bins, dim, mask)
-    return _fit_gmm2(x, y, max_iter, dim, z, theta, update, mask)
+    # the (tiny) sufficient statistics are accumulated in double
+    # precision; on a device with no double, do that step on the CPU
+    host_accumulate = not utils.device_supports_dtype(x.device, torch.double)
+    return _fit_gmm2(x, y, max_iter, dim, z, theta, update, mask,
+                      host_accumulate=host_accumulate)
 
 
 @torch.jit.script
@@ -257,7 +261,7 @@ def make_features(x, y, ndim: int, mask: Optional[Tensor] = None) -> Tensor:
 
 
 @torch.jit.script
-def sum_outer(f, z, chunk: int = 4096) -> Tensor:
+def sum_outer(f, z, chunk: int = 4096, host_accumulate: bool = False) -> Tensor:
     """Sum of outer products across voxels: `sum_n f[n, :, None] * z[n]`
 
     A single (batched) matrix product, accumulated in double precision
@@ -267,10 +271,15 @@ def sum_outer(f, z, chunk: int = 4096) -> Tensor:
     ----------
     f : (..., N, F) tensor
     z : (..., N, K) tensor
+    host_accumulate : bool, default=False
+        Accumulate the (small) chunk sums on the CPU instead of on
+        `f`'s device. Set this when the device has no double precision
+        (e.g. mps); the caller decides, since this function is scripted
+        and cannot itself probe the device.
 
     Returns
     -------
-    s : (..., F, K) double tensor (on the CPU if the inputs are on mps)
+    s : (..., F, K) double tensor (on the CPU if `host_accumulate`)
     """
     n = f.shape[-2]
     nchunk = n // chunk
@@ -282,8 +291,7 @@ def sum_outer(f, z, chunk: int = 4096) -> Tensor:
         f[..., :nfull, :].reshape(fbatch + [nchunk, chunk, nf]).transpose(-1, -2),
         z[..., :nfull, :].reshape(zbatch + [nchunk, chunk, nk]),
     )
-    if s.device.type == 'mps':
-        # mps has no float64: accumulate the (small) chunk sums on the CPU
+    if host_accumulate:
         s = s.cpu()
     s = s.sum(-3, dtype=torch.double)
     if nfull < n:
@@ -317,7 +325,8 @@ def load_cov(xvar, yvar, cov, alpha: float = 1e-10):
 
 
 @torch.jit.script
-def m_step(f, z, ndim: int, alpha: float = 1e-10, prior_weight: float = 1e-8):
+def m_step(f, z, ndim: int, alpha: float = 1e-10, prior_weight: float = 1e-8,
+           host_accumulate: bool = False):
     """
 
     Parameters
@@ -338,6 +347,9 @@ def m_step(f, z, ndim: int, alpha: float = 1e-10, prior_weight: float = 1e-8):
         tiny proportion) instead of 0/0 = NaN, which happens in single
         precision when responsibilities underflow (e.g., more classes
         than tissues).
+    host_accumulate : bool, default=False
+        Forwarded to `sum_outer`: accumulate its (small) chunk sums on
+        the CPU, for a device with no double precision.
 
     Returns
     -------
@@ -346,7 +358,7 @@ def m_step(f, z, ndim: int, alpha: float = 1e-10, prior_weight: float = 1e-8):
     zbatch: List[int] = z.shape[:-ndim-1]
     z2 = z.reshape(zbatch + [f.shape[-2], z.shape[-1]])
     # (tiny) statistics are processed in double precision
-    s = sum_outer(f, z2)
+    s = sum_outer(f, z2, host_accumulate=host_accumulate)
     s = s + prior_weight * s.sum(-1, keepdim=True)
     for _ in range(ndim):
         s = s.unsqueeze(-2)
@@ -385,7 +397,7 @@ def sum_weights(x, y, mask: Optional[Tensor], ndim: int):
 @torch.jit.script
 def em_loop(max_iter: int, x, y, xmean, ymean, xvar, yvar, cov, prior,
             ndim: int, mask: Optional[Tensor] = None,
-            f: Optional[Tensor] = None):
+            f: Optional[Tensor] = None, host_accumulate: bool = False):
     # print('')
     nmsk = sum_weights(x, y, mask, ndim)
     if f is None:
@@ -395,7 +407,8 @@ def em_loop(max_iter: int, x, y, xmean, ymean, xvar, yvar, cov, prior,
     nll /= nmsk
     nll_max = nll_prev = nll
     for nit in range(max_iter):
-        xmean, ymean, xvar, yvar, cov, prior = m_step(f, z, ndim)
+        xmean, ymean, xvar, yvar, cov, prior = m_step(
+            f, z, ndim, host_accumulate=host_accumulate)
         nll, z = e_step(x, y, xmean, ymean, xvar, yvar, cov, prior, mask=mask)
         nll /= nmsk
 
@@ -423,7 +436,8 @@ def em_loop(max_iter: int, x, y, xmean, ymean, xvar, yvar, cov, prior,
 def _fit_gmm2(x: Tensor, y: Tensor, max_iter: int = 20,
               dim: Optional[int] = None, z: Optional[Tensor] = None,
               theta: Optional[Dict[str, Tensor]] = None,
-              update: str = 'em', mask: Optional[Tensor] = None
+              update: str = 'em', mask: Optional[Tensor] = None,
+              host_accumulate: bool = False
               ) -> Dict[str, Tensor]:
     # Fit a 2D Gaussian mixture model
     if dim is None:
@@ -438,7 +452,8 @@ def _fit_gmm2(x: Tensor, y: Tensor, max_iter: int = 20,
 
     if z is not None:
         f = make_features(x, y, dim, mask)
-        xmean, ymean, xvar, yvar, cov, prior = m_step(f, z, dim)
+        xmean, ymean, xvar, yvar, cov, prior = m_step(
+            f, z, dim, host_accumulate=host_accumulate)
         corr = cov / (xvar * yvar).sqrt()
     elif theta is not None:
         xmean = theta.pop('xmean')
@@ -459,7 +474,7 @@ def _fit_gmm2(x: Tensor, y: Tensor, max_iter: int = 20,
     elif update.lower() == 'em':
         nll, z, xmean, ymean, xvar, yvar, cov, prior = \
             em_loop(max_iter, x, y, xmean, ymean, xvar, yvar, cov, prior,
-                    dim, mask=mask, f=f)
+                    dim, mask=mask, f=f, host_accumulate=host_accumulate)
         # em_loop already returns the per-voxel (normalised) nll
     elif z is None:
         raise ValueError('update == "m" requires z')
