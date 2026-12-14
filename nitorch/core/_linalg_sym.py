@@ -430,6 +430,8 @@ def sym_solve_pd(mat, vec):
     -------
     result : (..., M) tensor
     """
+    if _metal_sym_solve.can_use(mat, vec, None):
+        return _metal_sym_solve.sym_solve3(mat, vec, positive_definite=True)
     res = sym_solve(mat, vec)
     if vec.shape[-1] != 3:
         return res

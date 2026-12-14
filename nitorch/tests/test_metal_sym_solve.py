@@ -57,9 +57,9 @@ def solve_calls(monkeypatch):
     calls = []
     original = _metal_sym_solve.sym_solve3
 
-    def counting_kernel(mat, vec):
+    def counting_kernel(mat, vec, **options):
         calls.append(1)
-        return original(mat, vec)
+        return original(mat, vec, **options)
 
     monkeypatch.setattr(_metal_sym_solve, 'sym_solve3', counting_kernel)
     return calls
