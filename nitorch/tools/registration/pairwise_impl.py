@@ -349,10 +349,13 @@ def _affine_step_size(affine, targets):
         w = _image_weights(image)
         dim = w.dim()
         total = w.sum()
-        coords = [torch.arange(n, dtype=w.dtype, device=w.device).reshape(
+        # moments need more precision than the (float32) mask weights:
+        # compute them widest the device allows (double, or float32 on mps)
+        dtype = regutils.wide_dtype(w.device)
+        coords = [torch.arange(n, dtype=dtype, device=w.device).reshape(
                   [n if d == i else 1 for i in range(dim)])
                   for d, n in enumerate(w.shape)]
-        mom = torch.zeros([dim + 1, dim + 1], dtype=w.dtype,
+        mom = torch.zeros([dim + 1, dim + 1], dtype=dtype,
                           device=w.device)
         mom[-1, -1] = 1
         for d in range(dim):
@@ -405,8 +408,11 @@ def _nonlin_step_size(nonlin, targets):
     stats = []
     for image, _ in targets:
         w = _image_weights(image)
-        vox2world = image.affine.to(device=w.device, dtype=w.dtype)
-        lat2world = lat2world.to(device=w.device, dtype=w.dtype)
+        # moments need more precision than the (float32) mask weights:
+        # compute them widest the device allows (double, or float32 on mps)
+        dtype = regutils.wide_dtype(w.device)
+        vox2world = image.affine.to(device=w.device, dtype=dtype)
+        lat2world = lat2world.to(device=w.device, dtype=dtype)
         if list(w.shape) == lattice and torch.allclose(vox2world, lat2world):
             weights = w
         else:
