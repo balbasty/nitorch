@@ -376,9 +376,11 @@ def sym_solve(mat, vec, eps=None, fallback=False):
     -------
     result : (..., M) tensor
     """
-    # On mps, one Metal kernel replaces many small GPU operations.
+    # On mps, one Metal kernel replaces many small GPU operations. It
+    # takes the same det<=0-vs-det==0 fallback choice as the plain-torch
+    # path below (positive_definite mirrors fallback).
     if _metal_sym_solve.can_use(mat, vec, eps):
-        return _metal_sym_solve.sym_solve3(mat, vec)
+        return _metal_sym_solve.sym_solve3(mat, vec, positive_definite=fallback)
 
     # make the vector dimension first so that the code is less ugly
     mat, vec = utils.to_max_backend(mat, vec)

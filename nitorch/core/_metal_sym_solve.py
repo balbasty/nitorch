@@ -21,6 +21,7 @@ kernel void sym_solve3(device const float* mat [[buffer(0)]],
                        device const float* vec [[buffer(1)]],
                        device float* out [[buffer(2)]],
                        constant int& count [[buffer(3)]],  // number of voxels
+                       constant int& positive_definite [[buffer(4)]],  // 1: det <= 0 uses the diagonal
                        uint i [[thread_position_in_grid]]) {
     if ((int)i >= count) return;
     device const float* m = mat + 6 * i;
@@ -44,6 +45,15 @@ kernel void sym_solve3(device const float* mat [[buffer(0)]],
     float r1 = (a02 * a12 - a22 * a01) * v0 + (a00 * a22 - a02 * a02) * v1 + (a01 * a02 - a00 * a12) * v2;
     float r2 = (a01 * a12 - a11 * a02) * v0 + (a01 * a02 - a00 * a12) * v1 + (a00 * a11 - a01 * a01) * v2;
 
+    // A determinant that cancels to exactly zero falls back to dividing by
+    // the diagonal, as the CPU code does. CG preconditioners also need a
+    // positive-definite block, so with positive_definite set det < 0 does too.
+    if (det == 0.0f || (positive_definite != 0 && det < 0.0f)) {
+        out[3 * i] = v0 / a00;
+        out[3 * i + 1] = v1 / a11;
+        out[3 * i + 2] = v2 / a22;
+        return;
+    }
     out[3 * i] = r0 / det;
     out[3 * i + 1] = r1 / det;
     out[3 * i + 2] = r2 / det;
@@ -90,12 +100,16 @@ def can_use(mat: torch.Tensor, vec: torch.Tensor, eps: float | None) -> bool:
     return True
 
 
-def sym_solve3(mat: torch.Tensor, vec: torch.Tensor) -> torch.Tensor:
+def sym_solve3(mat: torch.Tensor, vec: torch.Tensor,
+               positive_definite: bool = False) -> torch.Tensor:
     """Solve mat @ x = vec for x at every voxel, on mps (float32).
 
     mat: float32 on mps, shape (..., 6) as [a00, a11, a22, a01, a02, a12];
         may be non-contiguous. The caller's tensor is not modified.
     vec: float32 on mps, shape (..., 3), same leading shape as mat.
+    positive_definite: if True, a voxel with det <= 0 divides by the
+        diagonal (as sym_solve(fallback=True)); otherwise only det == 0
+        does.
     Returns a new float32 tensor on mps with shape (..., 3).
     """
     mat = mat.contiguous()
@@ -106,5 +120,6 @@ def sym_solve3(mat: torch.Tensor, vec: torch.Tensor) -> torch.Tensor:
     # The voxel count goes in as a plain Python int: building a tensor from
     # Python numbers on mps would make the host wait for all queued GPU work.
     out = torch.empty((voxel_count, 3), dtype=torch.float32, device='mps')
-    _get_library().sym_solve3(mat, vec, out, voxel_count, threads=voxel_count)
+    _get_library().sym_solve3(mat, vec, out, voxel_count, int(positive_definite),
+                              threads=voxel_count)
     return out.reshape(*leading_shape, 3)
