@@ -150,7 +150,7 @@ kernel void cg_update_direction(
 
 # Set to False to switch the fused cg off (tests do this to compare against
 # the unfused mps path).
-ENABLED = True
+ENABLED = hasattr(getattr(torch, 'mps', None), 'compile_shader')
 
 # Compiled on the first call of a kernel, then kept here.
 _library = None

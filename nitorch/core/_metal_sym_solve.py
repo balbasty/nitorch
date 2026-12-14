@@ -62,7 +62,7 @@ kernel void sym_solve3(device const float* mat [[buffer(0)]],
 
 # Set to False to switch the Metal path off (tests do this to compare
 # against sym_solve).
-ENABLED = True
+ENABLED = hasattr(getattr(torch, 'mps', None), 'compile_shader')
 
 # Compiled on the first call of sym_solve3, then kept here.
 _library = None

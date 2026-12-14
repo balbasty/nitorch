@@ -82,7 +82,7 @@ kernel void pull_quadratic_dft(device const float* inp [[buffer(0)]],
 
 # Set to False to switch the Metal path off (tests do this to compare
 # against grid_pull).
-ENABLED = True
+ENABLED = hasattr(getattr(torch, 'mps', None), 'compile_shader')
 
 # Compiled on the first call of pull_quadratic_dft, then kept here.
 _library = None
