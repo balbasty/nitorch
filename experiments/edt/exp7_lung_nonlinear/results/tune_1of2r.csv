@@ -1,0 +1,2 @@
+key,case,method,mode,vx,reg,sec,n_eval,it_aff,it_vel,error,sec_per_it,tre_mean,tre_median,tre_p95,negj_lab,detj_min,detj_med,detj_p01,detj_p99,negj_roi,sdlogj_roi,aff_det,aff_scale,sv1,sv2,sv3,rss_mb
+058|edt_c|frozen|8|f1000,058,edt_c,frozen,8,f1000,239.131,361,80,16,,2.49094,9.34045,8.36632,19.9326,0,0.492597,0.558878,0.515899,0.592783,0,0.0239137,0.572178,0.830189,0.988162,0.779516,0.74281,1734.57

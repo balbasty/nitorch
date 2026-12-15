@@ -1,0 +1,1 @@
+{"vx": 8.0, "reg": "f100", "why": "best mean TRE on both tuning cases (051: 1.59 vs affine 2.26; 058: 6.52 vs 9.52), no det J <= 0 at label voxels"}
