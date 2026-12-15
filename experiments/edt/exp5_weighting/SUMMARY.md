@@ -41,3 +41,27 @@ Plots in `results/`: `a_lambda.png`, `a_prior_dof.png`, `b_nonlinear.png`, `c_fo
 
 ## Runtime
 About 95 min of compute over 2 single-threaded workers, on an oversubscribed 4-core machine (Exp 4 and a C++ build ran at the same time). Peak RSS was 3.3 GB per process (b, 8 in-process runs); most runs stayed under 2 GB. Data and logs are in `/home/user/data/exp56`, not in git.
+
+## Library validation of local modulation (branch `claude/feat/edt-local-jacobian`)
+A reduced Exp 5b re-run with the library implementation instead of the experiment monkeypatch. Settings:
+- compiled C backend, 2 threads;
+- seeds 0 and 1, u ∈ {4, 8} mm;
+- Cauchy loss, `@affine similitude`, `@nonlin svf -v 2 mm`.
+
+Files are in `results/lib_validation/` (`b_lib.csv`, plus `b_lib_levels.csv` per pyramid level). In the `modulation` column:
+- `affine`: the #291 affine-only factor;
+- `local`: the local factor with **exact** derivatives (now the internal `LOCAL_DERIVATIVES='exact'`);
+- `cheap`: the local factor held fixed in the derivatives (now the **default**, `'frozen'`).
+
+| u | seed | TRE0 | TRE affine-only | TRE exact | TRE frozen (default) | scale/true (aff / exact / frozen) |
+|---|---|---|---|---|---|---|
+| 4 | 0 | 1.94 | 7.38 | 1.00 | 1.06 | 1.05 / 0.99 / 0.92 |
+| 4 | 1 | 5.20 | 10.33 | 1.55 | 1.04 | 1.28 / 1.24 / 1.03 |
+| 8 | 0 | 4.09 | 8.16 | 2.15 | 1.74 | 1.60 / 1.09 / 0.90 |
+| 8 | 1 | 6.16 | 9.72 | 2.26 | 1.50 | 1.66 / 1.27 / 1.04 |
+| **mean** | | | **8.90** | **1.74** | **1.33** | 1.40 / 1.14 / 0.97 |
+
+TRE is the mean centreline error in mm.
+
+- Exact derivatives let the warp stretch along the normal at label voxels: det J has median 3.5 there and reaches 31, and the scale overshoots by 10–14%. Frozen derivatives give the best TRE and scale.
+- Time per iteration (level-0 `do_vel` with gradient): 0.33 s affine-only, 0.44 s for both local modes.
