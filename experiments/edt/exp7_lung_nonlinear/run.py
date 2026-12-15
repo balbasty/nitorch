@@ -71,8 +71,8 @@ CHOSEN_PATH = f'{RES}/chosen.json'
 
 # Run (CPU time): all 9 methods on case 006 (cpd killed after ~10 min,
 # not finished); then `./run_main.sh --only 'edt_c|' 'edt|'` (the six
-# one-sided EDT methods) on the following test cases, in order, until the
-# time budget ran out.
+# one-sided EDT methods) and `./run_main.sh --only 'edt_sym|'` on all 10
+# test cases. Point baselines: case 006 only (chamfer; cpd unfinished).
 METHODS = ['edt_c|frozen', 'edt_c|aff', 'edt_c|exact',
            'edt|frozen', 'edt|aff', 'edt|exact',
            'edt_sym|frozen', 'cham_skel', 'cpd']
