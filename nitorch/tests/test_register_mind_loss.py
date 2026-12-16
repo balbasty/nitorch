@@ -188,3 +188,74 @@ def test_mind_loss_default_hessian_does_not_overshoot():
     _, _, h = loss.loss_grad_hess(w, f, dim=3)
     hi = h.reshape(-1).rsqrt()
     assert torch.linalg.eigvalsh(hi[:, None] * H * hi[None, :]).max() < 2
+
+
+# ----------------------------------------------------------------------
+#   lagged mode
+# ----------------------------------------------------------------------
+
+def _lagged_setup(n=16):
+    from nitorch.tools.registration.objects import Image
+    torch.manual_seed(0)
+    x = spatial.smooth(torch.randn(1, n, n, n, dtype=torch.double),
+                       fwhm=[4] * 3, dim=3)
+    fix = spatial.smooth(torch.randn(1, n, n, n, dtype=torch.double),
+                         fwhm=[4] * 3, dim=3) + x
+    mov = Image(x, bound='dct2', extrapolate=True)
+    mask = torch.zeros(1, n, n, n, dtype=torch.double)
+    mask[:, 4:-4, 4:-4, 4:-4] = 1
+    c, s = 0.955336489125606, 0.29552020666133955     # rotation of 0.3 rad
+    rot = torch.as_tensor([[c, -s, 0], [s, c, 0], [0, 0, 1]], dtype=torch.double)
+    c0 = (n - 1) / 2
+    idt = spatial.identity_grid([n] * 3, dtype=torch.double)
+    grid = lambda t: (idt - c0) @ rot.T + c0 + t
+    return mov, fix, mask, grid
+
+
+def test_mind_loss_lagged_translation_gradient_is_exact():
+    # MIND commutes with translations: the lagged gradient wrt a
+    # translation (in moving voxels) is the exact one
+    from nitorch.tools.registration import utils as regutils
+    mov, fix, mask, grid = _lagged_setup()
+    t0 = torch.as_tensor([.3, -.2, .1], dtype=torch.double)
+    lagged = losses.MINDLoss(lagged=True, lam=1.)
+    exact = losses.MINDLoss(lam=1.)
+    w = mov.pull(grid(t0))
+    ll, g, h = lagged.loss_grad_hess(w, fix, dim=3, mask=mask)
+    assert g.shape[0] == 6 and h.shape[0] in (1, 6) and (h >= 0).all()
+    mugrad = lagged.gradient_image(mov).pull_grad(grid(t0))
+    assert mugrad.shape == (6, 16, 16, 16, 3)
+    gl = regutils.jg(mugrad, g).sum([0, 1, 2])
+    _, g0 = exact.loss_grad(w, fix, dim=3, mask=mask)
+    ge = regutils.jg(mov.pull_grad(grid(t0)), g0).sum([0, 1, 2])
+    assert torch.allclose(gl, ge, rtol=1e-6, atol=1e-10)
+    eps = 1e-4
+    for d in range(3):
+        e = torch.zeros(3, dtype=torch.double)
+        e[d] = eps
+        fd = (lagged.loss(mov.pull(grid(t0 + e)), fix, dim=3, mask=mask) -
+              lagged.loss(mov.pull(grid(t0 - e)), fix, dim=3, mask=mask)) / (2 * eps)
+        assert torch.allclose(gl[d], fd, rtol=1e-3, atol=1e-8)
+
+
+def test_mind_loss_lagged_requires_fixed_lattice():
+    mov, fix, mask, grid = _lagged_setup()
+    lagged = losses.MINDLoss(lagged=True, lam=1.)
+    assert losses.MINDLoss().gradient_image(mov) is mov
+    with pytest.raises(RuntimeError):   # no evaluation yet
+        lagged.gradient_image(mov)
+    t0 = torch.zeros(3, dtype=torch.double)
+    lagged.loss_grad(mov.pull(grid(t0)), fix, dim=3, mask=mask)
+    assert lagged.gradient_image(mov) is not mov
+    with pytest.raises(NotImplementedError):
+        lagged.gradient_image(mov).pull_grad(grid(t0)[:8])
+    assert copy.deepcopy(lagged)._lag_grad is None
+
+
+def test_register_parse_mind_lagged():
+    opt = parser.parse(['@loss', 'mind', '--lagged'] + IMAGES)
+    assert opt.loss[0].lagged is True
+    opt = parser.parse(['@loss', 'mind'] + IMAGES)
+    assert not opt.loss[0].lagged
+    assert make_loss('mind', lagged=True).lagged
+    assert not make_loss('mind').lagged

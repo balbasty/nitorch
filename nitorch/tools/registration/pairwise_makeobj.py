@@ -640,6 +640,7 @@ def make_loss(loss, slicewise=False, **kwargs):
     presmooth, if 'mind' : float, default=1.5 (FWHM in voxels)
     hessian, if 'mind' : {'mix', 'probes', 'majorizer'}, default='mix'
     hessian_weight, if 'mind' : float, default=0.4
+    lagged, if 'mind' : bool, default=False
     weight, if 'mind' with base 'mse' : float or None
     patch, stride, kernel, if 'mind' with base 'lcc'
 
@@ -706,6 +707,8 @@ def make_loss(loss, slicewise=False, **kwargs):
             mind_kwargs['hessian'] = kwargs.pop('hessian')
         if kwargs.get('hessian_weight', None) is not None:
             mind_kwargs['hessian_weight'] = make_list(kwargs.pop('hessian_weight'))[0]
+        if kwargs.get('lagged', None) is not None:
+            mind_kwargs['lagged'] = bool(kwargs.pop('lagged'))
         if base in ('mse', 'l2'):
             mind_kwargs['lam'] = kwargs.pop('weight', None)
         else:

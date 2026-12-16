@@ -445,7 +445,7 @@ def build_losses(options, pyramids, device):
     losskeys = ('kernel', 'patch', 'bins', 'norm', 'fwhm', 'order',
                 'spline', 'weight', 'weighted', 'max_iter', 'slicewise',
                 'joint', 'stride', 'sigma', 'radius', 'base', 'presmooth',
-                'hessian', 'hessian_weight')
+                'hessian', 'hessian_weight', 'lagged')
     loadkeys = ('label', 'missing', 'world', 'affine', 'rescale',
                 'pad', 'bound', 'fwhm', 'mask', 'channels')
     imagekeys = ('pyramid', 'pyramid_method', 'discretize',

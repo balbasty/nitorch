@@ -154,11 +154,15 @@ usage:
                                             majorizer: |J|'L|J|1 = M (safe, too short steps)
                                             mix: D^(1-W) M^W
                 --hessian-weight W          Weight of the majorizer in `mix` [0.4]
+                --lagged                    Do not differentiate through the features of
+                                            the warped image: chain the derivatives with
+                                            their spatial gradients (exact Gauss-Newton,
+                                            no --hessian; affine/svf/shoot only)
             -w, --weight VAL|auto           Weight of the mse base loss [auto]
             -p, --patch *VAL [UNIT]         Patch size of the lcc base loss [10]
             Features of the moving image are recomputed on the warped image
             (no reorientation needed) and the gradient is backpropagated
-            through them; first-order optimizer only (default: lbfgs).
+            through them (unless --lagged).
                                         Inputs are label maps (binarized at 0.5, or one
                                         channel per label with -l); their distance maps
                                         (in mm) are computed internally, unless the input
@@ -588,6 +592,9 @@ loss.add_suboption('mind', 'hessian', ('--hessian',), nargs=1, default='mix',
 loss.add_suboption('mind', 'hessian_weight', ('--hessian-weight',), nargs=1,
                    default=0.4, convert=float,
                    help='Weight of the majorizer in the mixed Hessian')
+loss.add_suboption('mind', 'lagged', ('--lagged',), nargs='0', default=False,
+                   action=cli.Actions.store_true,
+                   help='Do not differentiate through the moving features')
 loss.add_suboption('mind', 'base', ('--base',), nargs=1, default='mse',
                    validation=cli.Validations.choice(['mse', 'lcc']),
                    help='Loss between MIND features')

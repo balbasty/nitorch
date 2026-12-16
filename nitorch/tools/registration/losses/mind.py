@@ -44,6 +44,21 @@ class MINDLoss(OptimizationLoss):
     do not), so that Gauss-Newton barely moves. By default
     (`hessian='mix'`), the geometric mix D^(1-a) M^a is returned, which
     gives well-scaled Gauss-Newton steps (see `hessian_weight`).
+
+    With `lagged=True`, the features of the moving image are still
+    recomputed on the warped image at each evaluation, but they are
+    not differentiated: they are treated as a (multi-channel) image
+    that moves with the transform. The derivatives are those of the base
+    loss with respect to the features, and the registration chains them
+    with the spatial gradients of the features (computed in the fixed
+    space), instead of those of the moving image. Since MIND commutes
+    with translations, this is exact for updates that are locally
+    constant over the support of the descriptor; it neglects how the
+    descriptor changes under small local rotations or stretches. The
+    Gauss-Newton Hessian is then the usual sum of outer products of the
+    feature gradients (one D x D block per voxel), with no probe or
+    majorizer. Only transforms whose warp is evaluated on the fixed
+    lattice (affine, svf, shoot) are supported.
     """
 
     order = 2       # diagonal Gauss-Newton Hessian (majorizer or estimate)
@@ -52,7 +67,7 @@ class MINDLoss(OptimizationLoss):
     def __init__(self, base='mse', fwhm=1, radius=0, presmooth=1.5,
                  bound='dct2', dim=None, hessian='mix', hessian_weight=0.4,
                  hessian_scale=1., probes=2, probe_smooth=3., seed=0,
-                 **base_kwargs):
+                 lagged=False, **base_kwargs):
         """
 
         Parameters
@@ -101,6 +116,11 @@ class MINDLoss(OptimizationLoss):
         seed : int, default=0
             Seed of the probes (fixed, so that the Hessian is the same
             across evaluations at the same point)
+        lagged : bool, default=False
+            Do not differentiate through the features of the warped
+            image: chain the derivatives wrt the features with their
+            spatial gradients (see class docstring). `hessian`,
+            `hessian_weight`, `probes` and `probe_smooth` are then unused.
         dim : int, optional
             Number of spatial dimensions
         base_kwargs : dict
@@ -121,6 +141,7 @@ class MINDLoss(OptimizationLoss):
         self.probes = probes
         self.probe_smooth = probe_smooth
         self.seed = seed
+        self.lagged = lagged
         if isinstance(base, str):
             base = base.lower()
             if base in ('mse', 'l2'):
@@ -131,6 +152,7 @@ class MINDLoss(OptimizationLoss):
                 raise ValueError(f'Unsupported base loss for MIND: {base}')
         self.base = base
         self._fixed_cache = None
+        self._lag_grad = None   # (warped image, dim) of the last evaluation
 
     # ------------------------------------------------------------------
     #   features
@@ -301,7 +323,8 @@ class MINDLoss(OptimizationLoss):
         new = cls.__new__(cls)
         memo[id(self)] = new
         for k, v in self.__dict__.items():
-            setattr(new, k, None if k == '_fixed_cache' else copy.deepcopy(v, memo))
+            setattr(new, k, None if k in ('_fixed_cache', '_lag_grad')
+                    else copy.deepcopy(v, memo))
         return new
 
     # ------------------------------------------------------------------
@@ -328,6 +351,80 @@ class MINDLoss(OptimizationLoss):
             fm = self.features(moving, dim)
         return self.base.loss(fm, ff, dim=dim, **kwargs)
 
+    def _lagged(self, moving, fixed, hess, **kwargs):
+        """Derivatives wrt the features of the warped image (lagged)"""
+        dim = kwargs.pop('dim', None) or self.dim or (fixed.dim() - 1)
+        kwargs['mask'] = self.erode_mask(kwargs.get('mask', None), dim)
+        ff = self.fixed_features(fixed, dim)
+        with torch.no_grad():
+            fm = self.features(moving, dim)
+        # kept to compute the feature gradients when they are requested
+        self._lag_grad = (moving.detach(), dim)
+        if hess:
+            ll, g, h = self.base.loss_grad_hess(fm, ff, dim=dim, **kwargs)
+            # diagonal part of the Hessian wrt the features
+            h = h[:fm.shape[0]]
+            if self.hessian_scale != 1:
+                h = h * self.hessian_scale
+            return ll, g, h
+        return self.base.loss_grad(fm, ff, dim=dim, **kwargs)
+
+    def feature_jvp(self, x, tangents, dim=None):
+        """Directional derivatives of the features of `x`.
+
+        Parameters
+        ----------
+        x : (C, *spatial) tensor
+            Image (e.g., warped moving image)
+        tangents : (C, *spatial, N) tensor
+            Directions (e.g., spatial gradients of the image)
+
+        Returns
+        -------
+        df : (C*K, *spatial, N) tensor
+            J_MIND(x) applied to each direction
+        """
+        dim = dim or self.dim or (x.dim() - 1)
+        # JVPs by the double-backward trick (the descriptor uses `out=`
+        # operations, which forward-mode AD does not support): the VJP
+        # u -> J'u is linear in u, and the gradient of <J'u, t> wrt u
+        # is J t.
+        n = tangents.shape[-1]
+        with torch.enable_grad():
+            x = x.detach().requires_grad_()
+            fm = self.features(x, dim)
+            u = torch.zeros_like(fm, requires_grad=True)
+            ju, = torch.autograd.grad(fm, x, u, create_graph=True)
+            out = []
+            for d in range(n):
+                df, = torch.autograd.grad(ju, u, tangents[..., d].to(x),
+                                          retain_graph=d < n - 1)
+                out.append(df)
+        return torch.stack(out, -1)
+
+    def gradient_image(self, moving):
+        """Image whose spatial gradients the registration chains with
+        the derivatives returned by the last call to `loss_grad` or
+        `loss_grad_hess`.
+
+        Parameters
+        ----------
+        moving : Image
+            Moving image
+
+        Returns
+        -------
+        moving : Image
+            `moving` itself, or (if `lagged`) a proxy whose `pull_grad`
+            returns the gradients of the features of the warped image,
+            expressed in moving voxels.
+        """
+        if not self.lagged:
+            return moving
+        if self._lag_grad is None:
+            raise RuntimeError('lagged MIND: no features were computed')
+        return _LaggedGradients(moving, self, *self._lag_grad)
+
     def loss_grad(self, moving, fixed, **kwargs):
         """
         Parameters
@@ -342,7 +439,10 @@ class MINDLoss(OptimizationLoss):
         ll : () tensor
         g : (C, *spatial) tensor
             Gradient with respect to the (warped) moving image
+            (if `lagged`: (K*C, *spatial), wrt its features)
         """
+        if self.lagged:
+            return self._lagged(moving, fixed, False, **kwargs)
         dim = kwargs.pop('dim', None) or self.dim or (fixed.dim() - 1)
         kwargs['mask'] = self.erode_mask(kwargs.get('mask', None), dim)
         ff = self.fixed_features(fixed, dim)
@@ -372,7 +472,10 @@ class MINDLoss(OptimizationLoss):
         h : (C, *spatial) tensor
             Diagonal Gauss-Newton Hessian (majorizer or estimate,
             see `hessian`)
+            (if `lagged`: g and h are (K*C, *spatial), wrt the features)
         """
+        if self.lagged:
+            return self._lagged(moving, fixed, True, **kwargs)
         dim = kwargs.pop('dim', None) or self.dim or (fixed.dim() - 1)
         mask = self.erode_mask(kwargs.get('mask', None), dim)
         kwargs['mask'] = mask
@@ -433,3 +536,35 @@ class MINDLoss(OptimizationLoss):
 
     def set_state(self, state):
         return self.base.set_state(state)
+
+
+class _LaggedGradients:
+    """Proxy of the moving image whose spatial gradients are those of
+    the features of the warped image (see `MINDLoss.gradient_image`).
+
+    The registration samples the gradients of the moving image at the
+    warp `psi` (fixed lattice -> moving voxels), grad_y mu(psi(x)): the
+    derivative of the warped image w = mu o psi when the moving image is
+    translated in moving voxels. If the features F = MIND(w) move with
+    the transform, their derivative under the same translation is
+    J_MIND(w) grad_y mu(psi(x)), which this proxy returns. It is the
+    exact derivative of the features under a translation (MIND commutes
+    with translations); the approximation (lag) is to use it for
+    displacements that vary across the support of the descriptor.
+    """
+
+    def __init__(self, image, loss, warped, dim):
+        self._image = image
+        self._loss = loss
+        self._warped = warped   # (C, *fixed)
+        self._dim = dim
+
+    def __getattr__(self, key):
+        return getattr(self._image, key)
+
+    def pull_grad(self, grid, rotate=False):
+        mugrad = self._image.pull_grad(grid, rotate=rotate)  # (C, *fixed, D)
+        if tuple(mugrad.shape[:-1]) != tuple(self._warped.shape):
+            raise NotImplementedError(
+                'lagged MIND: the warp must be sampled on the fixed lattice')
+        return self._loss.feature_jvp(self._warped, mugrad, self._dim)
