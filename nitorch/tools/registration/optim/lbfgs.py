@@ -39,6 +39,7 @@ class LBFGS(FirstOrder):
         self.last_grad = 0
 
     def reset_state(self):
+        self.reset_search()
         # state
         self.delta = []  # s
         self.delta_grad = []  # y

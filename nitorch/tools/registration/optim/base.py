@@ -130,7 +130,13 @@ class Optim:
         return self.iter(*args, **kwargs)
 
     def reset_state(self):
-        pass
+        self.reset_search()
+
+    def reset_search(self):
+        """Reset the state of the line search (e.g., its step-size memory)"""
+        search = getattr(self, '_search', None)
+        if search is not None:
+            search.reset_state()
 
     def update(self, step, param=None):
         """Apply a step to the current parameters"""

@@ -37,6 +37,11 @@ class LineSearch(OptimWrapper):
         kwargs['max_ls'] = 0
         super().__init__(*args, **kwargs)
 
+    def reset_state(self):
+        # A line search is owned by the optimizer it wraps, which resets
+        # it (see `Optim.reset_state`): do not reset that optimizer back.
+        pass
+
 
 class NoLineSearch(LineSearch):
     pass

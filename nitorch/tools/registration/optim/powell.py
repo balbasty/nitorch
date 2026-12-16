@@ -45,6 +45,7 @@ class Powell(ZerothOrder):
         return math.sqrt(max(tol, 0)) or 1e-9
 
     def reset_state(self):
+        self.reset_search()
         self.delta = None
 
     def step(self, param=None, closure=None, **kwargs):

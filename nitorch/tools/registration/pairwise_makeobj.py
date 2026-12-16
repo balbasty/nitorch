@@ -366,11 +366,14 @@ def make_nonlin_2d(plane, affine_ref, *args, **kwargs):
 # updates have become negligible.
 AFFINE_DISP_TOLERANCE = 1e-3
 NONLIN_DISP_TOLERANCE = 1e-2
+#: The Wolfe line search starts from the previous accepted step size times
+#: this factor (see `make_affine_optim`)
+STEP_MEMORY = 0.9
 
 
 def make_affine_optim(optim=None, order=None, line_search='wolfe', lr=None,
                       max_iter=50, tolerance=1e-5, crit='diff',
-                      disp_tolerance=None, **kwargs):
+                      disp_tolerance=None, step_memory=None, **kwargs):
     """Build an Optimizer for the affine model
 
     Parameters
@@ -400,6 +403,11 @@ def make_affine_optim(optim=None, order=None, line_search='wolfe', lr=None,
         RMS of the displacement it causes over the images the losses are
         evaluated on, in their voxels (current pyramid level). 0 disables
         it. Iterations stop as soon as either tolerance is met.
+    step_memory : float, default=STEP_MEMORY
+        Step-size memory of the Wolfe line search: each search starts
+        from the step size accepted by the previous one, multiplied by
+        this factor (slightly below 1), within [2**-16, 2**16]. The memory
+        is cleared at each pyramid level. 0 = off (always start at 1).
 
     Keyword Parameters
     ------------------
@@ -455,6 +463,7 @@ def make_affine_optim(optim=None, order=None, line_search='wolfe', lr=None,
 
     if line_search and not isinstance(affine_optim, (opt.Powell, opt.LBFGS)):
         affine_optim.search = line_search
+        _set_step_memory(affine_optim.search, step_memory)
 
     if disp_tolerance is None:
         disp_tolerance = AFFINE_DISP_TOLERANCE
@@ -466,7 +475,7 @@ def make_affine_optim(optim=None, order=None, line_search='wolfe', lr=None,
 def make_nonlin_optim(optim=None, order=None, line_search='wolfe', lr=None,
                       max_iter=50, tolerance=1e-5, crit='diff',
                       disp_tolerance=None, nonlin=None, penalty=None, voxel_size=None,
-                      preconditioner=None, **kwargs):
+                      preconditioner=None, step_memory=None, **kwargs):
     """Build an Optimizer for the affine model
 
     Parameters
@@ -497,6 +506,11 @@ def make_nonlin_optim(optim=None, order=None, line_search='wolfe', lr=None,
         over the images the losses are evaluated on, in their voxels
         (current pyramid level). 0 disables it. Iterations stop as soon
         as either tolerance is met.
+    step_memory : float, default=STEP_MEMORY
+        Step-size memory of the Wolfe line search: each search starts
+        from the step size accepted by the previous one, multiplied by
+        this factor (slightly below 1), within [2**-16, 2**16]. The memory
+        is cleared at each pyramid level. 0 = off (always start at 1).
     nonlin : NonlinModel, optional
         Nonlinear model, from which the penalty, voxel size and
         preconditioner can be guessed.
@@ -574,12 +588,22 @@ def make_nonlin_optim(optim=None, order=None, line_search='wolfe', lr=None,
 
     if line_search and not isinstance(nonlin_optim, (opt.Powell, opt.LBFGS)):
         nonlin_optim.search = line_search
+        _set_step_memory(nonlin_optim.search, step_memory)
 
     if disp_tolerance is None:
         disp_tolerance = NONLIN_DISP_TOLERANCE
     nonlin_optim.iter = opt.OptimIterator(max_iter=max_iter, tol=tolerance,
                                           stop=crit, disp_tol=disp_tolerance)
     return nonlin_optim
+
+
+def _set_step_memory(search, step_memory=None):
+    """Enable the step-size memory of a Wolfe line search"""
+    from .optim.wolfe import StrongWolfeLineSearch
+    if step_memory is None:
+        step_memory = STEP_MEMORY
+    if isinstance(search, StrongWolfeLineSearch):
+        search.store_value = float(step_memory) if step_memory else False
 
 
 def _rename_optim_kwargs(kwargs):

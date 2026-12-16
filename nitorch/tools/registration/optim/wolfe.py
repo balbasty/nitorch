@@ -5,6 +5,10 @@ from .linesearch import LineSearch
 import torch
 
 
+#: Default bounds of the step size stored by a line search with memory
+#: (relative to its initial step size).
+STEP_BOUNDS = (2. ** -16, 2. ** 16)
+
 #: Default relative tolerance on the loss below which the zoom phase of the
 #: strong Wolfe line search stops. Single-precision losses summed over
 #: millions of voxels are not resolved much below this.
@@ -432,7 +436,8 @@ class StrongWolfeLineSearch(LineSearch):
         return keys
 
     def __init__(self, optim=None, lr=1, c1=0, c2=0.9, tol=1e-9, max_iter=25,
-                 ftol=FTOL, store_value=False, **kwargs):
+                 ftol=FTOL, store_value=False, lr_bounds=STEP_BOUNDS,
+                 **kwargs):
         """
 
         Parameters
@@ -453,15 +458,40 @@ class StrongWolfeLineSearch(LineSearch):
             Relative tolerance on the loss for stopping the zoom phase
             early (see `StrongWolfe`). 0 disables this test.
         store_value : bool or float, default=False
-            Whether to store the successful parameter in `optim`.
-            If False, the original value is restored at the end of the
-            line search. If a float, the successful parameter is modulated
-            by that value before being stored.
+            Whether the accepted step size is the first step size tried
+            by the next search (step-size memory). If a float, the
+            accepted step size is multiplied by that value (typically
+            slightly below 1, so that the next search starts a bit short
+            and extrapolates if needed) before being stored. If False,
+            every search starts from `lr`.
+            This adapts to a search direction that is consistently too
+            long or too short (e.g., a poorly scaled Hessian), at no
+            cost when it is well scaled. The memory is cleared by
+            `reset_state` (e.g., at each pyramid level).
+        lr_bounds : (float, float), default=(2**-16, 2**16)
+            Bounds of the stored step size (relative to `lr`).
         """
         self.wolfe = StrongWolfe(lr=lr, c1=c1, c2=c2, tol=tol,
                                  max_iter=max_iter, ftol=ftol)
         super().__init__(optim, **kwargs)
         self.store_value = store_value
+        self.lr_bounds = tuple(lr_bounds)
+        self._lr0 = lr
+
+    def reset_state(self):
+        # forget the stored step size (do not reset the wrapped optimizer:
+        # it is the one that owns this line search)
+        self.wolfe.lr = self._lr0
+
+    def _store(self, step_size):
+        """Store the accepted step size as the next first trial"""
+        if not self.store_value or not step_size > 0:
+            # failed search: keep the current memory
+            return
+        factor = 1. if self.store_value is True else float(self.store_value)
+        lo, hi = self.lr_bounds
+        lr = step_size * factor
+        self.wolfe.lr = min(max(lr, lo * self._lr0), hi * self._lr0)
 
     c1 = _wrapped_prop('c1', 'wolfe')
     c2 = _wrapped_prop('c2', 'wolfe')
@@ -497,8 +527,7 @@ class StrongWolfeLineSearch(LineSearch):
         # bitwise those at which `loss` and `grad` were evaluated
         param.add_(delta, alpha=step_size)
 
-        if self.store_value:
-            self.wolfe.lr = step_size
+        self._store(step_size)
 
         if derivatives:
             # Only return derivatives evaluated at the new parameters: the

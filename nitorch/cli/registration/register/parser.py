@@ -286,6 +286,9 @@ usage:
     Common options:
         -l, --lr                        Learning rate [2nd order: 1, 1st order: 1e-3]
         -s, --line-search               Number of backtracking line search [wolfe]
+        -k, --step-memory F             Wolfe: start each search from the previous accepted
+                                        step size x F (clipped to [2^-16, 2^16], reset at
+                                        each pyramid level). 0 = always start at 1 [0.9]
         -t, --tolerance                 Tolerance for early stopping [1e-4]
         -c, --crit                      Stopping criterion: [diff], gain
         -d, --disp-tolerance            Tolerance for early stopping on the RMS displacement of
@@ -647,6 +650,10 @@ optim.add_option('fmg', ('-g', '--fmg'), nargs=1, default=2,
 optim.add_option('line_search', ('-s', '--line-search'), nargs=1,
                  default='wolfe', convert=number_or_str(int),
                  help='Number of backtracking line search')
+optim.add_option('step_memory', ('-k', '--step-memory'), nargs=1,
+                 convert=float, default=None,
+                 help='Wolfe line search: start from the previous step size '
+                      'times this factor (0 = always start at 1)')
 optim.add_option('tolerance', ('-t', '--tolerance'), nargs=1,
                  convert=float, default=1e-4, help='Tolerance for early stopping')
 optim.add_option('disp_tolerance', ('-d', '--disp-tolerance'), nargs=1,

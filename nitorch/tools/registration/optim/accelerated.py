@@ -18,6 +18,7 @@ class AcceleratedFirstOrder(FirstOrder):
         self.lr = lr
 
     def reset_state(self):
+        self.reset_search()
         self.delta = 0
 
 
@@ -84,6 +85,7 @@ class Nesterov(AcceleratedFirstOrder):
         self.momentum = self._momentum = momentum
 
     def reset_state(self):
+        self.reset_search()
         self.restart()
 
     def restart(self):
@@ -181,6 +183,7 @@ class OGM(AcceleratedFirstOrder):
         self._grad = 0
 
     def reset_state(self):
+        self.reset_search()
         self.restart()
 
     def restart(self):

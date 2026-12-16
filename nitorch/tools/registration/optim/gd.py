@@ -40,6 +40,7 @@ class ConjugateGradientDescent(FirstOrder):
         self.beta = getattr(self, beta)
 
     def reset_state(self):
+        self.reset_search()
         self.delta = 0
         self.grad = 0
 
