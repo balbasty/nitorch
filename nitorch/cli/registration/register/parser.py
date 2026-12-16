@@ -555,7 +555,9 @@ loss.add_suboption('sqz', 'weight', ('-w', '--weight'), nargs='1',
                    help='Weight of the loss (no automatic weighting)')
 loss.add_suboption('edt', 'sigma', ('-r', '--robust'), nargs='1',
                    default=None, convert=float,
-                   help='Scale of the robust (Cauchy) penalty [quadratic]')
+                   help='Robust half-Cauchy model (Student-t, nu=1), whose '
+                        'scale is MAP-estimated. The value is deprecated '
+                        'and ignored [half-normal]')
 loss.add_suboption('edt', weight_option)
 loss.add_suboption('mad', joint_option)
 loss.add_suboption('tuk', joint_option)
