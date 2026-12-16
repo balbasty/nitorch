@@ -67,10 +67,12 @@ class ConvBlock(tnn.Module):
     def __init__(self, in_channels, out_channels, norm='batch'):
         super().__init__()
         self.conv1 = tnn.Conv3d(in_channels, out_channels, kernel_size=3,
-                                padding=1, bias=False)
+                                padding=1, padding_mode='reflect',
+                                bias=False)
         self.norm1 = _norm_layer(norm, out_channels)
         self.conv2 = tnn.Conv3d(out_channels, out_channels, kernel_size=3,
-                                padding=1, bias=False)
+                                padding=1, padding_mode='reflect',
+                                bias=False)
         self.norm2 = _norm_layer(norm, out_channels)
         self.act = tnn.ReLU(inplace=True)
 
@@ -85,8 +87,11 @@ class AnatomixUNet(tnn.Module):
 
     A single (Conv3d -> Norm -> ReLU) "stem" maps `input_nc` to `ngf`
     channels; encoder/decoder channel counts then double at each of
-    `num_downs` levels. Skip connections concatenate encoder features into
-    the corresponding decoder level. A final, bias-free 3x3x3 convolution
+    `num_downs` levels. Skip connections concatenate encoder features
+    *before* the upsampled decoder features at the corresponding level, and
+    every convolution uses reflect padding, as in the reference
+    implementation (the checkpoint loads strictly either way, so getting
+    either of these wrong silently corrupts the features). A final, bias-free 3x3x3 convolution
     (no norm/activation after it) maps the last decoder level to
     `output_nc` raw feature channels.
 
@@ -128,7 +133,8 @@ class AnatomixUNet(tnn.Module):
         bottleneck_channels = ngf * (2 ** num_downs)
 
         self.stem = tnn.Sequential(
-            tnn.Conv3d(input_nc, ngf, kernel_size=3, padding=1, bias=False),
+            tnn.Conv3d(input_nc, ngf, kernel_size=3, padding=1,
+                       padding_mode='reflect', bias=False),
             _norm_layer(norm, ngf),
             tnn.ReLU(inplace=True),
         )
@@ -154,7 +160,8 @@ class AnatomixUNet(tnn.Module):
             self.decoders.append(ConvBlock(in_ch + skip_ch, skip_ch, norm=norm))
             in_ch = skip_ch
 
-        self.out_conv = tnn.Conv3d(in_ch, output_nc, kernel_size=3, padding=1, bias=False)
+        self.out_conv = tnn.Conv3d(in_ch, output_nc, kernel_size=3, padding=1,
+                                   padding_mode='reflect', bias=False)
 
     def forward(self, x):
         factor = 2 ** self.num_downs
@@ -179,7 +186,7 @@ class AnatomixUNet(tnn.Module):
 
         for upsample, decoder, skip in zip(self.upsamples, self.decoders, reversed(skips)):
             x = upsample(x)
-            x = torch.cat([x, skip], dim=1)
+            x = torch.cat([skip, x], dim=1)
             x = decoder(x)
 
         return self.out_conv(x)
