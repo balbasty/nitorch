@@ -72,9 +72,12 @@ def make_image(dat, mask=None, affine=None,
         in place of raw intensities (`dat` must be single-channel).
         `True` opts into automatically downloading the pretrained weights;
         a `str` is a local path to a pretrained `.pth` checkpoint; a
-        `dict` gives full control (`weights_path`, `auto_download`, and
-        architecture overrides `num_downs`/`ngf`/`output_nc`/`norm`/
-        `interp`/`pooling`). Disabled by default (`None`).
+        `dict` gives full control (`weights_path`, `auto_download`,
+        `clip`/`isotropic`/`feature_normalization`, and architecture
+        overrides `num_downs`/`ngf`/`output_nc`/`norm`/`interp`/
+        `pooling`). Disabled by default (`None`). Each level's intensities
+        are clipped at their (0.05, 99.5) percentiles and scaled to [0, 1]
+        before extraction, so `rescale` does not change the features.
         `mind` and `anatomix` may be enabled together: both are computed
         from the same raw intensities (never from each other's output) and
         their feature channels are concatenated.
@@ -143,7 +146,7 @@ def make_image(dat, mask=None, affine=None,
                         f"anatomix expects a single-channel image, got "
                         f"{raw.shape[0]} channels"
                     )
-                feats.append(extractor(raw[None])[0])
+                feats.append(extractor(raw[None], level.voxel_size.tolist())[0])
             level.dat = feats[0] if len(feats) == 1 else torch.cat(feats, dim=0)
 
     if discretize:

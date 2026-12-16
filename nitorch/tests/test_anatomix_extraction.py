@@ -3,6 +3,7 @@ import torch
 
 from nitorch._models.anatomix import extract_features, AnatomixWeightsError
 from nitorch._models.anatomix.unet import AnatomixUNet
+from nitorch._models.anatomix.preprocessing import isotropic_shape, minmax_normalize
 from nitorch._models.anatomix.weights import _normalize_download_url
 
 ARCH = dict(num_downs=2, ngf=4, output_nc=8)
@@ -31,11 +32,58 @@ def test_extract_features_standalone_no_registration_objects(fake_checkpoint):
     assert features.shape == (1, ARCH['output_nc'], 16, 16, 16)
 
 
-def test_extract_features_indivisible_spatial_shape_raises_clear_error(fake_checkpoint):
-    # num_downs=2 requires spatial dims divisible by 4; 15 is not
-    volume = torch.rand(1, 1, 15, 16, 16)
-    with pytest.raises(ValueError, match='divisible'):
-        extract_features(volume, weights_path=fake_checkpoint, **ARCH)
+def test_extract_features_indivisible_spatial_shape_is_padded(fake_checkpoint):
+    # num_downs=2 requires spatial dims divisible by 4; 15 is padded and cropped
+    volume = torch.rand(1, 1, 15, 6, 16)
+    features = extract_features(volume, weights_path=fake_checkpoint, **ARCH)
+    assert features.shape == (1, ARCH['output_nc'], 15, 6, 16)
+
+
+def test_extract_features_are_unit_norm(fake_checkpoint):
+    volume = torch.rand(1, 1, 16, 16, 16)
+    features = extract_features(volume, weights_path=fake_checkpoint, **ARCH)
+    norms = features.norm(dim=1)
+    assert torch.allclose(norms[norms > 0], torch.ones(()), atol=1e-5)
+
+
+def test_extract_features_ignore_affine_intensity_changes(fake_checkpoint):
+    volume = torch.rand(1, 1, 16, 16, 16)
+    a = extract_features(volume, weights_path=fake_checkpoint, **ARCH)
+    b = extract_features(3 * volume + 7, weights_path=fake_checkpoint, **ARCH)
+    assert torch.allclose(a, b, atol=1e-5)
+
+
+def test_extract_features_anisotropic_keeps_input_grid(fake_checkpoint):
+    volume = torch.rand(1, 1, 10, 16, 16)
+    features = extract_features(volume, weights_path=fake_checkpoint,
+                                voxel_size=[0.2, 0.11, 0.11], **ARCH)
+    assert features.shape == (1, ARCH['output_nc'], 10, 16, 16)
+
+
+def test_minmax_normalize_clips_to_unit_range():
+    x = torch.randn(10000) * 5 + 3
+    y = minmax_normalize(x, (0.05, 99.5))
+    assert y.min() == 0 and y.max() == 1
+    assert (y == 1).sum() >= 40
+
+
+def test_isotropic_shape_keeps_endpoints():
+    assert isotropic_shape((245, 635, 410), (0.2, 0.11, 0.11)) == (445, 635, 410)
+
+
+def test_unet_matches_reference_implementation(tmp_path):
+    network = pytest.importorskip('anatomix.model.network')
+    torch.manual_seed(0)
+    ref = network.Unet(dimension=3, input_nc=1, **ARCH).eval()
+    path = tmp_path / 'ref.pth'
+    torch.save(ref.state_dict(), path)
+    volume = torch.rand(1, 1, 16, 12, 20)
+    volume = (volume - volume.min()) / (volume.max() - volume.min())
+    features = extract_features(volume, weights_path=str(path), clip=None,
+                                feature_normalization='none', **ARCH)
+    with torch.no_grad():
+        expected = ref(volume)
+    assert torch.allclose(features, expected, atol=1e-5)
 
 
 def test_extract_features_missing_weights_raises_descriptive_error():
