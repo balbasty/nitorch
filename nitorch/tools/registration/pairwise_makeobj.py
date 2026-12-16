@@ -638,6 +638,8 @@ def make_loss(loss, slicewise=False, **kwargs):
     fwhm, if 'mind' : float, default=1 (MIND patch size)
     radius, if 'mind' : int, default=0 (six-neighbourhood)
     presmooth, if 'mind' : float, default=1.5 (FWHM in voxels)
+    hessian, if 'mind' : {'mix', 'probes', 'majorizer'}, default='mix'
+    hessian_weight, if 'mind' : float, default=0.4
     weight, if 'mind' with base 'mse' : float or None
     patch, stride, kernel, if 'mind' with base 'lcc'
 
@@ -700,6 +702,10 @@ def make_loss(loss, slicewise=False, **kwargs):
             mind_kwargs['radius'] = int(make_list(kwargs.pop('radius'))[0])
         if kwargs.get('presmooth', None) is not None:
             mind_kwargs['presmooth'] = make_list(kwargs.pop('presmooth'))[0]
+        if kwargs.get('hessian', None) is not None:
+            mind_kwargs['hessian'] = kwargs.pop('hessian')
+        if kwargs.get('hessian_weight', None) is not None:
+            mind_kwargs['hessian_weight'] = make_list(kwargs.pop('hessian_weight'))[0]
         if base in ('mse', 'l2'):
             mind_kwargs['lam'] = kwargs.pop('weight', None)
         else:

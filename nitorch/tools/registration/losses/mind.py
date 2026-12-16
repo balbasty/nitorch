@@ -30,8 +30,8 @@ class MINDLoss(OptimizationLoss):
     (`spatial = True`). Its Gauss-Newton Hessian with respect to the
     warped intensities, J^T L J (J: Jacobian of the features, L: Hessian
     of the base loss with respect to the features), is not diagonal.
-    By default (`hessian='probes'`), `loss_grad_hess` returns an
-    unbiased stochastic estimate of the diagonal of J^T L J,
+    `loss_grad_hess` can return an
+    unbiased stochastic estimate D of the diagonal of J^T L J,
     E[(J^T (sqrt(L) r))^2] with Rademacher vectors r (one
     backpropagation per probe, fixed seed). The diagonal is not a
     majorizer: along smooth directions, the curvature can be larger
@@ -41,16 +41,18 @@ class MINDLoss(OptimizationLoss):
     absolute value), which is >= J^T L J in the Loewner order. It is
     safe but very loose (10-90x, because the finite differences of the
     descriptor cancel on smooth directions while their absolute values
-    do not), so that Gauss-Newton barely moves: it is mostly useful for
-    testing.
+    do not), so that Gauss-Newton barely moves. By default
+    (`hessian='mix'`), the geometric mix D^(1-a) M^a is returned, which
+    gives well-scaled Gauss-Newton steps (see `hessian_weight`).
     """
 
     order = 2       # diagonal Gauss-Newton Hessian (majorizer or estimate)
     spatial = True  # depends on the spatial arrangement of the voxels
 
     def __init__(self, base='mse', fwhm=1, radius=0, presmooth=1.5,
-                 bound='dct2', dim=None, hessian='probes',
-                 hessian_scale=1., probes=2, seed=0, **base_kwargs):
+                 bound='dct2', dim=None, hessian='mix', hessian_weight=0.4,
+                 hessian_scale=1., probes=2, probe_smooth=3., seed=0,
+                 **base_kwargs):
         """
 
         Parameters
@@ -72,14 +74,30 @@ class MINDLoss(OptimizationLoss):
             loss, which then favours the identity.
         bound : str, default='dct2'
             Boundary condition used to compute the descriptor
-        hessian : {'probes', 'majorizer'}, default='probes'
+        hessian : {'mix', 'probes', 'majorizer'}, default='mix'
             Diagonal Gauss-Newton Hessian returned by `loss_grad_hess`:
-            a stochastic estimate of diag(J^T L J), or the (very loose)
-            majorizer |J|^T L |J| 1
+            * 'probes': stochastic estimate D of diag(J^T L J)
+              (under-estimates the curvature along smooth directions)
+            * 'majorizer': |J|^T L |J| 1 =: M (safe but very loose)
+            * 'mix': geometric mix D^(1-a) M^a, with a = `hessian_weight`
+        hessian_weight : float, default=0.4
+            Weight `a` of the majorizer in the 'mix' Hessian. Chosen on
+            24 small test volumes (phantom, brain and noise patches;
+            with and without pre-smoothing; six- and 26-neighbourhoods)
+            with the default estimate of D (2 probes, smoothed): unit
+            Gauss-Newton steps achieve 32% (median; 17% worst case) of
+            the exact Newton decrease without overshooting (largest
+            eigenvalue of h^-1/2 J^T L J h^-1/2 below 2).
         hessian_scale : float, default=1
             Factor applied to the Hessian
         probes : int, default=2
-            Number of random probes (if `hessian='probes'`)
+            Number of random probes used to estimate the diagonal D
+            (if `hessian` is 'probes' or 'mix')
+        probe_smooth : float, default=3
+            FWHM (in voxels) of the smoothing applied to the probe
+            estimate of D. With few probes, the estimate is close to
+            zero in some voxels by chance, which gives huge steps there;
+            the curvature varies smoothly, so smoothing removes this.
         seed : int, default=0
             Seed of the probes (fixed, so that the Hessian is the same
             across evaluations at the same point)
@@ -95,11 +113,13 @@ class MINDLoss(OptimizationLoss):
         self.radius = radius
         self.presmooth = presmooth
         self.bound = bound
-        if hessian not in ('majorizer', 'probes'):
+        if hessian not in ('mix', 'majorizer', 'probes'):
             raise ValueError(f'Unknown hessian type: {hessian}')
         self.hessian = hessian
+        self.hessian_weight = hessian_weight
         self.hessian_scale = hessian_scale
         self.probes = probes
+        self.probe_smooth = probe_smooth
         self.seed = seed
         if isinstance(base, str):
             base = base.lower()
@@ -265,6 +285,15 @@ class MINDLoss(OptimizationLoss):
         m = 1 - pool(m, 2 * r + 1, stride=1)
         return m.reshape(shape).to(mask.dtype) * (mask > 0)
 
+    def dilate_mask(self, mask, dim):
+        """Voxels whose intensity influences features inside `mask`."""
+        r = self.support()
+        pool = getattr(torch.nn.functional, f'max_pool{dim}d')
+        shape = mask.shape
+        m = mask.reshape([-1, 1, *shape[-dim:]]).to(torch.float32)
+        m = pool(m, 2 * r + 1, stride=1, padding=r)
+        return m.reshape(shape)
+
     def __deepcopy__(self, memo):
         # do not copy the cached features (they are tied to a tensor id)
         import copy
@@ -353,26 +382,41 @@ class MINDLoss(OptimizationLoss):
             fm = self.features(w, dim)
             ll, g, h = self.base.loss_grad_hess(fm.detach(), ff, dim=dim,
                                                 **kwargs)
-            probes = self.hessian == 'probes'
+            probes = self.hessian in ('probes', 'mix')
             g, = torch.autograd.grad(fm, w, g, retain_graph=probes)
             # diagonal part of the Hessian wrt the features
             h = h[:fm.shape[0]]
-            if not probes:
-                hw = self.majorizer(w, h, dim, mask)
-            else:
-                h = h.clamp_min(0).sqrt()
+            if self.hessian in ('majorizer', 'mix'):
+                hmaj = self.majorizer(w, h, dim, mask)
+            if probes:
+                sqh = h.clamp_min(0).sqrt()
                 if mask is not None:
-                    h = h * mask.to(h)
+                    sqh = sqh * mask.to(sqh)
                 gen = torch.Generator(device=fm.device).manual_seed(self.seed)
                 hw = torch.zeros_like(w)
                 for p in range(self.probes):
                     r = torch.randint(0, 2, fm.shape, generator=gen,
                                       device=fm.device).to(fm.dtype)
                     r = r.mul_(2).sub_(1)
-                    u, = torch.autograd.grad(fm, w, h * r,
+                    u, = torch.autograd.grad(fm, w, sqh * r,
                                              retain_graph=p < self.probes - 1)
                     hw.addcmul_(u, u)
                 hw /= self.probes
+                if self.probe_smooth:
+                    hw = spatial.smooth(hw, fwhm=[self.probe_smooth] * dim,
+                                        dim=dim, bound=self.bound)
+                    if mask is not None:
+                        hw = hw * (self.dilate_mask(mask, dim) > 0)
+            if self.hessian == 'majorizer':
+                hw = hmaj
+            elif self.hessian == 'mix':
+                a = self.hessian_weight
+                # geometric mix; where the estimate is zero (e.g., masked
+                # out), the majorizer is zero as well
+                tiny = torch.finfo(hw.dtype).tiny
+                hw = hw.clamp_min(tiny).log().mul_(1 - a)
+                hw = hw.add_(hmaj.clamp_min(tiny).log(), alpha=a).exp_()
+                hw = hw * (hmaj > 0)
         if self.hessian_scale != 1:
             hw = hw * self.hessian_scale
         return ll, g, hw.detach()

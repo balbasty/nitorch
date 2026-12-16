@@ -149,6 +149,11 @@ usage:
             -g, --presmooth VAL             Smooth both images before computing MIND
                                             (FWHM, voxels) [1.5]
                 --base NAME                 Loss between features: [mse], lcc
+                --hessian NAME              Gauss-Newton Hessian: [mix], probes, majorizer
+                                            probes: stochastic diagonal D (too long steps)
+                                            majorizer: |J|'L|J|1 = M (safe, too short steps)
+                                            mix: D^(1-W) M^W
+                --hessian-weight W          Weight of the majorizer in `mix` [0.4]
             -w, --weight VAL|auto           Weight of the mse base loss [auto]
             -p, --patch *VAL [UNIT]         Patch size of the lcc base loss [10]
             Features of the moving image are recomputed on the warped image
@@ -577,6 +582,12 @@ loss.add_suboption('mind', 'radius', ('-r', '--radius'), nargs=1, default=0,
                    convert=int, help='MIND search region (0 = six-neighbourhood)')
 loss.add_suboption('mind', 'presmooth', ('-g', '--presmooth'), nargs=1, default=1.5,
                    convert=float, help='Smoothing of both images before MIND (FWHM, voxels)')
+loss.add_suboption('mind', 'hessian', ('--hessian',), nargs=1, default='mix',
+                   validation=cli.Validations.choice(['mix', 'probes', 'majorizer']),
+                   help='Gauss-Newton Hessian of the MIND loss')
+loss.add_suboption('mind', 'hessian_weight', ('--hessian-weight',), nargs=1,
+                   default=0.4, convert=float,
+                   help='Weight of the majorizer in the mixed Hessian')
 loss.add_suboption('mind', 'base', ('--base',), nargs=1, default='mse',
                    validation=cli.Validations.choice(['mse', 'lcc']),
                    help='Loss between MIND features')
