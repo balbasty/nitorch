@@ -717,6 +717,9 @@ class ImagePyramid(ImageSequence):
             dat, mask, preview = self._build_pyramid(
                 dat, levels, method, dim, bound, mask, preview,
                 native_source=native_source, backend=backend)
+            if native_source is not None:
+                affine = self._native_affine_pyramid(
+                    native_source, affine, levels, method, dim)
         dat = list(dat)
         if not mask:
             mask = [None] * len(dat)
@@ -836,6 +839,40 @@ class ImagePyramid(ImageSequence):
             reordered_masks[i] = mask
             reordered_previews[i] = preview
         return reordered_dats, reordered_masks, reordered_previews
+
+    def _native_affine_pyramid(self, source, affine, levels, method, dim):
+        """Voxel-to-world matrices of a pyramid read from a multiscale store.
+
+        Native levels use their own matrix (which encodes however they
+        were actually downsampled -- any factor, any offset), rather than
+        the standard-binning matrices of `_build_affine_pyramid`. Levels
+        beyond the coarsest native one are computed by binning from it,
+        so their matrices are derived from the coarsest native matrix.
+        If `affine` differs from the store's level-0 matrix (e.g., it was
+        overridden by the user), it is propagated to all levels.
+        """
+        nb_native = source.nb_levels
+        affine0 = source.affine
+        affine = affine.to(affine0) if torch.is_tensor(affine) else affine0
+        override = None
+        if not torch.allclose(affine, affine0):
+            override = affine.matmul(affine0.inverse())
+        last = source.level(nb_native - 1)
+        computed = sorted(set(l - nb_native + 1 for l in levels
+                              if l >= nb_native))
+        computed = dict(zip(computed, self._build_affine_pyramid(
+            last.affine, last.shape[-dim:], computed, method)
+            if computed else []))
+        affines = []
+        for level in levels:
+            if level < nb_native:
+                aff = source.level(level).affine
+            else:
+                aff = computed[level - nb_native + 1]
+            if override is not None:
+                aff = override.matmul(aff)
+            affines.append(aff)
+        return affines
 
     def _build_affine_pyramid(self, affine, shape, levels, method):
         levels = list(levels)
