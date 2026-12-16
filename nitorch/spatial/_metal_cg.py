@@ -17,6 +17,8 @@ and go to the kernels as buffers: reading them would make the host wait for
 the GPU. The sums are taken in another order than in `cg`, so the result
 differs from `cg` by float32 rounding.
 """
+
+from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Any
 

@@ -6,6 +6,8 @@ The matrix is passed as a device buffer (a contiguous float32 mps tensor
 with the rows 0-2 of the affine). It is never read on the host, so the
 host does not wait for queued GPU work.
 """
+
+from __future__ import annotations
 from typing import Any
 
 import torch

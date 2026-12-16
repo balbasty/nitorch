@@ -15,6 +15,8 @@ The Jacobian is either given as a tensor, or it is the Jacobian of
 type='disp')`) and is then computed inside the kernel from `disp`, which
 removes the dense (3, 3, *spatial) tensor altogether.
 """
+
+from __future__ import annotations
 import math
 from typing import Any
 

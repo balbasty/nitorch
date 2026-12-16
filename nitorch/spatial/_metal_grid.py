@@ -6,6 +6,8 @@ float32 rounding. The zero pattern of the output, which points are masked
 outside the field of view, is identical. Only linear interpolation with the
 dct2 or zero boundary is handled; every other case falls back to the old path.
 """
+
+from __future__ import annotations
 import math
 from typing import Any
 

@@ -10,6 +10,8 @@ adds up a share of the voxels in registers and writes one row of sums; torch
 then adds the rows in a fixed order, so the result is the same in every run
 (no atomics).
 """
+
+from __future__ import annotations
 import math
 from typing import Any
 

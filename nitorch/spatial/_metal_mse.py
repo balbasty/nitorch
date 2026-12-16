@@ -19,6 +19,8 @@ The sums are accumulated in a fixed order (per thread, then per SIMD group,
 then per threadgroup, then the partial sums by torch), so the same inputs give
 the same bits on every call. They differ from torch's `sum` in the last bits.
 """
+
+from __future__ import annotations
 from typing import Any
 
 import torch

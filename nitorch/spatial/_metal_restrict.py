@@ -6,6 +6,8 @@ fine voxel once: every coarse voxel sums the few fine voxels that its
 band of each axis names, weighted by the 1D matrix entries. The bands are
 built on the CPU by `_solvers._restrict_bands`.
 """
+
+from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 

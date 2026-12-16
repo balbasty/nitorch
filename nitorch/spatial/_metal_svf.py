@@ -12,6 +12,8 @@ with linear interpolation at q. The torch loop needs about 20 GPU jobs
 and layout copies per step (61x73x61: about 7 ms); this kernel reads the
 channels-last fields directly, one thread per voxel.
 """
+
+from __future__ import annotations
 import math
 from typing import Any
 

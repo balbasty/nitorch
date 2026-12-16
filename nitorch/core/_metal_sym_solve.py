@@ -6,6 +6,8 @@ The system matrix is stored as six numbers per voxel, in the order
 The result matches nitorch.core.linalg.sym_solve up to float32 rounding.
 Each voxel is one GPU thread, so the work is independent across voxels.
 """
+
+from __future__ import annotations
 import math
 from typing import Any
 

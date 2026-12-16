@@ -7,6 +7,8 @@ torch path needs a circular pad, a conv3d, six rolls, six 1x1x1 convs and
 layout copies (61x73x61: about 4.8 ms on mps); this kernel reads the
 channels-last field directly, one GPU thread per run of 4 z voxels.
 """
+
+from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Any
 

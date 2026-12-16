@@ -26,6 +26,8 @@ not have this limit.
 A channel is NaN in the whole output if it holds a value that is not finite,
 or if a grid point of its batch item has a coordinate that is not finite.
 """
+
+from __future__ import annotations
 import math
 from collections.abc import Sequence
 from typing import Any
