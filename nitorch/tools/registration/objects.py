@@ -688,16 +688,25 @@ class ImagePyramid(ImageSequence):
             # so any future format with native levels is supported the
             # same way, without this class needing to know about it by name
             if getattr(dat, 'nb_levels', 1) > 1 and hasattr(dat, 'level'):
+                # keep the store mapped: `_build_pyramid` reads only the
+                # levels that are requested (and, if levels beyond the
+                # native ones are requested, the coarsest native level to
+                # downsample from) -- never the whole finest level unless
+                # level 0 itself is requested
                 native_source = dat
-            dat = dat.fdata(rand=True, **backend)[None]
+                dim = dim or len(dat.shape)
+            else:
+                dat = dat.fdata(rand=True, **backend)[None]
 
         if isinstance(levels, int):
             levels = range(levels)
         if isinstance(levels, range):
             levels = list(levels)
 
+        base_shape = None  # spatial shape of level 0
         if not isinstance(dat, (list, tuple)):
             dim = dim or dat.dim() - 1
+            base_shape = tuple(dat.shape[-dim:])
             if not levels:
                 raise ValueError('levels required to compute pyramid')
             if isinstance(levels, int):
@@ -725,7 +734,9 @@ class ImagePyramid(ImageSequence):
         if not isinstance(affine, (list, tuple)):
             if not levels:
                 raise ValueError('levels required to compute affine pyramid')
-            shape = dat[0].shape[-dim:]
+            # the affine pyramid is built from the level-0 shape, which is
+            # not `dat[0]` when level 0 is not the first requested level
+            shape = base_shape or dat[0].shape[-dim:]
             affine = self._build_affine_pyramid(affine, shape, levels, method)
         self._dat = [Image(d, aff, mask=m, preview=p,
                            bound=bound, extrapolate=extrapolate)
@@ -744,19 +755,36 @@ class ImagePyramid(ImageSequence):
         indexed_levels = list(enumerate(levels))
         indexed_levels.sort(key=lambda x: x[1])
         nb_levels = max(levels)
-        nb_native = getattr(native_source, 'nb_levels', 1) if native_source is not None else 1
-        backend = backend or {}
+        backend = dict(backend or {})
+        if native_source is not None:
+            # lazy path: `dat` is still the mapped multiscale store, and a
+            # native level is only read from disk when it is requested, or
+            # when it is the coarsest native level and coarser (computed)
+            # levels are requested
+            nb_native = native_source.nb_levels
+
+            def load(level):
+                return native_source.level(level).fdata(
+                    rand=True, **backend)[None]
+
+            device = backend.get('device', None)
+            dtype = backend.get('dtype', None) or torch.get_default_dtype()
+            shape = tuple(native_source.shape[-dim:])
+            dat = load(0) if 0 in levels else None
+        else:
+            nb_native = 1
+            device, dtype = dat.device, dat.dtype
+            shape = tuple(dat.shape[-dim:])
         if mask is not None:
-            mask = mask.to(dat.device)
+            mask = mask.to(device)
         dats = [dat] * levels.count(0)
         masks = [mask] * levels.count(0)
         previews = [preview] * levels.count(0)
         if mask is not None:
-            mask = mask.to(dat.dtype)
+            mask = mask.to(dtype)
         if preview is not None:
-            preview = preview.to(dat.dtype)
+            preview = preview.to(dtype)
         for level in range(1, nb_levels+1):
-            shape = dat.shape[-dim:]
             kernel_size = [min(2, s) for s in shape]
             if method[0] == 'g':  # gaussian pyramid
                 # We assume the original data has a PSF of FWHM 1 input
@@ -783,13 +811,19 @@ class ImagePyramid(ImageSequence):
                 # instead of downsampling `dat` -- mask/preview (not part of
                 # the store's native multiscale content) are still derived
                 # by downsampling alongside, exactly as before
-                dat = native_source.level(level).fdata(rand=True, **backend)[None]
+                needed = (level in levels or
+                          (level == nb_native - 1 and nb_levels > level))
+                dat = load(level) if needed else None
             else:
                 dat = smooth(dat)
             if mask is not None:
                 mask = smooth(mask)
             if preview is not None:
                 preview = smooth(preview)
+            if dat is not None:
+                shape = tuple(dat.shape[-dim:])
+            else:
+                shape = tuple(native_source.level(level).shape[-dim:])
             dats += [dat] * levels.count(level)
             masks += [mask] * levels.count(level)
             previews += [preview] * levels.count(level)

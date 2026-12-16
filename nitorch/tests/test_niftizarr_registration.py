@@ -68,3 +68,56 @@ def test_pyramid_plain_tensor_unaffected():
     assert pyramid[0].dat.shape[-3:] == (16, 16, 16)
     assert pyramid[1].dat.shape[-3:] == (8, 8, 8)
     assert pyramid[2].dat.shape[-3:] == (4, 4, 4)
+
+
+@pytest.fixture
+def read_levels(monkeypatch):
+    """Record which native levels are actually read from the store."""
+    from nitorch.io.volumes.zarr.array import NiftiZarrArray
+    read = []
+    fdata = NiftiZarrArray.fdata
+
+    def spy(self, *args, **kwargs):
+        read.append(self._level_index)
+        return fdata(self, *args, **kwargs)
+
+    monkeypatch.setattr(NiftiZarrArray, 'fdata', spy)
+    return read
+
+
+def test_pyramid_does_not_read_unrequested_levels(multiscale_ome_zarr,
+                                                  read_levels):
+    # the finest level must not be loaded when it is not requested
+    path, arrays = multiscale_ome_zarr
+    pyramid = ImagePyramid(path, levels=[2])
+    assert sorted(read_levels) == [2]
+    got = pyramid[0].dat.numpy().squeeze()
+    assert np.allclose(got, arrays['2'], atol=1e-4)
+
+
+def test_pyramid_reads_each_requested_level_once(multiscale_ome_zarr,
+                                                 read_levels):
+    path, _ = multiscale_ome_zarr
+    ImagePyramid(path, levels=range(3))
+    assert sorted(read_levels) == [0, 1, 2]
+
+
+def test_pyramid_beyond_native_reads_only_coarsest(multiscale_ome_zarr,
+                                                   read_levels):
+    # level 3 is computed from the coarsest native level (2): neither the
+    # finest level nor level 1 needs to be read
+    path, _ = multiscale_ome_zarr
+    pyramid = ImagePyramid(path, levels=[3])
+    assert sorted(read_levels) == [2]
+    assert pyramid[0].dat.shape[-3:] == (2, 2, 2)
+
+
+def test_pyramid_affines_match_when_skipping_level0(multiscale_ome_zarr):
+    # affines of a level must not depend on whether finer levels were
+    # requested alongside it
+    path, _ = multiscale_ome_zarr
+    full = ImagePyramid(path, levels=range(4))
+    partial = ImagePyramid(path, levels=[2, 3])
+    for i, level in enumerate([2, 3]):
+        assert torch.allclose(partial[i].affine, full[level].affine)
+        assert partial[i].dat.shape == full[level].dat.shape
