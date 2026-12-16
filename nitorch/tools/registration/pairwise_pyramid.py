@@ -188,9 +188,6 @@ def sequential_pyramid(loss):
             shape = new_loss.fixed.shape[-dim:]
             new_loss.loss.patch = compute_patch_size(
                 new_loss.loss.patch, new_loss.fixed.affine, shape, level)
-        if hasattr(new_loss, 'loss') and hasattr(new_loss.loss, 'set_level'):
-            # losses with voxel-sized parameters defined at the finest level
-            new_loss.loss.set_level(level)
         if hasattr(loss, 'loss') and isinstance(loss.loss, SliceWiseLoss):
             slice_loss = loss.loss
             tmp_loss = Similarity(loss.loss.base_loss, loss.moving, loss.fixed)

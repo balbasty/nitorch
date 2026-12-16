@@ -46,7 +46,7 @@ usage:
         ndot                            Normalized dot product
         sqz, squeezed                   Squeezed product (can be weighted)
         edt                             Distance-map loss between sparse labels (e.g., vessels)
-        mind                            MIND features of the warped moving image vs fixed image
+        mind                            MIND features (= --mind on both images, with mse)
 
 @affine options:
     NAME can take values:
@@ -142,7 +142,8 @@ usage:
         sqz, squeezed                   Squeezed product (can be weighted)
             -w, --weight VAL                Weight [1]
         edt                             Distance-map loss between sparse labels (e.g., vessels)
-        mind                            MIND features of the warped moving image vs fixed image
+        mind                            Shortcut for --mind on both images, compared with mse
+                                        (or lcc): MIND features recomputed after warping
             -f, --fwhm VAL                  MIND patch size (Gaussian FWHM, voxels) [1]
             -r, --radius VAL                MIND search region: 0 = six-neighbourhood,
                                             R > 0 = dense (2R+1)^3-1 neighbours [0]
@@ -150,20 +151,8 @@ usage:
                                             (FWHM, voxels of the finest level; constant
                                             in mm across pyramid levels) [1.5]
                 --base NAME                 Loss between features: [mse], lcc
-                --hessian NAME              Gauss-Newton Hessian: [mix], probes, majorizer
-                                            probes: stochastic diagonal D (too long steps)
-                                            majorizer: |J|'L|J|1 = M (safe, too short steps)
-                                            mix: D^(1-W) M^W
-                --hessian-weight W          Weight of the majorizer in `mix` [0.4]
-                --lagged                    Do not differentiate through the features of
-                                            the warped image: chain the derivatives with
-                                            their spatial gradients (exact Gauss-Newton,
-                                            no --hessian; affine/svf/shoot only)
             -w, --weight VAL|auto           Weight of the mse base loss [auto]
             -p, --patch *VAL [UNIT]         Patch size of the lcc base loss [10]
-            Features of the moving image are recomputed on the warped image
-            (no reorientation needed) and the gradient is backpropagated
-            through them (unless --lagged).
                                         Inputs are label maps (binarized at 0.5, or one
                                         channel per label with -l); their distance maps
                                         (in mm) are computed internally, unless the input
@@ -200,8 +189,14 @@ usage:
         --name NAME                 A name to use with `@nonlin --fov`
     -x, --missing *VAL              Values that should be considered missing [0]
         --no-missing                No value should be considered missing
-        --mind  [FWHM=1 [RADIUS=2]] Precompute rotation-invariant MIND features (the moving
-                                    features are warped, not recomputed; see `@loss mind`)
+        --mind [FWHM=1 [RADIUS=0 [SMOOTH=1.5]]]
+                                    Register MIND features instead of intensities. The
+                                    features of the moving image are recomputed after
+                                    warping, in the fixed space (any voxel axes, any
+                                    rotation), and any loss can compare them. FWHM: patch
+                                    size; RADIUS: search region (0 = six-neighbourhood);
+                                    SMOOTH: pre-smoothing FWHM (voxels of the finest level,
+                                    constant in mm across pyramid levels)
     -c, --channels *C               Channels to load. Can be a range start:stop:step [:]
 
 @affine options:
@@ -587,15 +582,6 @@ loss.add_suboption('mind', 'radius', ('-r', '--radius'), nargs=1, default=0,
                    convert=int, help='MIND search region (0 = six-neighbourhood)')
 loss.add_suboption('mind', 'presmooth', ('-g', '--presmooth'), nargs=1, default=1.5,
                    convert=float, help='Smoothing of both images before MIND (FWHM, voxels)')
-loss.add_suboption('mind', 'hessian', ('--hessian',), nargs=1, default='mix',
-                   validation=cli.Validations.choice(['mix', 'probes', 'majorizer']),
-                   help='Gauss-Newton Hessian of the MIND loss')
-loss.add_suboption('mind', 'hessian_weight', ('--hessian-weight',), nargs=1,
-                   default=0.4, convert=float,
-                   help='Weight of the majorizer in the mixed Hessian')
-loss.add_suboption('mind', 'lagged', ('--lagged',), nargs='0', default=False,
-                   action=cli.Actions.store_true,
-                   help='Do not differentiate through the moving features')
 loss.add_suboption('mind', 'base', ('--base',), nargs=1, default='mse',
                    validation=cli.Validations.choice(['mse', 'lcc']),
                    help='Loss between MIND features')
@@ -660,8 +646,10 @@ file.add_option('missing', ('-x', '--missing'), nargs='+', convert=float,
                 default=[0], help='Missing values')
 file.add_option('missing', '--no-missing', nargs=0,
                 action=cli.Actions.store_value([]), help='No missing values')
-file.add_option('mind', '--mind', nargs='*2', default=[], convert=float,
-                action=cli.Actions.store_value([1, 2]))
+file.add_option('mind', '--mind', nargs='*3', default=[], convert=float,
+                action=cli.Actions.store_value([1, 0, 1.5]),
+                help='MIND features recomputed after warping: '
+                     '[FWHM=1 [RADIUS=0 [SMOOTH=1.5]]]')
 file.add_option('channels', ('-c', '--channels'), nargs='1*', convert=parse_range, default=[slice(None)])
 fix = cli.Group('fix', '@@fix', n=1)
 fix.copy_from(file)

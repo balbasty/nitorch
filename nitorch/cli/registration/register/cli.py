@@ -70,6 +70,7 @@ def _cli(args):
         print('')
 
     check_options(options)
+    expand_mind_loss(options)
     _main(options)
 
 
@@ -87,6 +88,20 @@ def _check_template(value, what, **keys):
         raise ParseError(f'{what}: invalid path template {value!r} '
                          f'(available keys: '
                          f'{", ".join(["sep", *keys])}): {e}')
+
+
+def expand_mind_loss(options):
+    """`@loss mind` is a shortcut for its base loss (mse or lcc) with
+    `--mind` (MIND features recomputed after warping) on both images."""
+    for loss in options.loss:
+        if loss.name != 'mind':
+            continue
+        mind = [float(loss.fwhm), float(loss.radius), float(loss.presmooth)]
+        loss.fix.mind = list(mind)
+        loss.mov.mind = list(mind)
+        loss.name = loss.base or 'mse'
+        for key in ('fwhm', 'radius', 'presmooth', 'base'):
+            loss.pop(key, None)
 
 
 def check_options(options):
@@ -444,8 +459,7 @@ def build_losses(options, pyramids, device):
 
     losskeys = ('kernel', 'patch', 'bins', 'norm', 'fwhm', 'order',
                 'spline', 'weight', 'weighted', 'max_iter', 'slicewise',
-                'joint', 'stride', 'sigma', 'radius', 'base', 'presmooth',
-                'hessian', 'hessian_weight', 'lagged')
+                'joint', 'stride', 'sigma')
     loadkeys = ('label', 'missing', 'world', 'affine', 'rescale',
                 'pad', 'bound', 'fwhm', 'mask', 'channels')
     imagekeys = ('pyramid', 'pyramid_method', 'discretize',

@@ -57,18 +57,6 @@ def _new_figure():
         return None
 
 
-def _lagged(loss):
-    """Whether a loss term returns derivatives wrt lagged features"""
-    return getattr(loss.loss, 'lagged', False)
-
-
-def _gradient_image(loss, moving):
-    """Image whose spatial gradients are chained with the derivatives
-    returned by the loss (the moving image, unless the loss is lagged)"""
-    if hasattr(loss.loss, 'gradient_image'):
-        return loss.loss.gradient_image(moving)
-    return moving
-
 class PairwiseRegister:
     """A class that registers pairs of images"""
 
@@ -1105,12 +1093,13 @@ class PairwiseRegisterStep:
             if grad or hess:
                 # reuse the full warp `psi` and the dense right affine
                 # (`right` is None iff `aff_right` is None)
-                if _lagged(loss) and isinstance(self.nonlin, SmallDefModel):
-                    raise NotImplementedError('lagged losses do not support '
-                                              'smalldef transforms')
+                if (getattr(moving, 'spatial', False) and
+                        isinstance(self.nonlin, SmallDefModel)):
+                    raise NotImplementedError('feature images do not '
+                                              'support smalldef transforms')
                 g, h, mugrad = self.nonlin.propagate_grad(
-                    g, h, _gradient_image(loss, moving), phi00, aff_left,
-                    right, inv=loss.backward, psi=psi)
+                    g, h, moving, phi00, aff_left, right,
+                    inv=loss.backward, psi=psi)
                 del psi, right
                 if mugrad is not None:
                     g = regutils.jg(mugrad, g)
@@ -1366,7 +1355,7 @@ class PairwiseRegisterStep:
                 h0, h = h, None
                 # spatial gradients of the moving image, at the warped
                 # fixed voxels (moving voxel space)
-                mugrad = _gradient_image(loss, moving).pull_grad(psi, rotate=False)
+                mugrad = moving.pull_grad(psi, rotate=False)
                 if pos in 'ms':
                     # warped(x) = mu(L phi_right(x)), so
                     # dwarped(x)/dL = grad_mu(psi(x)) [phi_right(x); 1]':
@@ -1443,7 +1432,9 @@ class PairwiseRegisterStep:
         n = None if all_voxels else getattr(self.affine, 'samples', None)
         if n == 'auto':
             n = self._auto_samples(loss)
-        if n and getattr(loss.loss, 'spatial', False):
+        if n and (getattr(loss.loss, 'spatial', False) or
+                  getattr(loss.fixed, 'spatial', False) or
+                  getattr(loss.moving, 'spatial', False)):
             if not self._samples.get('warned'):
                 import warnings
                 warnings.warn(f'{type(loss.loss).__name__} depends on the '
@@ -1608,7 +1599,7 @@ class PairwiseRegisterStep:
 
             # compose with spatial gradients
             if grad or hess:
-                mugrad = _gradient_image(loss, moving).pull_grad(psi, rotate=False)
+                mugrad = moving.pull_grad(psi, rotate=False)
                 g, h = compose_grad(g, h, mugrad, gaff, grid=grid)
 
                 if loss.backward:

@@ -8,6 +8,10 @@ from nitorch.core.py import make_list
 from nitorch.core import utils
 from . import losses, objects, optim as opt
 from .pairwise_preproc import soft_quantize_image, discretize_image, preproc_image, auto_bins
+from .features import MINDFeatures
+
+#: Default MIND parameters: patch FWHM, search radius, pre-smoothing FWHM
+MIND_DEFAULTS = (1., 0, 1.5)
 
 
 def make_image(dat, mask=None, affine=None,
@@ -36,10 +40,13 @@ def make_image(dat, mask=None, affine=None,
         with default max_bins=256 and nclasses=16.
     soft : bool, default=False
         Use soft discretization instead of hard discretization
-    mind : pair(float, int), optional
-        Compute MIND features at each pyramid level.
-        First parameter is the FWHM (default = 1)
-        Second parameter is the radius (default = 0 = first-ring neighbors)
+    mind : (float, int, float) or bool, optional
+        Register MIND features instead of intensities: the features are
+        recomputed after warping, in the fixed space (see
+        `objects.FeatureImage` and `features.MINDFeatures`).
+        Parameters: patch FWHM (default = 1), search radius
+        (default = 0 = six-neighbourhood), pre-smoothing FWHM in voxels
+        of the finest level (default = 1.5, constant in mm across levels).
     bound : [sequence of] str
         Boundary conditions
     extrapolate : bool, default=True
@@ -76,17 +83,20 @@ def make_image(dat, mask=None, affine=None,
         method=pyramid_method
     )
 
-    mind = [] if mind is False else [1, 2] if mind is True else mind
+    mind = [] if mind is False else MIND_DEFAULTS if mind is True else mind
     mind = make_list(mind or [])
     if mind:
-        fwhm, radius = make_list(mind, 2, default=2)
-        for level in image:
-            level.preview = level.dat
-            level.dat = spatial.rmind(level.dat, dim=dim,
-                                     radius=int(radius), fwhm=fwhm,
-                                     bound=level.bound)
-            level.dat = utils.movedim(level.dat, -1, 0)
-            level.dat = level.dat.reshape([-1, *level.shape])
+        mind = mind + list(MIND_DEFAULTS[len(mind):])
+        fwhm, radius, presmooth = mind[:3]
+        vx0 = spatial.voxel_size(affine).double()
+        for n, level in enumerate(image._dat):
+            # voxel size relative to the native image: the pre-smoothing
+            # is constant in mm across pyramid levels
+            scale = (spatial.voxel_size(level.affine).double().to(vx0)
+                     / vx0).mean().item()
+            extractor = MINDFeatures(fwhm, int(radius), presmooth,
+                                     scale=scale)
+            image._dat[n] = objects.FeatureImage(level, extractor)
 
     if discretize:
         auto = None
@@ -613,9 +623,6 @@ def make_loss(loss, slicewise=False, **kwargs):
         - ndot:          Normalized Dot product
         - sqz:           Squeezed Product
         - edt:           Distance-map loss between sparse labels (stacked [labels, distances])
-        - mind:          MIND features of the warped moving image vs fixed
-                         image (recomputed at each evaluation; base loss
-                         mse or lcc)
     slicewise : int, optional
         Make the loss slicewise
 
@@ -634,15 +641,6 @@ def make_loss(loss, slicewise=False, **kwargs):
     bins, if 'gmmi', 'lgmmi' : int
     measure, if 'gmmi', 'lgmmi' : {'mi', 'joint'}, default='mi'
     weighted, if 'dice' : list[float]
-    base, if 'mind' : {'mse', 'lcc'}, default='mse'
-    fwhm, if 'mind' : float, default=1 (MIND patch size)
-    radius, if 'mind' : int, default=0 (six-neighbourhood)
-    presmooth, if 'mind' : float, default=1.5 (FWHM in voxels)
-    hessian, if 'mind' : {'mix', 'probes', 'majorizer'}, default='mix'
-    hessian_weight, if 'mind' : float, default=0.4
-    lagged, if 'mind' : bool, default=False
-    weight, if 'mind' with base 'mse' : float or None
-    patch, stride, kernel, if 'mind' with base 'lcc'
 
     Returns
     -------
@@ -694,28 +692,6 @@ def make_loss(loss, slicewise=False, **kwargs):
         lossobj = losses.SqueezedProdLoss(**kwargs)
     elif loss == 'edt':
         lossobj = losses.EDTLoss(sigma=kwargs.pop('sigma', None))
-    elif loss == 'mind':
-        base = kwargs.pop('base', 'mse') or 'mse'
-        mind_kwargs = dict(base=base)
-        if kwargs.get('fwhm', None) is not None:
-            mind_kwargs['fwhm'] = make_list(kwargs.pop('fwhm'))[0]
-        if kwargs.get('radius', None) is not None:
-            mind_kwargs['radius'] = int(make_list(kwargs.pop('radius'))[0])
-        if kwargs.get('presmooth', None) is not None:
-            mind_kwargs['presmooth'] = make_list(kwargs.pop('presmooth'))[0]
-        if kwargs.get('hessian', None) is not None:
-            mind_kwargs['hessian'] = kwargs.pop('hessian')
-        if kwargs.get('hessian_weight', None) is not None:
-            mind_kwargs['hessian_weight'] = make_list(kwargs.pop('hessian_weight'))[0]
-        if kwargs.get('lagged', None) is not None:
-            mind_kwargs['lagged'] = bool(kwargs.pop('lagged'))
-        if base in ('mse', 'l2'):
-            mind_kwargs['lam'] = kwargs.pop('weight', None)
-        else:
-            for key in ('patch', 'stride', 'kernel'):
-                if key in kwargs:
-                    mind_kwargs[key] = kwargs.pop(key)
-        lossobj = losses.MINDLoss(**mind_kwargs)
     elif loss == 'emmi':
         lossobj = losses.EMMI(**kwargs)
     elif loss == 'extra':

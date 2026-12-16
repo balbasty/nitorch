@@ -9,7 +9,6 @@ from .mse import *
 from .robust import *
 from .prod import *
 from .edt import *
-from .mind import *
 
 
 def make_loss(loss, dim=None):

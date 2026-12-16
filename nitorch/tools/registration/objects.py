@@ -562,6 +562,122 @@ class Image(SpatialTensor):
         return s
 
 
+class FeatureImage(Image):
+    """Image of features recomputed after warping (see `features`).
+
+    It holds an intensity image (`intensity`) and a feature extractor
+    (e.g., `features.MINDFeatures`). Its data are the features of the
+    intensity image, and its mask is the intensity mask eroded by the
+    support of the features. When it is warped (`pull`), the intensities
+    are warped and the features are computed on the warped image. Its
+    spatial gradients (`pull_grad`) are the response of the extractor to
+    the gradients of the warped intensities (lagged features).
+    """
+
+    spatial = True   # features compare neighbouring voxels
+
+    def __init__(self, intensity, extractor):
+        """
+        Parameters
+        ----------
+        intensity : Image
+            Intensity image
+        extractor : callable((C, *spatial) tensor) -> (K, *spatial) tensor
+            Feature extractor, with methods `jvp(x, tangents)` and
+            `erode_mask(mask, dim)`
+        """
+        self.intensity = intensity
+        self.extractor = extractor
+        dat = extractor(intensity.dat.to(intensity._float_dtype),
+                        intensity.dim)
+        mask = intensity.mask
+        if mask is not None:
+            mask = extractor.erode_mask(mask.to(dat.dtype), intensity.dim)
+        super().__init__(dat, intensity.affine, mask=mask,
+                         bound=intensity.bound,
+                         extrapolate=intensity.extrapolate,
+                         preview=intensity.preview)
+        self._last = None   # (grid, warped intensities) of the last pull
+
+    def _prm_as_str(self):
+        return super()._prm_as_str() + [f'features={self.extractor}']
+
+    def _pull_intensity(self, grid, mask=False):
+        """Warped intensities (and mask, including the field of view)"""
+        img = self.intensity
+        w, m = img.pull(grid, mask=True)
+        if mask and m is None and not img.extrapolate:
+            # field of view of the moving image (zero-filled outside)
+            ones = torch.ones_like(img.dat[:1], dtype=w.dtype)
+            m = regutils.smart_pull(ones, grid, bound='zero',
+                                    extrapolate=False)
+        self._last = (grid, grid._version, w)
+        return w, m
+
+    def pull(self, grid, dat=True, mask=False, preview=False):
+        """Warp the intensities, and compute their features.
+
+        Parameters
+        ----------
+        grid : (*spatial, dim) tensor
+            Dense transformation field (a full lattice: the features
+            compare neighbouring voxels)
+
+        Returns
+        -------
+        warped, if `dat` : (K, *spatial) tensor
+        warped_mask, if `mask` : (1|K, *spatial) tensor
+        warped_preview, if `preview` : (C, *spatial) tensor
+        """
+        out = []
+        dim = grid.shape[-1]
+        if dat or mask:
+            w, m = self._pull_intensity(grid, mask)
+            if dat:
+                out += [self.extractor(w, dim)]
+            if mask:
+                if m is not None:
+                    m = self.extractor.erode_mask(m, dim)
+                out += [m]
+        if preview:
+            out += [self.intensity.pull(grid, dat=False, preview=True)]
+        return tuple(out) if len(out) > 1 else out[0]
+
+    def pull_grad(self, grid, rotate=False):
+        """Spatial gradients of the (lagged) features of the warped image:
+        J_F(w) grad mu(grid), in moving voxels.
+
+        Returns
+        -------
+        grad : (K, *spatial, dim) tensor
+        """
+        mugrad = self.intensity.pull_grad(grid, rotate=rotate)
+        last = self._last
+        if last is not None and last[0] is grid and last[1] == grid._version:
+            w = last[2]
+        else:
+            w = self.intensity.pull(grid)
+        return self.extractor.jvp(w, mugrad, grid.shape[-1])
+
+    def grad(self):
+        """Spatial gradients of the features, on the lattice"""
+        grid = spatial.identity_grid(self.shape, dtype=self._float_dtype,
+                                     device=self.device)
+        return self.pull_grad(grid)
+
+    def jittered(self, *args, **kwargs):
+        """Features of the jittered intensity image (see `Image.jittered`)"""
+        base = getattr(self, 'unjittered', None) or self
+        intensity = base.intensity.jittered(*args, **kwargs)
+        new = type(self)(intensity, base.extractor)
+        new.offsets, new.unjittered = intensity.offsets, base
+        return new
+
+    def to_(self, *args, **kwargs):
+        self.intensity = self.intensity.to(*args, **kwargs)
+        return super().to_(*args, **kwargs)
+
+
 class ImageSequence(Image):
     """A list of images that can also be used as an image"""
     def __init__(self, dat, affine=None, dim=None, mask=None,
