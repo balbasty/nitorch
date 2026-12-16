@@ -147,7 +147,8 @@ usage:
             -r, --radius VAL                MIND search region: 0 = six-neighbourhood,
                                             R > 0 = dense (2R+1)^3-1 neighbours [0]
             -g, --presmooth VAL             Smooth both images before computing MIND
-                                            (FWHM, voxels) [1.5]
+                                            (FWHM, voxels of the finest level; constant
+                                            in mm across pyramid levels) [1.5]
                 --base NAME                 Loss between features: [mse], lcc
                 --hessian NAME              Gauss-Newton Hessian: [mix], probes, majorizer
                                             probes: stochastic diagonal D (too long steps)

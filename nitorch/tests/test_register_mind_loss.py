@@ -259,3 +259,24 @@ def test_register_parse_mind_lagged():
     assert not opt.loss[0].lagged
     assert make_loss('mind', lagged=True).lagged
     assert not make_loss('mind').lagged
+
+
+def test_mind_loss_presmooth_constant_in_mm_across_levels():
+    from nitorch.tools.registration import objects
+    from nitorch.tools.registration.pairwise_pyramid import sequential_pyramid
+    loss = losses.MINDLoss(presmooth=1.5)
+    loss._fixed_cache = 'stale'
+    loss.set_level(2)
+    assert loss.presmooth == 1.5 / 4 and loss.presmooth_finest == 1.5
+    assert loss._fixed_cache is None
+    loss.set_level(0)
+    assert loss.presmooth == 1.5
+    assert losses.MINDLoss(presmooth=0).support() <= loss.support()
+
+    # each level of a pyramid gets its own copy, with its own scale
+    x = torch.rand(1, 16, 16, 16)
+    fix = objects.ImagePyramid(x, levels=3)
+    mov = objects.ImagePyramid(x, levels=3)
+    pyr = sequential_pyramid(objects.Similarity(losses.MINDLoss(), mov, fix))
+    smooth = [level.loss.presmooth for level in pyr]     # coarse to fine
+    assert smooth == [1.5 / 4, 1.5 / 2, 1.5], smooth

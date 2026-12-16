@@ -80,9 +80,13 @@ class MINDLoss(OptimizationLoss):
             Search region of the MIND descriptor
             (0 = six-neighbourhood, r > 0 = dense (2r+1)^D - 1 neighbours)
         presmooth : float, default=1.5
-            FWHM (in voxels) of a Gaussian smoothing applied to both
-            images before computing their descriptors (the moving image
-            is smoothed after being warped). MIND is normalized by the
+            FWHM (in voxels of the finest pyramid level) of a Gaussian
+            smoothing applied to both images before computing their
+            descriptors (the moving image is smoothed after being
+            warped). It is kept constant in mm across pyramid levels
+            (divided by 2 at each coarser level, see `set_level`): in
+            voxels, it would blur most of the anatomy at coarse levels,
+            and give them minima far from those of the finest level. MIND is normalized by the
             local noise variance, so that, without it, the change of
             noise texture caused by the interpolation of the moving
             image (which depends on the sub-voxel shift) dominates the
@@ -132,6 +136,7 @@ class MINDLoss(OptimizationLoss):
         self.fwhm = fwhm
         self.radius = radius
         self.presmooth = presmooth
+        self.presmooth_finest = presmooth   # (finest pyramid level)
         self.bound = bound
         if hessian not in ('mix', 'majorizer', 'probes'):
             raise ValueError(f'Unknown hessian type: {hessian}')
@@ -281,6 +286,15 @@ class MINDLoss(OptimizationLoss):
                 feat = self.features(fixed.detach(), dim)
             self._fixed_cache = (key, feat)
         return self._fixed_cache[1]
+
+    def set_level(self, level):
+        """Adapt the voxel-sized parameters to a pyramid level
+        (0 = finest, each level halves the resolution): the pre-smoothing
+        is kept constant in mm. (The descriptor itself compares
+        neighbouring voxels, so it cannot be finer than a voxel.)"""
+        if self.presmooth_finest:
+            self.presmooth = self.presmooth_finest / 2 ** level
+        self._fixed_cache = None
 
     def support(self):
         """Half-width (in voxels) of the neighbourhood that a feature
