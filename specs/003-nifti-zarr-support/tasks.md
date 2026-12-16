@@ -149,6 +149,21 @@ store's own native data for that level (spec.md US3 Acceptance Scenario 1).
 
 ---
 
+## Phase 7: Non-standard pyramids, OME-Zarr 0.6, output level, `--level` (Session 2026-12-16)
+
+**Purpose**: FR-009 (0.6 general transform), FR-010, FR-011, FR-012, SC-007.
+
+- [X] T033 Read native levels lazily in `ImagePyramid` (only requested levels, plus the coarsest native level for levels beyond it) in `nitorch/tools/registration/objects.py`; build the affine pyramid from the level-0 shape.
+- [X] T034 Parse OME-Zarr transformations (identity, scale, translation, affine, rotation, mapAxis, sequence, byDimension, bijection) and normalize 0.6 `coordinateSystems` metadata in `nitorch/io/volumes/zarr/ome_header.py`; use the 0.6 general transform as vox2world for plain OME-Zarr stores.
+- [X] T035 Per-level orientation matrices in `NiftiZarrArray` (`nitorch/io/volumes/zarr/array.py`); use them for native levels in `ImagePyramid`.
+- [X] T036 Match registration levels by actual voxel size for inputs with native levels (`nitorch/tools/registration/pairwise_pyramid.py`).
+- [X] T037 Build registration pyramids from native levels lazily in `nitorch register` (`pairwise_preproc.py`, `pairwise_makeobj.py`, `cli/registration/register/cli.py`), sharing intensity rescaling and label values across levels and converting pad/smoothing to each level.
+- [X] T038 Add the `--level L` input option (`cli/registration/register/parser.py`).
+- [X] T039 Write registration outputs of multiscale inputs at the finest level used (or at `--level L`), as NIfTI (`pairwise_postproc.py`).
+- [X] T040 [P] Tests: `nitorch/io/tests/test_omezarr06.py`, `nitorch/tests/test_multiscale_registration.py`, `nitorch/tests/test_niftizarr_registration.py`.
+
+---
+
 ## Dependencies & Execution Order
 
 ### Phase Dependencies

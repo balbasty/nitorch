@@ -18,6 +18,13 @@ array"
 - Q: Should a partially-written nifti-zarr store (interrupted conversion, or a chunk file its own manifest references is missing) be caught when the store is loaded, or is it acceptable for it to only surface later, when a user actually reads the specific missing chunk? → A: Load-time validation covers only structural/header validity (is this a recognizable nifti-zarr store at all); a missing chunk is not specially detected or reported at all — matching the reference `nifti-zarr-py` implementation's own behavior (`zarr2nii`/`dask.array.from_zarr`, which does no eager chunk-existence check). **Correction, verified empirically during implementation**: Zarr's own default behavior for a missing chunk is to silently return the array's fill value (typically zero) rather than raising an error at all — this is standard, intentional Zarr behavior (sparse arrays), not specific to nitorch. So the realistic consequence of a partially-written store is silently zero-filled data at the missing region, not an exception of any kind. Accepted as-is (Option A's rationale — avoiding the cost of eagerly validating every chunk's existence — implies accepting Zarr's native behavior here too, whatever it turns out to be).
 - Q: How should a plain OME-Zarr store (version 0.4 or 0.5) that has no embedded NIfTI header be handled? → A: Handled the same way `nifti-zarr-py` itself handles it: still loadable, with equivalent header metadata (affine, voxel size, shape) *derived* from the store's own OME-Zarr metadata (`coordinateTransformations` scale/translation per axis, `axes` names/units) rather than requiring an embedded NIfTI header. Only a Zarr store that is neither a nifti-zarr store nor a recognizable OME-Zarr store (no OME multiscale metadata at all) is rejected as unloadable — mirroring `nifti-zarr-py`'s own `default_nifti_header()`/`_ome2affine()` fallback and its one error condition ("this is a Zarr group but not an OME-Zarr").
 
+### Session 2026-12-16
+
+- Q: Each native level of a multiscale store may have been downsampled in a non-standard way (factors other than 2, anisotropic factors, arbitrary offsets). Which voxel-to-world matrix should each level use? → A: Its own, derived from the store's metadata — never the standard-binning matrix nitorch computes for levels it downsamples itself. Each level's own transformation to the intrinsic coordinate system gives a level-to-level-0 voxel mapping, which is composed with the level-0 voxel-to-world matrix (FR-010). Matching registration levels across images uses each level's actual voxel size, not an assumed halving.
+- Q: Which OME-Zarr versions are in scope for per-level transforms? → A: 0.4, 0.5 and 0.6 (released; spec tag `0.6` of `ome/ngff-spec`). In 0.6, `axes` live in named `coordinateSystems`; the per-level transformations (scale, or scale + translation) map to the "intrinsic" coordinate system. For a nifti-zarr store, the global transform is the embedded NIfTI header (level 0); for a plain OME-Zarr 0.6 store, the multiscale-level ("general") transformation from the intrinsic coordinate system to another named coordinate system defines the voxel-to-world matrix (FR-009).
+- Q: For a multiscale input, at which resolution are the outputs of a registration written? → A: At the finest level used by the registration, not at level 0 (FR-011).
+- Q: Can a user opt out of the on-disk pyramid? → A: Yes: `--level L` on an input reads native level L and builds the pyramid from it by standard binning; outputs are then written at level L (FR-012).
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Load a nifti-zarr volume through the existing loading interface (Priority: P1)
@@ -195,7 +202,28 @@ store natively provides.
   names, and units), using the same derivation approach as the reference
   `nifti-zarr-py` implementation, rather than requiring every loadable
   store to carry an embedded NIfTI header (Clarifications, Session
-  2026-09-11).
+  2026-09-11). For an OME-Zarr 0.6 store, the multiscale-level
+  transformation from the intrinsic coordinate system to another named
+  coordinate system (any linear type: identity, scale, translation,
+  affine, rotation, mapAxis, and sequences/byDimension/bijections of
+  them), when present, is composed after level 0's own transformation to
+  define the orientation matrix (Clarifications, Session 2026-12-16).
+- **FR-010**: Each resolution level of a multiscale store MUST expose its
+  own orientation matrix, derived from the store's per-level
+  transformations (level-to-level-0 voxel mapping composed with the
+  level-0 orientation matrix), so that non-standard pyramids are handled
+  correctly. When registering, these matrices MUST be used for native
+  levels, the native levels MUST be read lazily (only the requested
+  levels, plus the coarsest native level when coarser levels are
+  requested), and registration levels MUST be matched across images by
+  actual voxel size.
+- **FR-011**: When registering a multiscale input, outputs MUST be written
+  at the finest level used by the registration (as NIfTI, since writing
+  Zarr is out of scope).
+- **FR-012**: A user MUST be able to read a single native level of a
+  multiscale input (`--level L`) and build the registration pyramid from
+  it by standard binning, instead of using the on-disk pyramid; outputs
+  are then written at level L.
 
 ### Key Entities
 
@@ -246,6 +274,12 @@ store natively provides.
   store's own OME-Zarr metadata (coordinate transformations and axis units)
   specifies, exactly.
 
+- **SC-007**: For a multiscale store with non-standard downsampling (and,
+  for OME-Zarr 0.6, a general transform), the orientation matrix of every
+  level matches the composition of the store's own transformations
+  exactly; registering against coarse native levels only never reads the
+  finest level.
+
 ## Assumptions
 
 - Only local-filesystem nifti-zarr stores are in scope; remote/cloud store
@@ -270,6 +304,6 @@ store natively provides.
 - Plain OME-Zarr stores (no embedded NIfTI header) are in scope for reading
   too, with derived header metadata (FR-009), matching the OME-Zarr
   versions the reference `nifti-zarr-py` implementation itself supports
-  (0.4 and 0.5); this is a natural extension of the same loading path, not
+  (0.4 and 0.5), and 0.6 (Clarifications, Session 2026-12-16); this is a natural extension of the same loading path, not
   a separate feature, since a nifti-zarr store *is* an OME-Zarr store with
   an additional embedded NIfTI header.

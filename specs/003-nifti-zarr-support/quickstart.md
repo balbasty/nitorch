@@ -81,7 +81,7 @@ recognizable OME-Zarr metadata still fails per Scenario 3.
 ```python
 vol = map('multiscale.nii.zarr')      # finest level by default
 coarser = vol.<level-fetch>(1)         # exact method name: see tasks.md
-assert coarser.affine is not None       # shares the same header
+assert coarser.affine is not None       # its own vox2world (FR-010)
 ```
 
 ## Scenario 5 — Registration reuses native levels (US3, FR-008, SC-005)
