@@ -52,10 +52,14 @@ class Similarity(BaseSimilarity):
             Weight of the loss
         backward : bool, default=False
             If True, apply the backward transform instead of the forward.
-        jitter : {'random', 'half'} or (str, float), optional
+        jitter : {'none', 'auto', 'random', 'half'} or (str, float), optional
             Evaluate the loss at points jittered off the lattice of the
             fixed image (see `Image.jittered`), with an amplitude of
-            0.5 voxel unless specified.
+            0.5 voxel unless specified. 'auto': 'random' for losses that
+            compare voxels independently, none for those that compare
+            neighbouring voxels (`loss.spatial`, or images of spatial
+            features) and for non-floating point (e.g., discretized)
+            images. Default: none.
         """
         self.moving = moving
         self.fixed = fixed
@@ -63,6 +67,28 @@ class Similarity(BaseSimilarity):
         self.factor = factor
         self.backward = backward
         self.jitter = jitter
+
+    def resolved_jitter(self):
+        """Jitter mode actually used: None, 'random' or 'half'
+        (or a (mode, amplitude) tuple), see `jitter`."""
+        jitter = self.jitter
+        mode = jitter[0] if isinstance(jitter, (list, tuple)) else jitter
+        if mode in (None, False, 'none'):
+            return None
+        if mode == 'auto':
+            spatial_loss = getattr(self.loss, 'spatial', False)
+            spatial_images = (getattr(self.fixed, 'spatial', False) or
+                              getattr(self.moving, 'spatial', False))
+            floating = self.fixed.dtype.is_floating_point
+            if spatial_loss or spatial_images or not floating:
+                return None
+            mode = 'random'
+            if isinstance(jitter, (list, tuple)):
+                return (mode, *jitter[1:])
+            return mode
+        if mode not in ('random', 'half'):
+            raise ValueError(f'Unknown jitter mode: {mode}')
+        return jitter
 
     def images(self):
         yield self.moving

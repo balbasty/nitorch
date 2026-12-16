@@ -504,7 +504,7 @@ def build_losses(options, pyramids, device):
         # Forward loss
         loss.factor = py.ensure_list(loss.factor, len(pyramid))[::-1]
         factor = loss.factor[-1] / (2 if loss.symmetric else 1)
-        jitter = None if loss.jitter in (None, 'none') else loss.jitter
+        jitter = loss.jitter
         sumloss = sumloss + factor * objects.Similarity(lossobj, mov, fix,
                                                         jitter=jitter)
         owners.append(n)

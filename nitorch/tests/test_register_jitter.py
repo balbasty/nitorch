@@ -5,7 +5,9 @@ at its voxel centres at the identity: with linear interpolation, the
 objective is not differentiable there, and the derivative computed by
 the registration (one-sided) can even have the wrong sign on noisy
 images, so that the first step fails. With a jittered fixed image (the
-warp is evaluated at the jittered points), the derivatives are exact.
+warp is evaluated at the jittered points), the objective is
+differentiable there, the derivatives are exact, and both images are
+interpolated.
 """
 import copy
 import pytest
@@ -127,9 +129,32 @@ def test_jitter_with_sampled_voxels(jitter):
 @pytest.mark.parametrize('kind', ['affine', 'joint', 'nonlin'])
 def test_no_jitter_kink_at_identity(kind):
     # what the jitter fixes: on noisy images on the same lattice, the
-    # derivative at the identity is one-sided (off by orders of magnitude)
+    # objective has a kink at the identity, where the derivative used by
+    # the registration is one-sided (here off by orders of magnitude from
+    # the central finite difference). (Using the average of the one-sided
+    # derivatives instead is not better in general: it is not a descent
+    # direction when the solution is on one side of the kink.)
     ana, fd = _check(kind, None, noise=0.3)
     assert abs(ana - fd) > abs(fd), (ana, fd)
+
+
+def test_resolved_jitter():
+    from nitorch.tools.registration.losses import LCC
+    fix, mov = _images()
+    sim = lambda loss, j, f=fix: objects.Similarity(loss, mov, f, jitter=j)
+    assert sim(MSE(), None).resolved_jitter() is None
+    assert sim(MSE(), 'none').resolved_jitter() is None
+    assert sim(MSE(), 'auto').resolved_jitter() == 'random'
+    assert sim(MSE(), ('auto', 0.3)).resolved_jitter() == ('random', 0.3)
+    assert sim(LCC(), 'auto').resolved_jitter() is None       # spatial loss
+    assert sim(LCC(), 'half').resolved_jitter() == 'half'     # explicit
+    ifix = objects.Image((fix.dat * 10).long(), affine=fix.affine)
+    assert sim(MSE(), 'auto', ifix).resolved_jitter() is None  # discretized
+    spatial_fix = copy.copy(fix)
+    spatial_fix.spatial = True                                 # e.g. features
+    assert sim(MSE(), 'auto', spatial_fix).resolved_jitter() is None
+    with pytest.raises(ValueError):
+        sim(MSE(), 'nope').resolved_jitter()
 
 
 def test_fit_restores_fixed_image():
@@ -146,6 +171,8 @@ def test_fit_restores_fixed_image():
 def test_register_parse_jitter():
     from nitorch.cli.registration.register.parser import parser
     images = ['@@fix', 'f.nii', '@@mov', 'm.nii']
-    assert parser.parse(['@loss', 'mse'] + images).loss[0].jitter is None
-    assert parser.parse(['@loss', 'mse', '--jitter'] + images).loss[0].jitter == 'random'
-    assert parser.parse(['@loss', 'mse', '--jitter', 'half'] + images).loss[0].jitter == 'half'
+    jitter = lambda *a: parser.parse(['@loss', 'mse', *a] + images).loss[0].jitter
+    assert jitter() == 'none'
+    assert jitter('--jitter') == 'auto'
+    assert jitter('--jitter', 'random') == 'random'
+    assert jitter('--jitter', 'half') == 'half'

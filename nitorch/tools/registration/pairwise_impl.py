@@ -68,7 +68,9 @@ def _jitter_fixed(losses):
     """
     replaced = []
     for loss in losses:
-        jitter = getattr(loss, 'jitter', None)
+        if not hasattr(loss, 'resolved_jitter'):
+            continue
+        jitter = loss.resolved_jitter()
         if not jitter:
             continue
         mode, amplitude = jitter if isinstance(jitter, (list, tuple)) \
