@@ -38,7 +38,8 @@ class Similarity(BaseSimilarity):
     `loss = 10 * sim1 + 0.5 * sim2`
     """
 
-    def __init__(self, loss, moving, fixed, factor=1, backward=False):
+    def __init__(self, loss, moving, fixed, factor=1, backward=False,
+                 jitter=None):
         """
 
         Parameters
@@ -51,12 +52,17 @@ class Similarity(BaseSimilarity):
             Weight of the loss
         backward : bool, default=False
             If True, apply the backward transform instead of the forward.
+        jitter : {'random', 'half'} or (str, float), optional
+            Evaluate the loss at points jittered off the lattice of the
+            fixed image (see `Image.jittered`), with an amplitude of
+            0.5 voxel unless specified.
         """
         self.moving = moving
         self.fixed = fixed
         self.loss = losses.make_loss(loss, self.moving.dim)
         self.factor = factor
         self.backward = backward
+        self.jitter = jitter
 
     def images(self):
         yield self.moving
@@ -71,7 +77,7 @@ class Similarity(BaseSimilarity):
         """
         return type(self)(copy.deepcopy(self.loss),
                           self.fixed, self.moving, self.factor,
-                          not self.backward)
+                          not self.backward, self.jitter)
 
     def symmetrize(self):
         """
@@ -402,6 +408,10 @@ class Image(SpatialTensor):
 
     masked = property(lambda self: self.mask is not None)
     previewed = property(lambda self: self._preview is not None)
+    #: Sub-voxel offsets of the sampled points (see `jittered`)
+    offsets = None
+    #: Image before jittering (see `jittered`)
+    unjittered = None
     preview = property(lambda self: self._preview if self.previewed else self.dat)
 
     @preview.setter
@@ -455,6 +465,90 @@ class Image(SpatialTensor):
                 prv = img
             out += [prv]
         return tuple(out) if len(out) > 1 else out[0]
+
+    def jittered(self, mode='random', amplitude=0.5, seed=0):
+        """Copy of the image sampled at points jittered off its lattice.
+
+        When this image is the fixed image of a registration, the warp is
+        evaluated at the jittered points, so that both images are
+        interpolated. Otherwise, when both lattices coincide, the
+        moving image is sampled exactly at its voxel centres at the
+        identity (or any integer shift): linear interpolation makes the
+        objective non-differentiable there (its one-sided derivatives can
+        have opposite signs, on noisy images), and the moving image is
+        less smoothed there than elsewhere (a bias towards these
+        positions).
+
+        Parameters
+        ----------
+        mode : {'random', 'half'}
+            'random': independent offsets, uniform in
+            [-amplitude, amplitude] in each voxel and direction (the
+            kinks of the voxels are not aligned: the objective is smooth).
+            'half': the same offset `amplitude` in all voxels and
+            directions (a shifted regular lattice, for losses that
+            compare neighbouring voxels).
+        amplitude : float, default=0.5
+            Amplitude of the offsets, in voxels.
+        seed : int, default=0
+            Seed of the random offsets (fixed, so that the objective is
+            the same function across evaluations and stages).
+
+        Returns
+        -------
+        image : Image
+            Image whose `dat`, `mask` are sampled at the jittered points,
+            whose `offsets` are these offsets (in voxels; `(D,)` or
+            `(*spatial, D)`), whose `preview` is the original data, and
+            whose `unjittered` is the original image.
+        """
+        base = self.unjittered or self
+        dim, shape = base.dim, list(base.shape)
+        dtype = base._float_dtype
+        backend = dict(dtype=dtype, device=base.device)
+        if mode == 'half':
+            offsets = torch.full([dim], float(amplitude), **backend)
+        elif mode == 'random':
+            gen = torch.Generator().manual_seed(seed)
+            offsets = torch.rand([*shape, dim], generator=gen, dtype=dtype)
+            offsets = offsets.mul_(2 * amplitude).sub_(amplitude)
+            offsets = offsets.to(base.device)
+        else:
+            raise ValueError(f'Unknown jitter mode: {mode}')
+        grid = spatial.identity_grid(shape, **backend).add_(offsets)
+        # sample within the image (its own boundary condition beyond the
+        # last voxel centre)
+        dat = regutils.smart_pull(base.dat.to(dtype), grid, bound=base.bound,
+                                  extrapolate=True)
+        mask = None
+        if base.masked:
+            mask = regutils.smart_pull(base.mask.to(dtype), grid,
+                                       bound=base.bound, extrapolate=True)
+        new = copy.copy(base)
+        new.dat, new.mask = dat, mask
+        new._preview = base.preview
+        new.offsets, new.unjittered = offsets, base
+        return new
+
+    def lattice(self, aff=None):
+        """Coordinates of the sampled points (voxel centres, plus their
+        jitter if any), optionally mapped through a voxel-to-voxel affine.
+
+        Parameters
+        ----------
+        aff : (D+1, D+1) tensor, optional
+
+        Returns
+        -------
+        grid : (*spatial, D) tensor
+        """
+        if aff is None:
+            aff = torch.eye(self.dim + 1, dtype=self._float_dtype,
+                            device=self.device)
+        grid = spatial.affine_grid(aff, self.shape)
+        if self.offsets is not None:
+            grid = grid + linalg.matvec(aff[:-1, :-1], self.offsets.to(grid))
+        return grid
 
     def pull_grad(self, grid, rotate=False):
         """Sample the image gradients at dense coordinates.

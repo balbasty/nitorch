@@ -504,7 +504,9 @@ def build_losses(options, pyramids, device):
         # Forward loss
         loss.factor = py.ensure_list(loss.factor, len(pyramid))[::-1]
         factor = loss.factor[-1] / (2 if loss.symmetric else 1)
-        sumloss = sumloss + factor * objects.Similarity(lossobj, mov, fix)
+        jitter = None if loss.jitter in (None, 'none') else loss.jitter
+        sumloss = sumloss + factor * objects.Similarity(lossobj, mov, fix,
+                                                        jitter=jitter)
         owners.append(n)
 
         # Backward loss: the fixed image is warped to the moving image
@@ -524,7 +526,8 @@ def build_losses(options, pyramids, device):
                                      **include(optfix, imagekeys))
                 bwd_mov = make_image(*preproc_image(optmov.files, **include(optmov, loadkeys), dim=dim, device=device),
                                      **include(optmov, imagekeys))
-            sumloss = sumloss + factor * objects.Similarity(lossobj, bwd_mov, bwd_fix, backward=True)
+            sumloss = sumloss + factor * objects.Similarity(lossobj, bwd_mov, bwd_fix, backward=True,
+                                                            jitter=jitter)
             owners.append(n)
 
     pyramid_fn = (concurrent_pyramid if options.pyramid.concurrent else

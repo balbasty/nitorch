@@ -152,6 +152,11 @@ usage:
     Common options:
         -s, --symmetric                 Make loss symmetric [False]
         -z, --slicewise [AXIS=-1]       Make loss slice-wise [False]
+        --jitter [MODE=random]          Sample the fixed image off its lattice, so that both
+                                        images are interpolated [none]. random: per-voxel
+                                        offsets in [-0.5, 0.5]; half: half-voxel shift
+                                        (a regular lattice, for losses that compare
+                                        neighbouring voxels)
 
 @@fix/mov options:
     *FILES must be one or several filenames, which will be concatenated
@@ -496,6 +501,11 @@ loss.add_positional('factor', nargs='*', default=[1.], convert=float,
                     help='Weight it this component in the global loss')
 loss.add_option('symmetric', ('-s', '--symmetric'), nargs=0, default=False,
                 help='Make the loss symmetric')
+loss.add_option('jitter', '--jitter', nargs='?', default=None,
+                action=cli.Actions.store_value('random'),
+                validation=cli.Validations.choice(['random', 'half', 'none']),
+                help='Evaluate the loss at points jittered off the fixed '
+                     'lattice: [random] (per voxel), half (half-voxel shift)')
 loss.add_option('slicewise', ('-z', '--slicewise'), nargs='?', default=False,
                 action=cli.Actions.store_value(-1), convert=int,
                 help='Make the loss slice-wise')

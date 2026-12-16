@@ -56,6 +56,28 @@ def _new_figure():
                       f'disabled.')
         return None
 
+
+def _jitter_fixed(losses):
+    """Replace the fixed image of each loss whose `jitter` is set by a
+    copy sampled off its lattice (see `Image.jittered`).
+
+    Returns
+    -------
+    replaced : list[(Similarity, Image)]
+        The losses whose fixed image was replaced, and their original one.
+    """
+    replaced = []
+    for loss in losses:
+        jitter = getattr(loss, 'jitter', None)
+        if not jitter:
+            continue
+        mode, amplitude = jitter if isinstance(jitter, (list, tuple)) \
+            else (jitter, 0.5)
+        fixed = loss.fixed
+        loss.fixed = fixed.jittered(mode, amplitude)
+        replaced.append((loss, fixed))
+    return replaced
+
 class PairwiseRegister:
     """A class that registers pairs of images"""
 
@@ -148,6 +170,16 @@ class PairwiseRegister:
         return hooks
 
     def fit(self):
+        # Sample the fixed images off their lattice, if asked (the
+        # original images are restored afterwards, e.g., for outputs)
+        jittered = _jitter_fixed(self.losses)
+        try:
+            return self._fit()
+        finally:
+            for loss, fixed in jittered:
+                loss.fixed = fixed
+
+    def _fit(self):
         # Transformation parameters must be floating point, even when
         # the images are not (e.g., discretized images are integers).
         dtype = self.losses[0].moving.dtype
@@ -486,6 +518,9 @@ class SampledVoxels:
         self.dat = image.dat
         self.mask = image.mask if image.masked else None
         self.n = self.ncand = py.prod(image.shape)
+        if image.offsets is not None:
+            # jittered image: the points are not the voxel centres
+            self.grid = image.lattice()
         if not samples:
             return
 
@@ -512,6 +547,11 @@ class SampledVoxels:
             coords.append(rem % size)
             rem = rem // size
         coords = torch.stack(coords[::-1], -1).to(dtype)
+        if image.offsets is not None:
+            offsets = image.offsets.to(coords)
+            if offsets.dim() > 1:
+                offsets = offsets.reshape([-1, dim])[idx]
+            coords = coords + offsets
         self.grid = coords.reshape([*layout, dim])
         self.dat = dat.reshape([len(dat), -1])[:, idx]
         self.dat = self.dat.reshape([len(dat), *layout])
@@ -1011,12 +1051,13 @@ class PairwiseRegisterStep:
             # build full transform
             # ----------------------------------------------------------
             right = None
-            if _almost_identity(aff_right) and fixed.shape == self.nonlin.shape:
+            if (_almost_identity(aff_right) and fixed.offsets is None
+                    and fixed.shape == self.nonlin.shape):
                 aff_right = None
                 psi = spatial.add_identity_grid(phi00)
                 disp = phi00
             else:
-                right = spatial.affine_grid(aff_right, fixed.shape)
+                right = fixed.lattice(aff_right)
                 psi = regutils.smart_pull_grid(phi00, right, bound='zero')
                 if do_print:
                     disp = psi.clone()
@@ -1248,11 +1289,12 @@ class PairwiseRegisterStep:
             # ----------------------------------------------------------
             # build full transform
             # ----------------------------------------------------------
-            if _almost_identity(aff_right) and fixed.shape == self.nonlin.shape:
+            if (_almost_identity(aff_right) and fixed.offsets is None
+                    and fixed.shape == self.nonlin.shape):
                 right = None
                 psi = spatial.add_identity_grid(phi00)
             else:
-                right = spatial.affine_grid(aff_right, fixed.shape)
+                right = fixed.lattice(aff_right)
                 psi = regutils.smart_pull_grid(phi00, right, bound='zero')
                 psi += right
             phi_right = psi  # fixed lattice -> nonlin voxels
@@ -1369,7 +1411,12 @@ class PairwiseRegisterStep:
                                               bound='zero', extrapolate=True)
                     jac = torch.matmul(aff_left[:-1, :-1], jac)
                     mugrad = linalg.matvec(jac.transpose(-1, -2), mugrad)
-                    g_right, h_right = compose_grad(g_right, h_right, mugrad, gaff_right)
+                    # (the right affine is applied to the fixed points)
+                    fixed_points = (None if fixed.offsets is None else
+                                    fixed.lattice().to(mugrad))
+                    g_right, h_right = compose_grad(g_right, h_right, mugrad,
+                                                    gaff_right,
+                                                    grid=fixed_points)
                     g = g_right if g is None else g.add_(g_right)
                     h = h_right if h is None else h.add_(h_right)
                 if pos == 's' and h is not None:
