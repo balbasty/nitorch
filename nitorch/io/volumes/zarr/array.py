@@ -1,7 +1,7 @@
 """Implementation of MappedArray based on zarr.
 
 Reads both nifti-zarr stores (an embedded NIfTI header alongside a chunked
-Zarr array) and plain OME-Zarr stores (0.4/0.5, no embedded header -- header
+Zarr array) and plain OME-Zarr stores (0.4/0.5/0.6, no embedded header -- header
 metadata is derived from the store's own OME-Zarr metadata instead, mirroring
 the reference `nifti-zarr-py` implementation; see
 `specs/003-nifti-zarr-support/research.md`).
@@ -23,14 +23,19 @@ from . import ome_header as niizarr_ome
 
 
 def _get_ome_metadata(attrs):
-    """Return OME-Zarr `multiscales` metadata (`ome[0]` convention), or None."""
+    """Return OME-Zarr `multiscales` metadata (`ome[0]` convention), or None.
+
+    Metadata of every supported version (0.4, 0.5, 0.6) is normalized to a
+    common layout (see `ome_header.normalize_multiscales`).
+    """
     multiscales = attrs.get('multiscales')
     if multiscales:
-        return multiscales
-    # OME-Zarr 0.5 nests version-scoped metadata under an "ome" key
+        return niizarr_ome.normalize_multiscales(multiscales)
+    # OME-Zarr >= 0.5 nests version-scoped metadata under an "ome" key
     ome = attrs.get('ome') or {}
     if ome.get('multiscales'):
-        return ome['multiscales']
+        return niizarr_ome.normalize_multiscales(
+            ome['multiscales'], ome.get('version'))
     return None
 
 
@@ -128,7 +133,8 @@ class NiftiZarrArray(MappedArray):
                         f"OME-Zarr path."
                     )
                 header = niizarr_ome.derive_header(
-                    self._level_array(0), self._ome)
+                    self._level_array(0), self._ome,
+                    root=root if is_group else None)
             self._header = header
 
         self._level_index = _level_index
@@ -192,13 +198,46 @@ class NiftiZarrArray(MappedArray):
         # level, its own array is smaller/larger than the header's declared
         # shape, so re-derive the (correctly axis-ordered) shape from this
         # level's own raw array shape instead of trusting the header here.
-        if self._level_index == 0 or self._ome is None:
+        if self._level_index == 0:
             return tuple(int(d) for d in self._header.get_data_shape())
+        if self._ome is None:
+            # no OME axes: nifti-zarr storage convention (reversed NIfTI
+            # order) -- reorder this level's own raw shape accordingly
+            names = niizarr_ome.axis_order(len(self._array.shape), None)
+            perm = niizarr_ome.ome_permutation(names)
+            return tuple(int(self._array.shape[p]) for p in perm)
         return tuple(int(d) for d in niizarr_ome.ome_shape(self._array.shape, self._ome))
 
     @property
     def _affine(self):
-        return torch.as_tensor(self._header.get_best_affine(), dtype=torch.double)
+        # The header holds the voxel-to-world matrix of the *finest* level
+        # (for a plain OME-Zarr store, it was derived from level 0's own
+        # transformations, composed with the 0.6 "general" transformation
+        # when present). Other levels map their voxels onto level-0 voxels
+        # first, using their own transformations -- so that non-standard
+        # pyramids (any factors, any offsets) get the right matrix.
+        affine = self._header.get_best_affine()
+        if self._level_index != 0:
+            affine = affine @ self._level_to_level0()
+        return torch.as_tensor(affine, dtype=torch.double)
+
+    def _level_to_level0(self):
+        """4x4 matrix mapping (x, y, z) voxels of this level to level 0."""
+        import zarr
+        if self._ome is not None:
+            root = self._root if isinstance(self._root, zarr.Group) else None
+            return niizarr_ome.level_to_level0(
+                self._ome, self._level_index, root)
+        # no OME metadata: assume (centered) binning, as recommended by the
+        # OME-Zarr spec -- level-0 voxel = scale * voxel + (scale - 1) / 2
+        shape0 = self._header.get_data_shape()[:3]
+        shape = self._shape[:3]
+        mat = np.eye(4)
+        for d, (s0, s) in enumerate(zip(shape0, shape)):
+            scale = s0 / s
+            mat[d, d] = scale
+            mat[d, -1] = (scale - 1) / 2
+        return mat
 
     @property
     def slope(self):

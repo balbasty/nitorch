@@ -204,9 +204,12 @@ def test_level_fetch_returns_native_data(multiscale_ome_zarr):
         lvl = vol.level(i)
         assert lvl.shape == arrays[str(i)].shape
         assert np.allclose(lvl.fdata(numpy=True), arrays[str(i)])
-        # the header (and therefore affine) is shared, unchanged, across
-        # levels by design -- only shape/data are level-specific
-        assert torch.allclose(lvl.affine, vol.affine)
+        # the header is shared across levels, but each level has its own
+        # voxel-to-world matrix, derived from its own transformations
+        # (here: scale 2**i, no translation)
+        expected = vol.affine.clone()
+        expected[:3, :3] *= 2 ** i
+        assert torch.allclose(lvl.affine, expected)
 
 
 def test_level_fetch_shape_reflects_bound_level_not_header(multiscale_ome_zarr):
