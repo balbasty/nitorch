@@ -18,6 +18,9 @@ from . import optim as optm, utils as regutils
 from . import modulation as modul
 from .objects import (SVFModel, ShootModel, MeanSpace, Nonlin2dModel,
                       SumSimilarity, AffineModel)
+from .pairwise_points import (PointSimilarity, PointSet, warp_points,
+                              points_to_affine, _left_right, _grid_layout,
+                              mean_space as _points_mean_space)
 
 
 # TODO:
@@ -127,6 +130,7 @@ class PairwiseRegister:
         """
         hooks = {}
         targets = _step_targets(self.losses)
+        lattice = self.nonlin.affine if self.nonlin else None
         affine = self.affine if not getattr(self.affine, 'frozen', False) else None
         nonlin = self.nonlin if not getattr(self.nonlin, 'frozen', False) else None
         if affine and nonlin:
@@ -142,7 +146,8 @@ class PairwiseRegister:
             if not isinstance(it, optm.OptimIterator) or not it.disp_tol:
                 continue
             if kind == 'affine':
-                it.step_size = _affine_step_size(self.affine, targets)
+                it.step_size = _affine_step_size(self.affine, targets,
+                                                 lattice)
             else:
                 it.step_size = _nonlin_step_size(self.nonlin, targets)
             hooks[kind] = it.step_size
@@ -151,20 +156,37 @@ class PairwiseRegister:
     def fit(self):
         # Transformation parameters must be floating point, even when
         # the images are not (e.g., discretized images are integers).
-        dtype = self.losses[0].moving.dtype
+        # The backend and the mean space come from the image terms; point
+        # terms are moved to that backend (or define it if there is no
+        # image term).
+        image_terms = [loss for loss in self.losses
+                       if not isinstance(loss, PointSimilarity)]
+        point_terms = [loss for loss in self.losses
+                       if isinstance(loss, PointSimilarity)]
+        ref = image_terms[0] if image_terms else point_terms[0]
+        dtype = ref.moving.dtype
         if not dtype.is_floating_point:
-            dtype = self.losses[0].fixed.dtype
+            dtype = ref.fixed.dtype
         if not dtype.is_floating_point:
             dtype = torch.get_default_dtype()
-        backend = dict(device=self.losses[0].moving.device, dtype=dtype)
+        backend = dict(device=ref.moving.device, dtype=dtype)
+        for loss in point_terms:
+            loss.to_(**backend)
+        dim = ref.fixed.dim
         if self.affine and self.affine.parameters() is None:
-            self.affine = self.affine.set_dat(dim=self.losses[0].fixed.dim,
-                                              **backend)
+            self.affine = self.affine.set_dat(dim=dim, **backend)
         if self.affine:
             self.affine.to_(**backend)
         if self.nonlin and self.nonlin.parameters() is None:
-            space = MeanSpace([loss.fixed for loss in self.losses] +
-                              [loss.moving for loss in self.losses])
+            if image_terms:
+                space = MeanSpace([loss.fixed for loss in image_terms] +
+                                  [loss.moving for loss in image_terms])
+            else:
+                clouds = {}
+                for loss in point_terms:
+                    clouds[id(loss.fixed)] = loss.fixed
+                    clouds[id(loss.moving)] = loss.moving
+                space = _points_mean_space(pointsets=list(clouds.values()))
             self.nonlin.set_dat(space.shape, affine=space.affine, **backend)
         if self.nonlin:
             self.nonlin.to_(**backend)
@@ -322,17 +344,29 @@ def _image_weights(image):
 
 def _step_targets(losses):
     """Distinct (image, backward) pairs on whose grid the losses are
-    evaluated."""
+    evaluated (for point terms: the warped point set)."""
     targets, seen = [], set()
     for loss in losses:
-        key = (id(loss.fixed), bool(loss.backward))
+        target = (loss.warped_set if isinstance(loss, PointSimilarity)
+                  else loss.fixed)
+        key = (id(target), bool(loss.uses_inverse))
         if key not in seen:
             seen.add(key)
-            targets.append((loss.fixed, bool(loss.backward)))
+            targets.append((target, bool(loss.uses_inverse)))
     return targets
 
 
-def _affine_step_size(affine, targets):
+def _point_moments(points):
+    """Weight and (weighted) world second moments of a point set"""
+    p = points.dat.detach().double()
+    w = (points.weights.detach().double() if points.weights is not None
+         else torch.ones(len(p), dtype=torch.double, device=p.device))
+    p = torch.cat([p, torch.ones_like(p[:, :1])], -1)
+    mom = (p.T * w).matmul(p) / w.sum()
+    return len(p), mom
+
+
+def _affine_step_size(affine, targets, lattice=None):
     """Exact RMS displacement of an affine update, in closed form.
 
     For a target image with voxel-to-world matrix `F` (linear part `F3`)
@@ -342,11 +376,25 @@ def _affine_step_size(affine, targets):
     backward target), so that its mean square is `tr(R E[x~ x~'] R')`,
     with `R = F3^-1 (A1 - A0)`. The second moments of each target grid
     are computed once.
+
+    Point sets: second moments of the points; the displacement is
+    measured in voxels of the nonlinear lattice (`lattice`), or in mm
+    if there is none.
     """
     if not isinstance(targets, (list, tuple)):
         targets = [(targets, False)]
     stats = []
     for image, backward in targets:
+        if isinstance(image, PointSet):
+            total, mom = _point_moments(image)
+            dim = mom.shape[-1] - 1
+            if lattice is not None:
+                world2vox = torch.linalg.inv(
+                    lattice[:dim, :dim].to(mom))
+            else:
+                world2vox = torch.eye(dim, **utils.backend(mom))
+            stats.append((backward, total, mom, world2vox))
+            continue
         w = _image_weights(image)
         dim = w.dim()
         total = w.sum()
@@ -405,6 +453,19 @@ def _nonlin_step_size(nonlin, targets):
     dim = len(lattice)
     stats = []
     for image, _ in targets:
+        if isinstance(image, PointSet):
+            # number of points per lattice voxel (pushed), lattice voxels
+            p = image.dat.detach().double().to(lat2world.device)
+            pw = (image.weights.detach().double().to(p.device)
+                  if image.weights is not None else torch.ones_like(p[:, 0]))
+            grid = spatial.affine_matvec(torch.linalg.inv(lat2world), p)
+            grid = _grid_layout(grid)
+            weights = spatial.grid_push(pw.reshape([1, *grid.shape[:-1]]),
+                                        grid, shape=lattice, bound='zero',
+                                        extrapolate=True)[0]
+            stats.append((weights, torch.eye(dim, dtype=torch.double,
+                                             device=p.device)))
+            continue
         w = _image_weights(image)
         vox2world = image.affine.double().to(w.device)
         lat2world = lat2world.to(w.device)
@@ -431,7 +492,8 @@ def _nonlin_step_size(nonlin, targets):
         for weights, lat2tgt in stats:
             d = delta.matmul(lat2tgt.T.to(delta)).square_().sum(-1)
             rms2 += (d * weights.to(d)).sum() / len(d)
-        return (rms2 / total).clamp_min(0).sqrt().item()
+        # (no target inside the lattice: total == 0 -> guard against NaN)
+        return (rms2 / max(float(total), 1e-12)).clamp_min(0).sqrt().item()
     return step_size
 
 
@@ -988,7 +1050,7 @@ class PairwiseRegisterStep:
         # ==============================================================
         #                     EXPONENTIATE TRANSFORMS
         # ==============================================================
-        needs_inverse = any(loss.backward for loss in self.losses)
+        needs_inverse = any(loss.uses_inverse for loss in self.losses)
         vel0 = vel
         if needs_inverse:
             phi0, iphi0 = self.nonlin.exp2(
@@ -1020,9 +1082,26 @@ class PairwiseRegisterStep:
         # ==============================================================
 
         has_printed = False
+        print_backward = self._print_backward()
+        sums = [sumloss, sumgrad, sumhess]
         for loss in self.losses:
+            if isinstance(loss, PointSimilarity):
+                # ======================================================
+                #                 ONE POINT COMPONENT
+                # ======================================================
+                if loss.uses_inverse:
+                    phi00, aff00, vel00 = iphi0, iaff0, ivel0
+                    pos = _backward_position(aff_pos)
+                else:
+                    phi00, aff00, vel00 = phi0, aff0, vel0
+                    pos = aff_pos
+                llx, g, h = self._points_vel(loss, phi00, aff00, pos,
+                                             grad, hess, in_line_search)
+                self._add_vel(sums, llx, g, h, vel00, loss.factor, grad, hess)
+                continue
+
             do_print = not (has_printed or self.verbose < 3 or in_line_search
-                            or loss.backward)
+                            or (loss.backward and not print_backward))
 
             # ==========================================================
             #                     ONE LOSS COMPONENT
@@ -1161,21 +1240,8 @@ class PairwiseRegisterStep:
                     # already wrt the displacement: channels last
                     g = utils.fast_movedim(g, 0, -1)
                     h = utils.fast_movedim(h, 0, -1) if h is not None else h
-                is_svf = isinstance(self.nonlin, SVFModel)
-                is_svf = is_svf or (isinstance(self.nonlin, Nonlin2dModel) and
-                                    isinstance(self.nonlin._model, SVFModel))
-                if is_svf:
-                    # propagate backward by scaling and squaring
-                    g, h = spatial.exp_backward(vel00, g, h,
-                                                steps=self.nonlin.steps)
-
-                sumgrad = (g.mul_(factor) if sumgrad is None else
-                           sumgrad.add_(g, alpha=factor))
-                if hess:
-                    sumhess = (h.mul_(factor) if sumhess is None else
-                               sumhess.add_(h, alpha=factor))
-            sumloss = (llx.mul_(factor) if sumloss is None else
-                       sumloss.add_(llx, alpha=factor))
+            self._add_vel(sums, llx, g, h, vel00, factor, grad, hess)
+        sumloss, sumgrad, sumhess = sums
 
         # ==============================================================
         #                       REGULARIZATION
@@ -1202,6 +1268,86 @@ class PairwiseRegisterStep:
                 sumhess = self.nonlin.load(sumhess)
             out.append(sumhess)
         return tuple(out) if len(out) > 1 else out[0]
+
+    def _print_backward(self):
+        """Plot a backward image term if there is no forward one"""
+        return all(loss.uses_inverse for loss in self.losses
+                   if not isinstance(loss, PointSimilarity))
+
+    @staticmethod
+    def _accumulate(sums, llx, g, h, factor, grad, hess):
+        """Add a weighted term to the running [loss, grad, hess] sums"""
+        if grad or hess:
+            sums[1] = (g.mul_(factor) if sums[1] is None else
+                       sums[1].add_(g, alpha=factor))
+            if hess:
+                sums[2] = (h.mul_(factor) if sums[2] is None else
+                           sums[2].add_(h, alpha=factor))
+        sums[0] = (llx.mul_(factor) if sums[0] is None else
+                   sums[0].add_(llx, alpha=factor))
+
+    def _add_vel(self, sums, llx, g, h, vel00, factor, grad, hess):
+        """Derivatives wrt the displacement (channels last) -> wrt the
+        nonlinear parameters, then accumulate"""
+        if grad or hess:
+            is_svf = isinstance(self.nonlin, SVFModel)
+            is_svf = is_svf or (isinstance(self.nonlin, Nonlin2dModel) and
+                                isinstance(self.nonlin._model, SVFModel))
+            if is_svf:
+                # propagate backward by scaling and squaring
+                g, h = spatial.exp_backward(vel00, g, h,
+                                            steps=self.nonlin.steps)
+        self._accumulate(sums, llx, g, h, factor, grad, hess)
+
+    @staticmethod
+    def _points_eval(loss, x, grad, hess, in_line_search):
+        """Evaluate a point term at the warped points `x` (the state of
+        its losses is restored in line searches)"""
+        state = loss.loss.get_state()
+        out = loss.evaluate(x, grad=grad or hess, hess=hess,
+                            update=not in_line_search)
+        if in_line_search:
+            loss.loss.set_state(state)
+        if not (grad or hess):
+            return out, None, None
+        if not hess:
+            return (*out, None)
+        return out
+
+    def _points_vel(self, loss, phi00, aff00, pos, grad, hess,
+                    in_line_search):
+        """Point term: value and derivatives wrt the displacement
+        (channels last, before `exp_backward`)"""
+        left, right, _, _ = _left_right(pos, aff00)
+        lattice = self.nonlin.affine.to(phi00)
+        x, cache = warp_points(loss.warped_set.dat, phi00, left, right,
+                               lattice, jacobian=grad or hess)
+        llx, g, h = self._points_eval(loss, x, grad, hess, in_line_search)
+        if grad or hess:
+            dim = x.shape[-1]
+            L = lattice[:dim, :dim]
+            if left is not None:
+                L = left[:dim, :dim].to(L).matmul(L)
+            g, h = self.nonlin.propagate_point_grad(
+                g, h, cache, L, inv=loss.uses_inverse)
+        return llx, g, h
+
+    def _points_affine(self, loss, phi00, aff00, gaff00, pos, grad, hess,
+                       in_line_search):
+        """Point term: value and derivatives wrt the affine parameters
+        (exact Gauss-Newton; `phi00=None` for an affine-only fit)"""
+        left, right, dleft, dright = _left_right(pos, aff00, gaff00)
+        lattice = self.nonlin.affine if phi00 is not None else None
+        x, cache = warp_points(loss.warped_set.dat, phi00, left, right,
+                               lattice, jacobian=(grad or hess) and
+                               right is not None and phi00 is not None)
+        llx, g, h = self._points_eval(loss, x, grad, hess, in_line_search)
+        if grad or hess:
+            g, h = points_to_affine(g, h, cache, dleft, dright)
+            if loss.uses_inverse:
+                # d exp(-q) / d(-q) -> d exp(-q) / dq
+                g = g.neg_()
+        return llx, g, h
 
     def _nonlin_penalty(self, vel, grad=None):
         """Regularisation of the nonlinear parameters: `0.5 * <v, L v>`.
@@ -1257,7 +1403,7 @@ class PairwiseRegisterStep:
         # ==============================================================
         logaff0 = logaff
         aff_pos = self.affine.position[0].lower()
-        needs_inverse = any(loss.backward for loss in self.losses)
+        needs_inverse = any(loss.uses_inverse for loss in self.losses)
         recompute_nonlin = self.last_step != 'affine'
         if needs_inverse:
             aff0, iaff0, gaff0, igaff0 = self.affine.exp2(
@@ -1273,9 +1419,25 @@ class PairwiseRegisterStep:
         self.last_step = 'affine'
 
         has_printed = False
+        print_backward = self._print_backward()
         for loss in self.losses:
+            if isinstance(loss, PointSimilarity):
+                if loss.uses_inverse:
+                    phi00, aff00, gaff00 = iphi0, iaff0, igaff0
+                    pos = _backward_position(aff_pos)
+                else:
+                    phi00, aff00, gaff00 = phi0, aff0, gaff0
+                    pos = aff_pos
+                llx, g, h = self._points_affine(loss, phi00, aff00, gaff00,
+                                                pos, grad, hess,
+                                                in_line_search)
+                sums = [sumloss, sumgrad, sumhess]
+                self._accumulate(sums, llx, g, h, loss.factor, grad, hess)
+                sumloss, sumgrad, sumhess = sums
+                continue
+
             do_print = not (has_printed or self.verbose < 3 or in_line_search
-                            or loss.backward)
+                            or (loss.backward and not print_backward))
 
             moving, fixed, factor = loss.moving, loss.fixed, loss.factor
             if loss.backward:
@@ -1559,17 +1721,32 @@ class PairwiseRegisterStep:
         # ==============================================================
         logaff0 = logaff
         aff0 = iaff0 = gaff0 = igaff0 = None
-        if all(loss.backward for loss in self.losses):
+        if all(loss.uses_inverse for loss in self.losses):
             iaff0, igaff0 = self.affine.iexp(logaff0, grad=True)
-        elif not any(loss.backward for loss in self.losses):
+        elif not any(loss.uses_inverse for loss in self.losses):
             aff0, gaff0 = self.affine.exp(logaff0, grad=True)
         else:
             aff0, iaff0, gaff0, igaff0 = self.affine.exp2(logaff0, grad=True)
 
         has_printed = False
+        print_backward = self._print_backward()
         for i, loss in enumerate(self.losses):
+            if isinstance(loss, PointSimilarity):
+                # the affine is applied once, on the moving side
+                if loss.uses_inverse:
+                    aff00, gaff00 = iaff0, igaff0
+                else:
+                    aff00, gaff00 = aff0, gaff0
+                llx, g, h = self._points_affine(loss, None, aff00, gaff00,
+                                                'm', grad, hess,
+                                                in_line_search)
+                sums = [sumloss, sumgrad, sumhess]
+                self._accumulate(sums, llx, g, h, loss.factor, grad, hess)
+                sumloss, sumgrad, sumhess = sums
+                continue
+
             do_print = not (has_printed or self.verbose < 3 or in_line_search
-                            or loss.backward)
+                            or (loss.backward and not print_backward))
 
             moving, fixed, factor = loss.moving, loss.fixed, loss.factor
             if loss.backward:

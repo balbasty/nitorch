@@ -205,6 +205,7 @@ from . import loadsave
 from . import volumes
 from . import metadata
 from . import optionals
+from . import pointclouds
 from . import readers
 from . import streamlines
 from . import transforms
@@ -214,4 +215,5 @@ from . import writers
 from .volumes import MappedArray, CatArray, cat, stack
 from .transforms import MappedAffine
 from .streamlines import MappedStreamlines
+from .pointclouds import MappedPointCloud
 from .loadsave import map, load, loadf, save, savef

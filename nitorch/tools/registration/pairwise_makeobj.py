@@ -1,4 +1,4 @@
-__all__ = ['make_image', 'make_loss',
+__all__ = ['make_image', 'make_loss', 'make_point_loss', 'make_points',
            'make_affine', 'make_affine_2d', 'make_affine_optim',
            'make_nonlin', 'make_nonlin_2d', 'make_nonlin_optim']
 
@@ -7,6 +7,7 @@ from nitorch import spatial, io
 from nitorch.core.py import make_list
 from nitorch.core import utils
 from . import losses, objects, optim as opt
+from .pairwise_points import PointSet, mean_space as _mean_space
 from .pairwise_preproc import soft_quantize_image, discretize_image, preproc_image, auto_bins
 
 
@@ -234,8 +235,11 @@ def make_nonlin(shape_or_init=None, model='svf', affine=None, voxel_size=None,
 
     Parameters
     ----------
-    shape or init : list[int] or list[objects.Image] or str or MappedArray
-        Shape or a list of images from which to compute a mean space.
+    shape or init : list[int] or list[objects.Image or PointSet] or str or MappedArray
+        Shape or a list of images (and/or point sets) from which to
+        compute a mean space. A point set counts as a RAS-aligned image
+        whose voxel size is its spacing and whose field of view is its
+        bounding box (see `pairwise_points.mean_space`).
         If a str or MappedArray, read from file
     model : {'smalldef', 'svf', 'shoot'}, default='svf'
         Nonlinear model name
@@ -282,7 +286,7 @@ def make_nonlin(shape_or_init=None, model='svf', affine=None, voxel_size=None,
     else:
         shape = shape_or_init
 
-        do_mean_space = isinstance(shape[0], objects.Image)
+        do_mean_space = isinstance(shape[0], (objects.Image, PointSet))
         dim = shape[0].dim if do_mean_space else len(shape)
 
         voxel_size = make_list(voxel_size or [])
@@ -306,7 +310,13 @@ def make_nonlin(shape_or_init=None, model='svf', affine=None, voxel_size=None,
             pad = None
 
         # build mean space
-        if do_mean_space:
+        if do_mean_space and any(isinstance(x, PointSet) for x in shape):
+            space = _mean_space(
+                [x for x in shape if not isinstance(x, PointSet)],
+                [x for x in shape if isinstance(x, PointSet)],
+                voxel_size=voxel_size, vx_unit=vx_unit,
+                pad=pad, pad_unit=pad_unit)
+        elif do_mean_space:
             space = objects.MeanSpace(shape,
                                       voxel_size=voxel_size, vx_unit=vx_unit,
                                       pad=pad, pad_unit=pad_unit)
@@ -595,7 +605,7 @@ def _rename_optim_kwargs(kwargs):
     return kwargs
 
 
-def make_loss(loss, slicewise=False, **kwargs):
+def make_loss(loss, slicewise=False, points=False, **kwargs):
     """Instantiate a loss object
 
     Parameters
@@ -619,6 +629,9 @@ def make_loss(loss, slicewise=False, **kwargs):
         - edt:           Distance-map loss between sparse labels (stacked [labels, distances])
     slicewise : int, optional
         Make the loss slicewise
+    points : bool, default=False
+        The loss is a point-cloud loss (`make_point_loss`), whose names
+        live in their own namespace.
 
     Keyword Parameters
     ------------------
@@ -642,6 +655,8 @@ def make_loss(loss, slicewise=False, **kwargs):
 
     """
     loss = loss.lower()
+    if points:
+        return make_point_loss(loss, **kwargs)
     if loss in ('mi', 'nmi') and 'order' in kwargs:
         # the command line calls the histogram spline order `order`
         kwargs['spline'] = kwargs.pop('order')
@@ -697,3 +712,167 @@ def make_loss(loss, slicewise=False, **kwargs):
     if slicewise is not False:
         lossobj = losses.SliceWiseLoss(lossobj, slicewise)
     return lossobj
+
+
+# Point losses: `--match` (nearest-neighbour direction, relative to the
+# warped cloud, which is always the first argument of the loss)
+POINT_MATCH = {'static': 'reverse', 'warped': 'forward', 'both': 'symmetric'}
+POINT_RHO = {'student': 'student', 'cauchy': 'cauchy', 'laplace': 'l1',
+             'tukey': 'tukey', 'l1': 'l1', 'mad': 'l1'}
+POINT_UNPAIRED = ('chamfer', 'gmm', 'cpd', 'kc')
+
+
+def make_point_loss(loss, weight=None, sigma=None, outliers=None,
+                    truncate=False, prior_variance=None, match='static',
+                    rho=None, **kwargs):
+    """Instantiate a point-cloud loss object
+
+    Parameters
+    ----------
+    loss : str
+        - mse:                  Gaussian NLL of paired points
+        - robust:               Robust NLL of paired points (`rho`)
+        - student, cauchy,
+          laplace, tukey:       Robust NLL of paired points
+        - chamfer:              Closest-point NLL (unpaired)
+        - gmm or cpd:           Gaussian mixture NLL (unpaired, CPD)
+        - kc:                   Kernel correlation / GMM-L2 (unpaired)
+    weight : float, optional
+        Fixed precision (1/mm^2) of the residuals (mse, robust, chamfer),
+        or weight of the loss (kc). Default: estimated (kc: 1).
+    sigma : float, optional
+        Fixed width of the Gaussians, in mm (gmm, kc).
+        Default: estimated by EM (gmm), 1 mm (kc).
+    outliers : float, optional
+        Fixed outlier fraction (chamfer, which implies `truncate`) or
+        weight of the uniform component (gmm). Default: estimated.
+    truncate : bool
+        Chamfer: mixture of half-normal inliers and uniform outliers.
+    prior_variance : float, optional
+        Prior variance of the residuals (mm^2). Default: 1 mm^2 for
+        paired losses; None for unpaired losses, i.e. set from the
+        spacing of the points by `PointSimilarity` (D h^2 / 12).
+    match : {'static', 'warped', 'both'}, default='static'
+        Nearest-neighbour direction (chamfer, gmm): from each static
+        point to the warped cloud ('static', the default, which cannot
+        be minimised by collapsing the warped points), from each warped
+        point to the static cloud ('warped'), or both.
+    rho : {'student', 'cauchy', 'laplace', 'tukey'}, default='student'
+        Robust penalty (robust).
+
+    Returns
+    -------
+    loss : PointLoss
+    """
+    loss = loss.lower()
+    if match not in POINT_MATCH:
+        raise ValueError(f'Unknown match {match}: expected one of '
+                         f'{list(POINT_MATCH)}')
+    side = POINT_MATCH[match]
+    pv = {} if prior_variance is None else dict(prior_variance=prior_variance)
+    if loss == 'mse':
+        return losses.PointMSE(lam=weight, **pv)
+    if loss in ('robust', *POINT_RHO):
+        name = rho or ('student' if loss == 'robust' else loss)
+        if name not in POINT_RHO:
+            raise ValueError(f'Unknown robust penalty {name}')
+        return losses.PointRobust(rho=POINT_RHO[name], lam=weight, **pv)
+    if loss == 'chamfer':
+        model = ('mixture' if truncate or outliers is not None
+                 else 'gaussian')
+        return losses.PointChamfer(side=side, model=model, lam=weight,
+                                   outlier=outliers,
+                                   prior_variance=prior_variance)
+    if loss in ('gmm', 'cpd'):
+        return losses.PointGMM(sigma=sigma, w=outliers, side=side,
+                               prior_variance=prior_variance)
+    if loss == 'kc':
+        return losses.PointKC(sigma=1. if sigma is None else sigma,
+                              lam=1. if weight is None else weight)
+    raise ValueError(f'Unknown point loss {loss}')
+
+
+def _scalar_key(cloud, key, fname, what):
+    """Resolve the scalar column of a point cloud"""
+    keys = list(cloud.scalars().keys())
+    if key is True:
+        if len(keys) == 1:
+            return keys[0]
+        for k in ('label', 'labels', 'Label', 'Labels'):
+            if k in keys:
+                return k
+        raise ValueError(f'{fname}: cannot guess the {what} column among '
+                         f'{keys}: give its name')
+    if key not in keys:
+        raise ValueError(f'{fname}: no scalar column {key!r} (available: '
+                         f'{keys})')
+    return key
+
+
+def make_points(files, affine=None, mask=None, label=False, name=None,
+                dtype=None, device=None):
+    """Load a point cloud (`io.pointclouds`) as a PointSet
+
+    Parameters
+    ----------
+    files : [list of] str
+        Point cloud files (world coordinates). Several files are
+        concatenated, with the file index as label.
+    affine : [list of] str or (D+1, D+1) tensor, optional
+        World-to-world transforms, applied to the coordinates as they are
+        to images (`p <- T^-1 p`, see `preproc_image`).
+    mask : str, optional
+        Scalar column used as (non-negative) point weights.
+    label : bool or str, optional
+        Scalar column of integer labels (True: the only scalar column,
+        or the column named "label(s)"). With several files, each
+        (file, label) pair is a label.
+    name : str, optional
+    dtype, device : optional
+
+    Returns
+    -------
+    points : PointSet
+    """
+    files = make_list(files)
+    dtype = dtype or torch.get_default_dtype()
+    transforms = []
+    for transform in make_list(affine or []):
+        if isinstance(transform, str):
+            transform = io.transforms.map(transform).fdata().squeeze()
+        transforms.append(torch.as_tensor(transform, dtype=torch.double))
+    dats, weights, labels = [], [], []
+    for i, fname in enumerate(files):
+        cloud = io.pointclouds.map(fname)
+        dat = cloud.fdata(dtype=torch.double)
+        for transform in transforms:
+            dat = spatial.affine_matvec(torch.linalg.inv(transform), dat)
+        dats.append(dat)
+        if mask:
+            key = _scalar_key(cloud, mask, fname, 'mask')
+            w = cloud.scalars(keys=key, dtype=torch.double).reshape(len(dat), -1)
+            if w.shape[-1] != 1:
+                raise ValueError(f'{fname}: the mask column {key!r} must be '
+                                 f'scalar')
+            weights.append(w[:, 0])
+        if label is not False and label is not None:
+            key = _scalar_key(cloud, label, fname, 'label')
+            lab = cloud.scalars(keys=key, dtype=torch.double).reshape(len(dat), -1)
+            if lab.shape[-1] != 1:
+                raise ValueError(f'{fname}: the label column {key!r} must be '
+                                 f'scalar')
+            lab = lab[:, 0].round().long()
+            if len(files) > 1:
+                if (lab < 0).any() or (lab >= 2 ** 20).any():
+                    raise ValueError(f'{fname}: labels of concatenated '
+                                     f'files must be in [0, 2^20)')
+                lab = lab + i * 2 ** 20
+            labels.append(lab)
+        elif len(files) > 1:
+            labels.append(torch.full([len(dat)], i, dtype=torch.long))
+    dat = torch.cat(dats).to(dtype=dtype, device=device)
+    weights = torch.cat(weights) if weights else None
+    labels = torch.cat(labels) if labels else None
+    if weights is not None and (weights < 0).any():
+        raise ValueError(f'{files}: point weights (-m) must be non-negative')
+    return PointSet(dat, weights, labels, name=name).to_(device, dtype)

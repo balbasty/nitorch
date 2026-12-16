@@ -313,3 +313,13 @@ def test_no_disp_column_when_unused(kind, capsys):
     header, rows, _ = _printed_fit(kind, 0, capsys)
     assert 'disp' not in header
     assert len(rows[1].split('|')) == len(header.split('|'))
+
+
+def test_nonlin_step_size_no_point_inside_lattice():
+    from nitorch.tools.registration.pairwise_points import PointSet
+    nonlin = objects.SmallDefModel()
+    nonlin.set_dat([4, 4, 4], affine=torch.eye(4, dtype=dt), dtype=dt)
+    pts = PointSet(torch.full([5, 3], 100., dtype=dt))
+    u = torch.ones(nonlin.parameters().shape, dtype=dt)
+    size = _nonlin_step_size(nonlin, [(pts, False)])(torch.zeros_like(u), u)
+    assert np.isfinite(size)

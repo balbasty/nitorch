@@ -39,6 +39,16 @@ Therefore:
 
 In both cases, the derivative of `grad m` (i.e., the curvature of the
 moving image) is neglected, as in Gauss-Newton.
+
+Evaluation space (`nitorch register @loss --space`): the modulation
+belongs to the image that is warped. In fixed space (the default), the
+moving image is warped by the forward transform, so that its
+modulation (`@@mov --modulate`) is used. In moving space, the fixed
+image is warped by the inverse transform (the term is the backward
+half of a symmetric loss, with the images swapped), so that the fixed
+image's modulation (`@@fix --modulate`) is used, with the Jacobian of
+the inverse affine; the other image's modulation is unused. Point terms
+(`@points`) have no modulation.
 """
 import torch
 from nitorch.core import py, linalg

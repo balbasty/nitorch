@@ -5,6 +5,7 @@ __all__ = ['pyramid_levels', 'valid_pyramid_levels',
 from nitorch.core.py import make_list, prod
 from nitorch import spatial
 from .objects import SumSimilarity, Similarity
+from .pairwise_points import PointSimilarity
 from .losses import SliceWiseLoss
 import copy
 import math as pymath
@@ -146,14 +147,25 @@ def valid_pyramid_levels(vx, shape, min_size=None, max_size=None,
     return valid_pyramid
 
 
-def sequential_pyramid(loss):
+def _has_images(loss):
+    return any(True for _ in loss.images())
+
+
+def sequential_pyramid(loss, levels=None):
     """Transform a loss (or losses) into a pyramid of losses, whose
     levels are fitted sequentially.
+
+    Point terms (`PointSimilarity`) are replicated at every level, with
+    their own loss objects and the same point sets (points are not
+    downsampled).
 
     Parameters
     ----------
     loss : objects.Similarity
         A Similarity object, where the images are ImagePyramid objects.
+    levels : int, optional
+        Number of levels if there is no image term (default: 1).
+        Otherwise, the number of levels of the image pyramids is used.
 
     Returns
     -------
@@ -165,6 +177,8 @@ def sequential_pyramid(loss):
         pass
 
     def get_level(loss, level):
+        if isinstance(loss, PointSimilarity):
+            return loss.copy_level()
         moving = fixed = None
         if hasattr(loss, 'fixed'):
             fixed, loss.fixed = loss.fixed, None
@@ -200,9 +214,10 @@ def sequential_pyramid(loss):
                 new_loss[i] = get_level(new_loss[i], level)
         return new_loss
 
+    max_levels = None if _has_images(loss) else (levels or 1)
     pyramid = []
     level = 0
-    while True:
+    while max_levels is None or level < max_levels:
         try:
             pyramid.append(get_level(loss, level))
             level += 1
@@ -226,8 +241,12 @@ def concurrent_pyramid(loss):
     loss : objects.SumSimilarity
         A Similarity object, where the images are Image objects.
 
+    Point terms (`PointSimilarity`) are kept once, with an unchanged
+    weight (they do not depend on the level).
     """
     def get_level(loss, level):
+        if isinstance(loss, PointSimilarity):
+            return loss.copy() if level == 0 else None
         new_loss = copy.copy(loss)
         if hasattr(new_loss, 'fixed'):
             new_loss.fixed = new_loss.fixed[level]
@@ -255,17 +274,27 @@ def concurrent_pyramid(loss):
             new_loss.similarities = list(new_loss.similarities)
             for i in range(len(new_loss)):
                 new_loss[i] = get_level(new_loss[i], level)
+            new_loss.similarities = [term for term in new_loss
+                                     if term is not None]
         return new_loss
 
     pyramid = []
     level = 0
-    while True:
+    has_images = _has_images(loss)
+    while has_images or level == 0:
         try:
-            pyramid.append(get_level(loss, level))
+            new_level = get_level(loss, level)
+            if new_level is None or (isinstance(new_level, SumSimilarity)
+                                     and not len(new_level)):
+                break
+            pyramid.append(new_level)
             level += 1
         except Exception:
             break
     pyramid = SumSimilarity.sum(pyramid) / (level + 1)
+    for term in pyramid:
+        if isinstance(term, PointSimilarity):
+            term *= (level + 1)
     return pyramid
 
 

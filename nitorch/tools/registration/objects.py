@@ -9,12 +9,66 @@ import math
 
 
 class BaseSimilarity:
+    """Base class for similarity terms (`Similarity`, `PointSimilarity`)
+    and their sums (`SumSimilarity`, which overrides the operators)."""
 
     def copy(self):
         return copy.copy(self)
 
     def deepcopy(self):
         return copy.deepcopy(self)
+
+    def __len__(self):
+        return 1
+
+    def __iter__(self):
+        yield self
+
+    def __getitem__(self, item):
+        if item > 0:
+            raise IndexError
+        return self
+
+    def __mul__(self, factor: float):
+        obj = self.copy()
+        obj.factor = factor * obj.factor
+        return obj
+
+    def __rmul__(self, factor: float):
+        obj = self.copy()
+        obj.factor = obj.factor * factor
+        return obj
+
+    def __imul__(self, factor: float):
+        self.factor *= factor
+        return self
+
+    def __truediv__(self, factor: float):
+        obj = self.copy()
+        obj.factor = obj.factor / factor
+        return obj
+
+    def __itruediv__(self, factor: float):
+        self.factor /= factor
+        return self
+
+    def __add__(self, other: 'BaseSimilarity'):
+        if isinstance(other, (int, float)) and other == 0:
+            return self
+        if isinstance(other, SumSimilarity):
+            return SumSimilarity([self, *other])
+        elif isinstance(other, BaseSimilarity):
+            return SumSimilarity([self, other])
+        raise TypeError(f'Cannot add a {type(self)} and a {type(other)}')
+
+    def __radd__(self, other: 'BaseSimilarity'):
+        if isinstance(other, (int, float)) and other == 0:
+            return self
+        if isinstance(other, SumSimilarity):
+            return SumSimilarity([*other, self])
+        elif isinstance(other, BaseSimilarity):
+            return SumSimilarity([other, self])
+        raise TypeError(f'Cannot add a {type(other)} and a {type(self)}')
 
 
 class Similarity(BaseSimilarity):
@@ -58,6 +112,11 @@ class Similarity(BaseSimilarity):
         self.factor = factor
         self.backward = backward
 
+    @property
+    def uses_inverse(self):
+        """Whether the term is evaluated with the inverse transform"""
+        return bool(self.backward)
+
     def images(self):
         yield self.moving
         yield self.fixed
@@ -79,58 +138,6 @@ class Similarity(BaseSimilarity):
         reverse losses.
         """
         return SumSimilarity([self, self.reverse()]) * 0.5
-
-    def __len__(self):
-        return 1
-
-    def __iter__(self):
-        yield self
-
-    def __getitem__(self, item):
-        if item > 0:
-            raise IndexError
-        return self
-
-    def __mul__(self, factor: float):
-        obj = self.copy()
-        obj.factor = factor * obj.factor
-        return obj
-
-    def __rmul__(self, factor: float):
-        obj = self.copy()
-        obj.factor = obj.factor * factor
-        return obj
-
-    def __imul__(self, factor: float):
-        self.factor *= factor
-        return self
-
-    def __truediv__(self, factor: float):
-        obj = self.copy()
-        obj.factor = obj.factor / factor
-        return obj
-
-    def __itruediv__(self, factor: float):
-        self.factor /= factor
-        return self
-
-    def __add__(self, other: BaseSimilarity):
-        if isinstance(other, (int, float)) and other == 0:
-            return self
-        if isinstance(other, SumSimilarity):
-            return SumSimilarity([self, *other])
-        elif isinstance(other, BaseSimilarity):
-            return SumSimilarity([self, other])
-        raise TypeError(f'Cannot add a {type(self)} and a {type(other)}')
-
-    def __radd__(self, other: BaseSimilarity):
-        if isinstance(other, (int, float)) and other == 0:
-            return self
-        if isinstance(other, SumSimilarity):
-            return SumSimilarity([*other, self])
-        elif isinstance(other, BaseSimilarity):
-            return SumSimilarity([other, self])
-        raise TypeError(f'Cannot add a {type(other)} and a {type(self)}')
 
     def _prm_as_str(self):
         s = []
@@ -162,7 +169,8 @@ class SumSimilarity(BaseSimilarity):
         similarities : sequence[Similarity]
         """
         def flatten_losses(similarities):
-            if isinstance(similarities, Similarity):
+            if (isinstance(similarities, BaseSimilarity) and
+                    not isinstance(similarities, SumSimilarity)):
                 return [similarities]
             flat_similarities = []
             for similarity in similarities:
@@ -1421,6 +1429,35 @@ def _push_grad_fixed(g, h, moving, disp, left, right, shape, psi=None):
     return g, h
 
 
+def _point_jacobian(L, cache, compose, proj):
+    """Jacobian of the warped points wrt a lattice displacement:
+    `L [J] [P]` (with `J = I + grad phi` if `compose`)"""
+    L = L.to(cache['points'])
+    M = L.matmul(cache['J']) if compose else L[None]
+    if proj is not None:
+        M = M.matmul(proj.to(M))
+    return M
+
+
+_POINT_GRAD_DOC = """Convert derivatives wrt warped points to derivatives wrt
+        the displacement on the nonlinear lattice (point terms).
+
+        parameters:
+            g (N, D) tensor : gradient wrt the warped points (mm)
+            h (N, D) tensor : diagonal Hessian wrt the warped points, or None
+            cache (dict) : output of `pairwise_points.warp_points`
+                (`J` required for svf, and for the inverse of shoot)
+            L (D, D) tensor : lin(B_L) @ lin(N), maps a lattice
+                displacement to world space
+            inv (bool) : whether the points are warped by the inverse
+            proj (D, D) tensor : projection of a 2D field, optional
+        returns:
+            g (*shape, D) tensor : pushed gradient (channels last)
+            h (*shape, D*(D+1)//2) tensor : pushed Hessian, or None
+        Same conventions as `propagate_grad` (see each model).
+        """
+
+
 class TransformationModel:
     def parameters(self):
         raise NotImplementedError
@@ -1751,6 +1788,8 @@ class ShootModel(NonLinModel):
                                         return_inverse=True, displacement=True,
                                         inversion=self.inversion,
                                         fast=self.fast)
+        else:
+            grid, igrid = self._cache, self._icache
         if cache_result:
             self._cache = grid
             self._icache = igrid
@@ -1833,6 +1872,19 @@ class ShootModel(NonLinModel):
             mugrad = _rotate_grad(mugrad, left)
 
         return g, h, mugrad
+
+    def propagate_point_grad(self, g, h, cache, L, inv=False, proj=None):
+        from .pairwise_points import push_point_derivatives
+        if inv:
+            # wrt δ in: Left o (Id + D) o (Id + δ) o Right
+            M = _point_jacobian(L, cache, True, proj)
+            return push_point_derivatives(g, h, cache, M, 1, 'w')
+        else:
+            # wrt δ in: Left o (Id - δ) o (Id + D) o Right
+            M = _point_jacobian(L, cache, False, proj)
+            return push_point_derivatives(g, h, cache, M, -1, 'p_lat')
+
+    propagate_point_grad.__doc__ = _POINT_GRAD_DOC
 
 
 class SVFModel(NonLinModel):
@@ -1997,6 +2049,15 @@ class SVFModel(NonLinModel):
 
         return g, h, mugrad
 
+    def propagate_point_grad(self, g, h, cache, L, inv=False, proj=None):
+        from .pairwise_points import push_point_derivatives
+        # wrt δ in: Left o Phi o (Id + δ) o Right (Phi: exp(-v) if inv),
+        # then (by the caller) by scaling and squaring
+        M = _point_jacobian(L, cache, True, proj)
+        return push_point_derivatives(g, h, cache, M, -1 if inv else 1, 'w')
+
+    propagate_point_grad.__doc__ = _POINT_GRAD_DOC
+
 
 class SmallDefModel(NonLinModel):
     """Dense displacement field."""
@@ -2105,6 +2166,15 @@ class SmallDefModel(NonLinModel):
 
         mugrad = _rotate_grad(mugrad, left)
         return g, h, mugrad
+
+    def propagate_point_grad(self, g, h, cache, L, inv=False, proj=None):
+        from .pairwise_points import push_point_derivatives
+        # wrt δ in: Left o (Id + D + δ) o Right
+        # (If `inv`, we assume that inv(Id + D) = Id - D, as for images)
+        M = _point_jacobian(L, cache, False, proj)
+        return push_point_derivatives(g, h, cache, M, -1 if inv else 1, 'w')
+
+    propagate_point_grad.__doc__ = _POINT_GRAD_DOC
 
 
 class Nonlin2dModel(NonLinModel):
@@ -2224,6 +2294,15 @@ class Nonlin2dModel(NonLinModel):
             return g, h, P.expand([dim, *self.shape, dim])
         mugrad = linalg.matvec(P.to(mugrad), mugrad)
         return g, h, mugrad
+
+    def propagate_point_grad(self, g, h, cache, L, inv=False, proj=None):
+        # as for images: the (projected) field is perturbed along P
+        P = self.projection()
+        if proj is not None:
+            P = proj.to(P).matmul(P)
+        return self._model.propagate_point_grad(g, h, cache, L, inv, P)
+
+    propagate_point_grad.__doc__ = _POINT_GRAD_DOC
 
 
 _AFFINE_PENALTY_GROUPS = ('translation', 'rotation', 'zoom', 'shear')
@@ -2566,14 +2645,28 @@ class AffineModel(TransformationModel):
         if self.dat is not None:
             self.dat.clear_cache()
 
+    def _logaffine(self):
+        """Log-affine parameters, or zeros (identity) if not allocated.
+
+        Parameters are only allocated when an optimiser runs (or when an
+        initial transform is provided). A model whose optimiser is
+        disabled therefore has no data, and stands for the identity.
+        """
+        if self.dat is not None:
+            return self.dat
+        return copy.copy(self).set_dat().dat
+
     def exp(self, q=None, grad=False, cache_result=False, recompute=True):
-        return self.dat.exp(q, grad, cache_result, recompute, sqrt=self.position[0] == 's')
+        return self._logaffine().exp(q, grad, cache_result, recompute,
+                                     sqrt=self.position[0] == 's')
 
     def iexp(self, q=None, grad=False, cache_result=False, recompute=True):
-        return self.dat.iexp(q, grad, cache_result, recompute, sqrt=self.position[0] == 's')
+        return self._logaffine().iexp(q, grad, cache_result, recompute,
+                                      sqrt=self.position[0] == 's')
 
     def exp2(self, q=None, grad=False, cache_result=False, recompute=True):
-        return self.dat.exp2(q, grad, cache_result, recompute, sqrt=self.position[0] == 's')
+        return self._logaffine().exp2(q, grad, cache_result, recompute,
+                                      sqrt=self.position[0] == 's')
 
     def __repr__(self):
         s = []
