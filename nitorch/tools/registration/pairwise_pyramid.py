@@ -10,7 +10,7 @@ import copy
 import math as pymath
 
 
-def pyramid_levels(vxs, shapes, levels, **opt):
+def pyramid_levels(vxs, shapes, levels, native=None, **opt):
     """
     Map global pyramid levels to per-image pyramid levels.
 
@@ -27,6 +27,12 @@ def pyramid_levels(vxs, shapes, levels, **opt):
         All shapes
     levels : list[int]
         Global pyramid levels that should be computed
+    native : list[list[(list[float], list[int])] or None], optional
+        For each image, the voxel size and shape of each of its native
+        (on-disk) pyramid levels, or None if it has none. Images with
+        native levels are matched to the global pyramid using the actual
+        voxel size of each level, rather than assuming that each level
+        halves the resolution of the previous one.
     min_size, max_size : int, optional
         Minimum and maximum acceptable size, in voxels
     min_vx, max_vx : float
@@ -40,6 +46,9 @@ def pyramid_levels(vxs, shapes, levels, **opt):
         pyramid level that corresponds to this global level, for each image.
 
     """
+    if native and any(native):
+        return _pyramid_levels_native(vxs, shapes, levels, native, **opt)
+
     dim = len(shapes[0])
     # first: compute approximate voxel size and shape at each level
     pyramids = [
@@ -87,8 +96,71 @@ def pyramid_levels(vxs, shapes, levels, **opt):
     return map_levels
 
 
+def _select_levels(levels, max_level):
+    select_levels = []
+    for level in make_list(levels):
+        if isinstance(level, int):
+            select_levels.append(level)
+        elif isinstance(level, slice):
+            select_levels.extend(list(range(max_level))[level])
+        else:
+            select_levels.extend(list(level))
+    return select_levels
+
+
+def _pyramid_levels_native(vxs, shapes, levels, native, **opt):
+    """Same as `pyramid_levels`, for images that have native levels.
+
+    Global level `g` targets the voxel size `vx_min * 2**g`, where
+    `vx_min` is the (geometric mean) voxel size of the finest image. Each
+    image uses, at global level `g`, its own valid level whose voxel
+    size is closest to that target (in log2 scale). Global levels that
+    are coarser than (half a level past) the coarsest valid level of any
+    image are dropped. For images without native levels, this gives the
+    same result as `pyramid_levels` (up to rounding ties).
+    """
+    native = list(native) + [None] * (len(vxs) - len(native))
+    pyramids = [
+        valid_pyramid_levels(vx, shape, native=nat, **opt)
+        for vx, shape, nat in zip(vxs, shapes, native)
+    ]
+
+    def logvx(vx):
+        return pymath.log2(prod(vx) ** (1 / len(vx)))
+
+    logvxs = [[logvx(vx) for _, vx, _ in pyramid] for pyramid in pyramids]
+    log0 = min(logvx[0] for logvx in logvxs)
+
+    # number of global levels shared by all images
+    max_level = None
+    for logvx1 in logvxs:
+        nb = int(pymath.floor(logvx1[-1] - log0 + 0.5)) + 1
+        max_level = nb if max_level is None else min(max_level, nb)
+    if not max_level or max_level < 1 or any(
+            round(logvx1[0] - log0) >= max_level for logvx1 in logvxs):
+        # the finest valid level of an image is coarser than the
+        # coarsest valid level of another image
+        raise ValueError(f'Some images do not overlap in the pyramid.')
+
+    select_levels = _select_levels(levels, max_level)
+
+    map_levels = []
+    for pyramid, logvx1 in zip(pyramids, logvxs):
+        map_levels1 = []
+        for g in range(max_level):
+            target = log0 + g
+            best = min(range(len(pyramid)),
+                       key=lambda i: (abs(logvx1[i] - target), i))
+            map_levels1.append(pyramid[best][0])
+        if select_levels:
+            map_levels1 = [map_levels1[l] for l in select_levels
+                           if l < len(map_levels1)]
+        map_levels.append(map_levels1)
+    return map_levels
+
+
 def valid_pyramid_levels(vx, shape, min_size=None, max_size=None,
-                         min_vx=None, max_vx=None, **opt):
+                         min_vx=None, max_vx=None, native=None, **opt):
     """Compute the shape and voxel size of all valid pyramid levels
 
     Parameters
@@ -101,6 +173,11 @@ def valid_pyramid_levels(vx, shape, min_size=None, max_size=None,
         Minimum and maximum acceptable size, in voxels
     min_vx, max_vx : float
         Minimum and maximum acceptable voxel size, in mm
+    native : list[(list[float], list[int])], optional
+        Voxel size and shape of each native (on-disk) level. When
+        provided, these are used as levels 0..N-1 (whatever their
+        downsampling factors), and further levels are obtained by
+        halving the coarsest native level.
 
     Returns
     -------
@@ -128,8 +205,28 @@ def valid_pyramid_levels(vx, shape, min_size=None, max_size=None,
             return True
         return False
 
-    full_pyramid = [(0, vx, shape)]
     valid_pyramid = []
+    if native:
+        for level, (vx1, shape1) in enumerate(native):
+            vx1, shape1 = list(vx1), list(shape1)
+            if is_max(vx1, shape1):
+                break
+            if is_valid(vx1, shape1):
+                valid_pyramid.append((level, vx1, shape1))
+        else:
+            level = len(native) - 1
+        vx1, shape1 = list(native[level][0]), list(native[level][1])
+        if level < len(native) - 1 or is_max(vx1, shape1):
+            # stopped within the native levels
+            if not valid_pyramid:
+                raise ValueError(f'Image with shape {shape} and voxel size '
+                                 f'{vx} does not fit in the pyramid.')
+            return valid_pyramid
+        # continue by halving the coarsest native level
+        full_pyramid = [(level+1, [v*2 for v in vx1],
+                         [int(pymath.ceil(s/2)) for s in shape1])]
+    else:
+        full_pyramid = [(0, vx, shape)]
     while True:
         level0, vx0, shape0 = full_pyramid[-1]
         if is_max(vx0, shape0):
