@@ -7,7 +7,7 @@ from .parser import (
 from nitorch.tools.registration import objects
 from nitorch.tools.registration.losses import stack_distance
 from nitorch.tools.registration.pairwise_preproc import (
-    map_image, load_image, preproc_image
+    map_image, load_image, preproc_image, native_levels
 )
 from nitorch.tools.registration.pairwise_postproc import (
     warp_images
@@ -16,7 +16,7 @@ from nitorch.tools.registration.pairwise_pyramid import (
     pyramid_levels, concurrent_pyramid, sequential_pyramid
 )
 from nitorch.tools.registration.pairwise_makeobj import (
-    make_image, make_loss,
+    make_image, make_multiscale_image, make_loss,
     make_affine, make_affine_2d, make_affine_optim,
     make_nonlin, make_nonlin_2d, make_nonlin_optim
 )
@@ -137,9 +137,17 @@ def _main(options):
     # ------------------------------------------------------------------
     #                       COMPUTE PYRAMID
     # ------------------------------------------------------------------
-    vxs, shapes = get_spaces([file.files[0] for loss in options.loss
-                              for file in (loss.fix, loss.mov)])
-    pyramids = pyramid_levels(vxs, shapes, **options.pyramid)
+    files = [file for loss in options.loss for file in (loss.fix, loss.mov)]
+    vxs, shapes, natives = get_spaces(files)
+    pyramids = pyramid_levels(vxs, shapes, native=natives, **options.pyramid)
+
+    # outputs of multiscale inputs are written at the finest level used
+    # (or at the level passed with --level)
+    for file, native, pyramid in zip(files, natives, pyramids):
+        file.native = bool(native)
+        file.output_level = file.level
+        if native and pyramid:
+            file.output_level = min(min(pyramid), len(native) - 1)
 
     # refold as loss/image/level
     pyramids0 = list(pyramids)
@@ -390,6 +398,7 @@ def _main(options):
                 print('Hessian ->', fname)
 
     for loss in options.loss:
+        loss.fix.level, loss.mov.level = loss.fix.output_level, loss.mov.output_level
         warp_images(loss.fix, loss.mov, affine=affine, nonlin=nonlin,
                     dim=dim, device=device, odir=options.odir,
                     verbose=options.verbose)
@@ -399,15 +408,36 @@ def setup_device(device='cpu', ndevice=0):
     return _setup_device(device, ndevice)
 
 
-def get_spaces(fnames):
-    """Return the voxel size and spatial shape of all volumes"""
-    vxs = []
-    shapes = []
-    for fname in fnames:
-        f, affine = map_image(fname)
+def get_spaces(files):
+    """Return the voxel size and spatial shape of all volumes
+
+    Parameters
+    ----------
+    files : list[Structure]
+        File options (with fields `files` and `level`)
+
+    Returns
+    -------
+    vxs : list[list[float]]
+        Voxel size of the finest level of each volume
+    shapes : list[list[int]]
+        Spatial shape of the finest level of each volume
+    natives : list[list[(list[float], list[int])] or None]
+        Voxel size and spatial shape of each native level of multiscale
+        volumes (None for volumes that are not multiscale, or whose
+        pyramid is built on the fly from a single level with `--level`)
+
+    """
+    vxs, shapes, natives = [], [], []
+    for file in files:
+        fname = file.files[0]
+        level = getattr(file, 'level', None)
+        native = None if level is not None else native_levels(fname)
+        f, affine = map_image(fname, level=level)
         shapes.append(f.shape[1:])
         vxs.append(spatial.voxel_size(affine).tolist())
-    return vxs, shapes
+        natives.append(native)
+    return vxs, shapes, natives
 
 
 def _stack_distance(dat, mask, affine, files, label=False, edt=False):
@@ -443,7 +473,7 @@ def build_losses(options, pyramids, device):
                 'spline', 'weight', 'weighted', 'max_iter', 'slicewise',
                 'joint', 'stride', 'sigma')
     loadkeys = ('label', 'missing', 'world', 'affine', 'rescale',
-                'pad', 'bound', 'fwhm', 'mask', 'channels')
+                'pad', 'bound', 'fwhm', 'mask', 'channels', 'level')
     imagekeys = ('pyramid', 'pyramid_method', 'discretize',
                  'soft', 'bound', 'extrapolate', 'mind')
 
@@ -489,15 +519,9 @@ def build_losses(options, pyramids, device):
         loss.mov.pyramid = pyramid['mov']
         loss.fix.pyramid_method = options.pyramid.name
         loss.mov.pyramid_method = options.pyramid.name
-        fix = preproc_image(loss.fix.files, **include(loss.fix, loadkeys), dim=dim, device=device)
-        mov = preproc_image(loss.mov.files, **include(loss.mov, loadkeys), dim=dim, device=device)
-        if loss.name == 'edt':
-            # stack the label maps with their distance maps (in mm)
-            fix, mov = [_stack_distance(*img, opt.files, label=opt.label,
-                                        edt=opt.edt)
-                        for img, opt in ((fix, loss.fix), (mov, loss.mov))]
-        fix = make_image(*fix, **include(loss.fix, imagekeys))
-        mov = make_image(*mov, **include(loss.mov, imagekeys))
+        edt = loss.name == 'edt'
+        fix = build_image(loss.fix, loadkeys, imagekeys, dim, device, edt)
+        mov = build_image(loss.mov, loadkeys, imagekeys, dim, device, edt)
         image_dict[loss.fix.name or loss.fix.files[0]] = fix
         image_dict[loss.mov.name or loss.mov.files[0]] = mov
 
@@ -564,6 +588,28 @@ def build_losses(options, pyramids, device):
         loss_list = new_list
 
     return loss_list, image_dict
+
+
+def build_image(file, loadkeys, imagekeys, dim, device, edt=False):
+    """Load, preprocess and build the pyramid of one input volume"""
+    if getattr(file, 'native', False):
+        if edt:
+            raise ValueError(f'{file.files[0]}: `@loss edt` does not support '
+                             f'native multiscale levels; pass --level')
+        # multiscale input: use its native levels (only those needed)
+        opt = include(file, loadkeys + imagekeys)
+        opt.pop('level', None)
+        return make_multiscale_image(file.files, **opt, dim=dim,
+                                     device=device)
+    # single-resolution input, or multiscale input read at the level
+    # passed with --level: the pyramid is built by binning
+    img = preproc_image(file.files, **include(file, loadkeys),
+                        dim=dim, device=device)
+    if edt:
+        # stack the label maps with their distance maps (in mm)
+        img = _stack_distance(*img, file.files, label=file.label,
+                              edt=file.edt)
+    return make_image(*img, **include(file, imagekeys))
 
 
 def include(dict_like, keys):

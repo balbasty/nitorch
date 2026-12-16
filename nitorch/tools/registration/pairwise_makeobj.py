@@ -1,4 +1,4 @@
-__all__ = ['make_image', 'make_loss',
+__all__ = ['make_image', 'make_multiscale_image', 'make_loss',
            'make_affine', 'make_affine_2d', 'make_affine_optim',
            'make_nonlin', 'make_nonlin_2d', 'make_nonlin_optim']
 
@@ -7,7 +7,9 @@ from nitorch import spatial, io
 from nitorch.core.py import make_list
 from nitorch.core import utils
 from . import losses, objects, optim as opt
-from .pairwise_preproc import soft_quantize_image, discretize_image, preproc_image, auto_bins
+from .pairwise_preproc import (
+    soft_quantize_image, discretize_image, preproc_image, auto_bins,
+    native_levels)
 
 
 def make_image(dat, mask=None, affine=None,
@@ -52,6 +54,12 @@ def make_image(dat, mask=None, affine=None,
     """
     pyramid = make_list(pyramid)
 
+    if isinstance(dat, objects.ImagePyramid):
+        # pyramid already built (e.g., from native levels): only compute
+        # features / discretize
+        return _postproc_pyramid(dat, discretize=discretize, soft=soft,
+                                 mind=mind)
+
     if isinstance(dat, (str, io.MappedArray)):
         dat, mask0, aff0 = preproc_image(dat, **kwargs, bound=bound)
         if mask is None:
@@ -75,6 +83,15 @@ def make_image(dat, mask=None, affine=None,
         extrapolate=extrapolate,
         method=pyramid_method
     )
+    return _postproc_pyramid(image, discretize=discretize, soft=soft,
+                             mind=mind)
+
+
+def _postproc_pyramid(image, discretize=False, soft=False, mind=None):
+    """Compute MIND features and/or discretize each level of a pyramid"""
+    dim = image[0].dim
+    is_label = not image[0].dat.dtype.is_floating_point
+    nb_channels = len(image[0].dat)
 
     mind = [] if mind is False else [1, 2] if mind is True else mind
     mind = make_list(mind or [])
@@ -112,7 +129,7 @@ def make_image(dat, mask=None, affine=None,
             return auto_bins(int(valid.sum()), auto[1], auto[0])
 
         if soft:
-            if len(dat) > 1:
+            if nb_channels > 1:
                 raise ValueError('Cannot soft-quantize a multi-channel image')
             for level in image:
                 level.preview = level.dat
@@ -122,6 +139,98 @@ def make_image(dat, mask=None, affine=None,
                 level.preview = level.dat
                 level.dat = discretize_image(level.dat, nbins_at(level))
     return image
+
+
+def _per_level(value, scale):
+    """Convert a pad/fwhm option, given in voxels of the finest level or in
+    mm, into voxels of a level whose voxels are `scale` times larger"""
+    value = make_list(value)
+    if not any(v for v in value if not isinstance(v, str)):
+        return value
+    *value, unit = value if isinstance(value[-1], str) else (*value, 'vox')
+    if unit in ('%', 'pct'):
+        return [*value, unit]
+    if unit == 'mm':
+        return [*value, unit]  # converted by preproc_image, per level
+    value = make_list(value, len(scale))
+    return [v / s for v, s in zip(value, scale)]
+
+
+def make_multiscale_image(files, pyramid=0, pyramid_method='gaussian',
+                          mask=None, world=None, affine=None, pad=None,
+                          fwhm=None, bound='zero', extrapolate=False,
+                          discretize=False, soft=False, mind=None,
+                          dim=None, device=None, **kwargs):
+    """Create an image pyramid from the native levels of a multiscale file.
+
+    Only the native levels that are needed are read from disk: the
+    requested native levels, and, if levels coarser than the coarsest
+    native one are requested, the coarsest native level (from which they
+    are computed by binning). In particular, the finest level is only
+    read if it is requested.
+
+    Each native level keeps its own voxel-to-world matrix, so that
+    pyramids with non-standard downsampling factors or offsets are
+    handled correctly. Pad and smoothing options (in voxels of the finest
+    level) are converted to the voxels of each level; intensity rescaling
+    and label values are computed once (on the finest level read) and
+    shared by all levels.
+
+    Parameters
+    ----------
+    files : [sequence of] str
+        Input file(s), with native levels.
+    pyramid : [sequence of] int
+        Pyramid levels to build. Level `i < N` is native level `i`, level
+        `N + j` (with N native levels) is the coarsest native level
+        downsampled `j + 1` times.
+    pyramid_method : {'gauss', 'average', 'median', 'stride'}
+        Method used to compute levels beyond the native ones
+    mask, world, affine, pad, fwhm, bound, ...
+        Same as `preproc_image`/`make_image`, with `world` describing the
+        finest level.
+
+    Returns
+    -------
+    image : ImagePyramid
+
+    """
+    pyramid = make_list(pyramid)
+    native = native_levels(files, dim)
+    nb_native = len(native)
+    vx0 = native[0][0]
+    needed = sorted(set(
+        [l for l in pyramid if l < nb_native] +
+        ([nb_native - 1] if any(l >= nb_native for l in pyramid) else [])
+    ))
+
+    stats = {}
+    loaded = {}
+    for level in needed:
+        scale = [v / v0 for v, v0 in zip(native[level][0], vx0)]
+        dat, mask_level, aff = preproc_image(
+            files, mask=mask, world=world, affine=affine,
+            pad=_per_level(pad, scale) if pad else pad,
+            fwhm=_per_level(fwhm, scale) if fwhm else fwhm,
+            bound=bound, dim=dim, device=device, level=level,
+            stats=stats, **kwargs)
+        loaded[level] = objects.Image(dat, aff, mask=mask_level, bound=bound,
+                                      extrapolate=extrapolate)
+
+    computed = sorted(set(l - nb_native + 1 for l in pyramid
+                          if l >= nb_native))
+    if computed:
+        coarsest = loaded[nb_native - 1]
+        sub = objects.ImagePyramid(
+            coarsest.dat, levels=computed, affine=coarsest.affine,
+            mask=coarsest.mask, bound=bound, extrapolate=extrapolate,
+            method=pyramid_method)
+        for j, img in zip(computed, sub):
+            loaded[nb_native - 1 + j] = img
+
+    image = objects.ImagePyramid([loaded[l] for l in pyramid])
+    return _postproc_pyramid(image, discretize=discretize, soft=soft,
+                             mind=mind)
 
 
 def make_affine(basis='rigid', position='symmetric', penalty=None, init=None,

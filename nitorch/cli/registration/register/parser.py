@@ -179,6 +179,12 @@ usage:
         --no-missing                No value should be considered missing
         --mind  [FWHM=1 [RADIUS=2]] Compute MIND features
     -c, --channels *C               Channels to load. Can be a range start:stop:step [:]
+        --level L                   Multiscale inputs (e.g. OME-Zarr) only. By default,
+                                    the native (on-disk) pyramid levels are used, each
+                                    with its own orientation matrix, and outputs are
+                                    written at the finest level used. With --level, the
+                                    native level L is read and the pyramid is built
+                                    from it by binning; outputs are written at level L.
 
 @affine options:
     NAME can take values:
@@ -617,6 +623,10 @@ file.add_option('missing', '--no-missing', nargs=0,
 file.add_option('mind', '--mind', nargs='*2', default=[], convert=float,
                 action=cli.Actions.store_value([1, 2]))
 file.add_option('channels', ('-c', '--channels'), nargs='1*', convert=parse_range, default=[slice(None)])
+file.add_option('level', '--level', nargs=1, convert=int, default=None,
+                help='Multiscale inputs: read this native level and build '
+                     'the pyramid from it by binning, instead of using '
+                     'the native (on-disk) pyramid')
 fix = cli.Group('fix', '@@fix', n=1)
 fix.copy_from(file)
 mov = cli.Group('mov', '@@mov', n=1)
