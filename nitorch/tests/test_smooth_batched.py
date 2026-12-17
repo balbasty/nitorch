@@ -1,4 +1,5 @@
-"""Smoothing, convolution and padding of batches of volumes (CPU).
+"""Smoothing, convolution and padding (batches of volumes on CPU,
+channel layout of `spatial.conv`, cropping, DST bounds).
 
 `spatial.smooth` on a batch of volumes used to be several times slower per
 volume than on each volume separately: torch's batched convolution with a
@@ -56,8 +57,33 @@ def test_conv_single_channel_batch(threads):
     x = torch.randn(3, 2, 10, 10, 10, dtype=torch.double)
     k = torch.randn(2, 2, 3, 3, 3, dtype=torch.double)
     out = spatial.conv(3, x, k, padding='same')
-    ref = F.conv3d(x, k, padding=1)       # (the kernel is passed as is)
+    ref = F.conv3d(x, k.transpose(0, 1), padding=1)
     assert torch.allclose(out, ref, atol=1e-12)
+
+
+def test_conv_channel_layout():
+    # kernel layout: (channel_in [// groups], channel_out, *kernel_size)
+    x = torch.randn(3, 2, 10, 11, dtype=torch.double)
+    k = torch.randn(2, 5, 3, 3, dtype=torch.double)        # 2 in -> 5 out
+    b = torch.randn(5, dtype=torch.double)
+    out = spatial.conv(2, x, k, bias=b, padding='same')
+    assert out.shape == (3, 5, 10, 11)
+    ref = F.conv2d(x, k.transpose(0, 1), b, padding=1)
+    assert torch.allclose(out, ref, atol=1e-12)
+    # output channel `o` only depends on the kernels k[:, o]
+    ref0 = sum(spatial.conv(2, x[:, i], k[i, 0], padding='same')
+               for i in range(2)) + b[0]
+    assert torch.allclose(out[:, 0], ref0, atol=1e-12)
+    # groups: 4 input channels, 2 groups -> kernel (2, 6), 3 outputs/group
+    x = torch.randn(2, 4, 9, 9, dtype=torch.double)
+    k = torch.randn(2, 6, 3, 3, dtype=torch.double)
+    out = spatial.conv(2, x, k, padding='same', groups=2)
+    ref = F.conv2d(x, k.transpose(0, 1), padding=1, groups=2)
+    assert out.shape == (2, 6, 9, 9) and torch.allclose(out, ref, atol=1e-12)
+    with pytest.raises(ValueError):
+        spatial.conv(2, x, torch.randn(2, 5, 3, 3), groups=2)   # 5 % 2
+    with pytest.raises(ValueError):
+        spatial.conv(2, x, torch.randn(3, 6, 3, 3), groups=2)   # 3*2 != 4
 
 
 NUMPY_MODES = {'dct2': 'symmetric', 'dct1': 'reflect', 'replicate': 'edge',
@@ -73,11 +99,13 @@ def test_pad_matches_numpy(bound):
         out = utils.pad(x, pads, bound)
         ref = np.pad(x.numpy(), list(zip(pre, post)), mode=NUMPY_MODES[bound])
         assert torch.equal(out, torch.as_tensor(ref)), (bound, pre, post)
-    # cropping (negative padding; not supported by the zero bound)
-    if bound == 'zero':
-        return
+    # cropping (negative padding), possibly with padding elsewhere
     out = utils.pad(x, [0, 0, -1, -2, 1, 0], bound)
     ref = np.pad(x.numpy()[:, :, 1:-2], [(0, 0)] * 3 + [(1, 0)],
+                 mode=NUMPY_MODES[bound])
+    assert torch.equal(out, torch.as_tensor(ref))
+    out = utils.pad(x, [-1, 2, 3], bound, side='both')
+    ref = np.pad(x.numpy()[:, 1:-1], [(0, 0), (0, 0), (2, 2), (3, 3)],
                  mode=NUMPY_MODES[bound])
     assert torch.equal(out, torch.as_tensor(ref))
     # no padding: a copy

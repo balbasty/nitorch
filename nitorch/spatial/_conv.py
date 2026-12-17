@@ -184,8 +184,9 @@ def conv(dim, tensor, kernel, bias=None, stride=1, padding=0, bound='zero',
         Number of spatial dimensions
     tensor : (*batch, [channel_in,] *spatial_in) tensor
         Input tensor
-    kernel : ([channel_in, channel_out,] *kernel_size) tensor
-        Convolution kernel
+    kernel : ([channel_in // groups, channel_out,] *kernel_size) tensor
+        Convolution kernel. (Note that torch's layout is the other way
+        around: (channel_out, channel_in // groups, *kernel_size).)
     bias : ([channel_out,]) tensor, optional
         Bias tensor
     stride : int or sequence[int], default=1
@@ -199,6 +200,8 @@ def conv(dim, tensor, kernel, bias=None, stride=1, padding=0, bound='zero',
     dilation : int or sequence[int], default=1
         Dilation of the kernel.
     groups : int, default=1
+        Number of groups of input and output channels (each group of
+        output channels only sees its group of input channels).
 
     Returns
     -------
@@ -214,10 +217,18 @@ def conv(dim, tensor, kernel, bias=None, stride=1, padding=0, bound='zero',
                          '(channel_in, channel_out, *kernel_size) but '
                          'got {}'.format(kernel.shape))
     has_channels = kernel.dim() == dim + 2
-    channels_in = kernel.shape[0] if has_channels else 1
+    channels_in = kernel.shape[0] * groups if has_channels else 1
     channels_out = kernel.shape[1] if has_channels else 1
     kernel_size = kernel.shape[(2*has_channels):]
-    kernel = kernel.reshape([channels_in, channels_out, *kernel_size])
+    if has_channels and channels_out % groups:
+        raise ValueError('Number of output channels ({}) not divisible by '
+                         'the number of groups ({})'.format(channels_out,
+                                                           groups))
+    if not has_channels and groups != 1:
+        raise ValueError('groups > 1 requires a kernel with channels')
+    # nitorch's layout (in, out) -> torch's layout (out, in)
+    kernel = kernel.reshape([channels_in // groups, channels_out,
+                             *kernel_size]).transpose(0, 1)
     batch = tensor.shape[:-(dim+has_channels)]
     spatial_in = tensor.shape[(-dim):]
     if has_channels and tensor.shape[-(dim+has_channels)] != channels_in:
@@ -225,7 +236,7 @@ def conv(dim, tensor, kernel, bias=None, stride=1, padding=0, bound='zero',
                          'Got {} (kernel) and {} (tensor).' .format(
                          channels_in, tensor.shape[-(dim+has_channels)]))
     tensor = tensor.reshape([-1, channels_in, *spatial_in])
-    if bias:
+    if bias is not None:
         bias = bias.flatten()
         if bias.numel() == 1:
             bias = bias.expand(channels_out)
