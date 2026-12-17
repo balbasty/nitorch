@@ -1129,30 +1129,57 @@ def _pad_constant(inp, padpre, padpost, value):
 
 
 def _pad_bound(inp, padpre, padpost, bound):
-    begin = list(map(lambda x: -x, padpre))
-    end = tuple(d+p for d, p in zip(inp.shape, padpost))
-
-    grid = [torch.arange(b, e, device=inp.device) for (b, e) in zip(begin, end)]
-    mult = [None] * inp.dim()
-    for d, n in enumerate(inp.shape):
-        grid[d], mult[d] = bound[d](grid[d], n)
-    grid = list(meshgrid_ij(*grid))
-    if any(map(torch.is_tensor, mult)):
-        # a per-dimension bound that always returns a scalar sign (e.g.
-        # dct2/replicate) mixed with one that returns a real per-index
-        # tensor (e.g. zero) would otherwise leave a bare int in `mult`,
-        # which meshgrid rejects -- wrap any remaining scalars as a
-        # 1-element tensor (broadcasts fine against the others)
-        mult = [m if torch.is_tensor(m) else torch.as_tensor([m], device=inp.device)
-                for m in mult]
-        mult = meshgrid_ij(*mult)
-    mult = py.prod(mult)
-    grid = jit.sub2ind_list(grid, inp.shape)
-
-    out = inp.flatten()[grid]
-    if torch.is_tensor(mult) or mult != 1:
-        out *= mult
+    # The padding is separable: pad one dimension at a time, with a 1D
+    # index (and sign) per dimension. (Building the full N-D index grid
+    # of the output and gathering through it is several times slower,
+    # and dominated the cost of `spatial.smooth`.)
+    out = inp
+    for d, (pre, post) in enumerate(zip(padpre, padpost)):
+        if not pre and not post:
+            continue   # in-range indices are kept, with a sign of 1
+        n = inp.shape[d]
+        index = torch.arange(-pre, n + post, device=inp.device)
+        index, mult = bound[d](index, n)
+        if torch.is_tensor(mult):
+            mult = mult.to(index.device)
+        if pre >= 0 and post >= 0 and _is_identity(index, mult, pre, n):
+            # only gather the padded slices (gathering along the last,
+            # contiguous, dimension is slow), and keep the interior
+            pieces = []
+            for sl in (slice(0, pre), slice(pre + n, pre + n + post)):
+                if sl.stop > sl.start:
+                    piece = out.index_select(d, index[sl])
+                    m = mult[sl] if torch.is_tensor(mult) else mult
+                    pieces.append(_mul_along(piece, m, d))
+                else:
+                    pieces.append(None)
+            pieces.insert(1, out)
+            out = torch.cat([q for q in pieces if q is not None], d)
+        else:
+            out = _mul_along(out.index_select(d, index), mult, d)
+    if out is inp:
+        out = inp.clone()
     return out
+
+
+def _is_identity(index, mult, pre, n):
+    """Whether in-range indices are mapped to themselves, with sign 1"""
+    inner = index[pre:pre + n]
+    if not torch.equal(inner, torch.arange(n, device=index.device)):
+        return False
+    return (not torch.is_tensor(mult) and mult == 1) or \
+        (torch.is_tensor(mult) and bool((mult[pre:pre + n] == 1).all()))
+
+
+def _mul_along(x, mult, d):
+    """Multiply `x` in-place by a scalar or a 1D tensor along dim `d`"""
+    if torch.is_tensor(mult):
+        shape = [1] * x.dim()
+        shape[d] = -1
+        x *= mult.reshape(shape)
+    elif mult != 1:
+        x *= mult
+    return x
 
 
 def roll(inp, shifts=1, dims=None, bound='dft'):
