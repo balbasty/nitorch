@@ -168,6 +168,12 @@ def pad_same(dim, tensor, kernel_size, dilation=1, bound='zero', value=0):
     return utils.pad(tensor, padding, mode=bound, value=value)
 
 
+#: Size (in voxels, per volume) above which a single-channel convolution
+#: of a batch of volumes is done one volume at a time on a single CPU
+#: thread (see `conv`)
+_LOOP_MIN_VOXELS = 32 ** 3
+
+
 def conv(dim, tensor, kernel, bias=None, stride=1, padding=0, bound='zero',
          dilation=1, groups=1):
     """Perform a convolution
@@ -178,8 +184,9 @@ def conv(dim, tensor, kernel, bias=None, stride=1, padding=0, bound='zero',
         Number of spatial dimensions
     tensor : (*batch, [channel_in,] *spatial_in) tensor
         Input tensor
-    kernel : ([channel_in, channel_out,] *kernel_size) tensor
-        Convolution kernel
+    kernel : ([channel_in // groups, channel_out,] *kernel_size) tensor
+        Convolution kernel. (Note that torch's layout is the other way
+        around: (channel_out, channel_in // groups, *kernel_size).)
     bias : ([channel_out,]) tensor, optional
         Bias tensor
     stride : int or sequence[int], default=1
@@ -193,6 +200,8 @@ def conv(dim, tensor, kernel, bias=None, stride=1, padding=0, bound='zero',
     dilation : int or sequence[int], default=1
         Dilation of the kernel.
     groups : int, default=1
+        Number of groups of input and output channels (each group of
+        output channels only sees its group of input channels).
 
     Returns
     -------
@@ -208,10 +217,18 @@ def conv(dim, tensor, kernel, bias=None, stride=1, padding=0, bound='zero',
                          '(channel_in, channel_out, *kernel_size) but '
                          'got {}'.format(kernel.shape))
     has_channels = kernel.dim() == dim + 2
-    channels_in = kernel.shape[0] if has_channels else 1
+    channels_in = kernel.shape[0] * groups if has_channels else 1
     channels_out = kernel.shape[1] if has_channels else 1
     kernel_size = kernel.shape[(2*has_channels):]
-    kernel = kernel.reshape([channels_in, channels_out, *kernel_size])
+    if has_channels and channels_out % groups:
+        raise ValueError('Number of output channels ({}) not divisible by '
+                         'the number of groups ({})'.format(channels_out,
+                                                           groups))
+    if not has_channels and groups != 1:
+        raise ValueError('groups > 1 requires a kernel with channels')
+    # nitorch's layout (in, out) -> torch's layout (out, in)
+    kernel = kernel.reshape([channels_in // groups, channels_out,
+                             *kernel_size]).transpose(0, 1)
     batch = tensor.shape[:-(dim+has_channels)]
     spatial_in = tensor.shape[(-dim):]
     if has_channels and tensor.shape[-(dim+has_channels)] != channels_in:
@@ -219,7 +236,7 @@ def conv(dim, tensor, kernel, bias=None, stride=1, padding=0, bound='zero',
                          'Got {} (kernel) and {} (tensor).' .format(
                          channels_in, tensor.shape[-(dim+has_channels)]))
     tensor = tensor.reshape([-1, channels_in, *spatial_in])
-    if bias:
+    if bias is not None:
         bias = bias.flatten()
         if bias.numel() == 1:
             bias = bias.expand(channels_out)
@@ -250,8 +267,32 @@ def conv(dim, tensor, kernel, bias=None, stride=1, padding=0, bound='zero',
     if not conv_fn:
         raise NotImplementedError('Convolution is only implemented in '
                                   'dimension 1, 2 or 3.')
-    tensor = conv_fn(tensor, kernel, bias, stride=stride, padding=padding,
-                     dilation=dilation, groups=groups)
+    nbatch = tensor.shape[0]
+    single = (nbatch > 1 and channels_in == channels_out == groups == 1
+              and tensor.device.type == 'cpu')
+    if single and (torch.get_num_threads() == 1 and
+                   tensor.shape[2:].numel() >= _LOOP_MIN_VOXELS):
+        # Single-channel kernel applied to a batch of large volumes on a
+        # single CPU thread: one volume at a time is fastest.
+        tensor = torch.cat([
+            conv_fn(tensor[n:n+1], kernel, bias, stride=stride,
+                    padding=padding, dilation=dilation)
+            for n in range(nbatch)])
+    elif single:
+        # Single-channel kernel applied to a batch of volumes: on CPU,
+        # torch's batched convolution is several times slower per volume
+        # (up to ~10x) than a depthwise convolution with the batch folded
+        # into channels (same result).
+        tensor = tensor.reshape([1, nbatch, *tensor.shape[2:]])
+        kernel = kernel.expand([nbatch, 1, *kernel_size])
+        if bias is not None:
+            bias = bias.expand(nbatch)
+        tensor = conv_fn(tensor, kernel, bias, stride=stride,
+                         padding=padding, dilation=dilation, groups=nbatch)
+        tensor = tensor.reshape([nbatch, 1, *tensor.shape[2:]])
+    else:
+        tensor = conv_fn(tensor, kernel, bias, stride=stride,
+                         padding=padding, dilation=dilation, groups=groups)
     spatial_out = tensor.shape[(-dim):]
     channels_out = [channels_out] if has_channels else []
     tensor = tensor.reshape([*batch, *channels_out, *spatial_out])
@@ -542,6 +583,17 @@ def smooth(tensor, type='gauss', fwhm=1, basis=1, bound='dct2', dim=None,
     batch = tensor.shape[:-dim]
     shape = tensor.shape[-dim:]
     tensor = tensor.reshape([-1, 1, *shape])
+    if (len(tensor) > 1 and tensor.device.type == 'cpu' and
+            torch.get_num_threads() == 1 and
+            shape.numel() >= _LOOP_MIN_VOXELS):
+        # Large volumes on a single CPU thread: one volume at a time is
+        # fastest (padding and convolving the whole batch is slower per
+        # volume, because of memory locality).
+        out = [smooth(volume[0], type=type, fwhm=fwhm, basis=basis,
+                      bound=bound, dim=dim, stride=stride, padding=padding,
+                      fn=fn, kernel=kernel) for volume in tensor]
+        out = torch.stack(out)
+        return out.reshape([*batch, *out.shape[-dim:]])
     backend = dict(dtype=tensor.dtype, device=tensor.device)
     if kernel is None:
         fwhm = utils.make_vector(fwhm, dim)
