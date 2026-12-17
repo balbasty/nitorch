@@ -182,7 +182,7 @@ def test_register_cli_multiscale(tmp_path, store, moving, read_levels,
     odir, shift = _register(
         tmp_path, '@loss', 'mse', '@@fix', path, *fix_opt,
         '@@mov', moving, '@affine', 'translation', '@@optim', 'gn',
-        '-n', '50', '@pyramid', '--levels', pyr)
+        '-n', '50', '@pyramid', pyr)
     assert read_levels == read
     fix_out = nib.load(os.path.join(odir, 'fix.moved.nii.gz'))
     assert fix_out.shape == out_shape
@@ -195,7 +195,7 @@ def test_register_cli_multiscale_full_resolution(tmp_path, store, moving):
     _, shift = _register(
         tmp_path, '@loss', 'mse', '@@fix', path, '@@mov', moving,
         '@affine', 'translation', '@@optim', 'gn', '-n', '50',
-        '@pyramid', '--levels', '0:3')
+        '@pyramid', '0:3')
     assert np.allclose(np.abs(shift.numpy()), [2, 1, 1.5], atol=0.05)
 
 

@@ -77,7 +77,7 @@ def _cli(args):
              '-n', str(options.max_iter),
              '-t', str(options.tolerance),
              '-s', str(options.search)]
-    args += ['@pyramid', '--levels']
+    args += ['@pyramid']
     # `--no-pyramid` stores False: process a single (full resolution) level
     levels = options.pyramid or [0]
     for level in levels:
