@@ -30,7 +30,7 @@ usage:
     -b, --bounding-box [THRESH]  Crop at the bounding box of `input > THRESH`.
     -o, --output *FILES          Output filenames (default: {dir}/{base}.crop{ext})
     -t, --transform              Input or output transformation filename (default: none)
-                                    Input if none of s/c/l/k options are used.
+                                    Input if none of -s/-k/-b is used.
                                     Output otherwise.
     
 notes:
@@ -57,10 +57,13 @@ examples:
 def parse(args):
     struct = Crop()
 
+    # `--` ends option parsing: what follows are input files
+    args, files_after_dd = cli.split_double_dash(args)
     struct.files = []
     while cli.next_isvalue(args):
         val, *args = args
         struct.files.append(val)
+    struct.files += files_after_dd
 
     while args:
         if cli.next_isvalue(args):
@@ -74,7 +77,8 @@ def parse(args):
                 if val.lower() in ('vox', 'ras'):
                     struct.size_space = val
                 else:
-                    struct.size.append(float(val))
+                    struct.size.append(cli.convert_value(
+                        val, '-s/--size', float, '<float> or vox|ras'))
         elif tag in ('-c', '--center'):
             struct.center = []
             while cli.next_isvalue(args):
@@ -82,14 +86,16 @@ def parse(args):
                 if val.lower() in ('vox', 'ras'):
                     struct.center_space = val
                 else:
-                    struct.center.append(float(val))
+                    struct.center.append(cli.convert_value(
+                        val, '-c/--center', float, '<float> or vox|ras'))
         elif tag in ('-b', '--bounding-box'):
             struct.bbox = True
             if cli.next_isvalue(args):
-                struct.bbox = float(args.pop(0))
+                struct.bbox, = cli.pop_values(args, '-b/--bounding-box', 1,
+                                              float)
         elif tag in ('-k', '--like'):
-            cli.check_next_isvalue(args, tag)
-            struct.like = args.pop(0)
+            struct.like, = cli.pop_values(args, '-k/--like', 1,
+                                          names='<file>')
         elif tag in ('-o', '--output'):
             struct.output = []
             while cli.next_isvalue(args):
@@ -108,6 +114,15 @@ def parse(args):
             return None
         else:
             raise ParseError(f'Unknown tag {tag}')
+
+    used = [name for name, ok in (('-s/--size', bool(struct.size)),
+                                  ('-k/--like', bool(struct.like)),
+                                  ('-b/--bounding-box',
+                                   struct.bbox is not False))
+            if ok]
+    if len(used) > 1:
+        raise ParseError(f'Only one of -s, -k and -b can be used '
+                         f'(got {" and ".join(used)}).')
 
     return struct
 

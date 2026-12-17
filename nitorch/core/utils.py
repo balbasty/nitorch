@@ -875,7 +875,8 @@ def expanded_shape(*shapes, side='left'):
             shape1 = [*ones, *shape1]
         else:
             shape1 = [*shape1, *ones]
-        shape = [max(s0, s1) if s0 == 1 or s1 == 1 or s0 == s1
+        # (not `max(s0, s1)`, which is wrong when broadcasting 0 and 1)
+        shape = [(s1 if s0 == 1 else s0) if s0 == 1 or s1 == 1 or s0 == s1
                  else error(s0, s1) for s0, s1 in zip(shape, shape1)]
 
     return tuple(shape)
@@ -1119,6 +1120,13 @@ def pad(inp, padsize, mode='constant', value=0, side=None):
 
 
 def _pad_constant(inp, padpre, padpost, value):
+    # negative padding = cropping: crop first, then pad
+    if any(p < 0 for p in padpre) or any(p < 0 for p in padpost):
+        cropper = [slice(max(-pre, 0), s - max(-post, 0))
+                   for s, pre, post in zip(inp.shape, padpre, padpost)]
+        inp = inp[tuple(cropper)]
+        padpre = [max(p, 0) for p in padpre]
+        padpost = [max(p, 0) for p in padpost]
     new_shape = [s + pre + post
                  for s, pre, post in zip(inp.shape, padpre, padpost)]
     out = inp.new_full(new_shape, value)
@@ -1128,30 +1136,57 @@ def _pad_constant(inp, padpre, padpost, value):
 
 
 def _pad_bound(inp, padpre, padpost, bound):
-    begin = list(map(lambda x: -x, padpre))
-    end = tuple(d+p for d, p in zip(inp.shape, padpost))
-
-    grid = [torch.arange(b, e, device=inp.device) for (b, e) in zip(begin, end)]
-    mult = [None] * inp.dim()
-    for d, n in enumerate(inp.shape):
-        grid[d], mult[d] = bound[d](grid[d], n)
-    grid = list(meshgrid_ij(*grid))
-    if any(map(torch.is_tensor, mult)):
-        # a per-dimension bound that always returns a scalar sign (e.g.
-        # dct2/replicate) mixed with one that returns a real per-index
-        # tensor (e.g. zero) would otherwise leave a bare int in `mult`,
-        # which meshgrid rejects -- wrap any remaining scalars as a
-        # 1-element tensor (broadcasts fine against the others)
-        mult = [m if torch.is_tensor(m) else torch.as_tensor([m], device=inp.device)
-                for m in mult]
-        mult = meshgrid_ij(*mult)
-    mult = py.prod(mult)
-    grid = jit.sub2ind_list(grid, inp.shape)
-
-    out = inp.flatten()[grid]
-    if torch.is_tensor(mult) or mult != 1:
-        out *= mult
+    # The padding is separable: pad one dimension at a time, with a 1D
+    # index (and sign) per dimension. (Building the full N-D index grid
+    # of the output and gathering through it is several times slower,
+    # and dominated the cost of `spatial.smooth`.)
+    out = inp
+    for d, (pre, post) in enumerate(zip(padpre, padpost)):
+        if not pre and not post:
+            continue   # in-range indices are kept, with a sign of 1
+        n = inp.shape[d]
+        index = torch.arange(-pre, n + post, device=inp.device)
+        index, mult = bound[d](index, n)
+        if torch.is_tensor(mult):
+            mult = mult.to(index.device)
+        if pre >= 0 and post >= 0 and _is_identity(index, mult, pre, n):
+            # only gather the padded slices (gathering along the last,
+            # contiguous, dimension is slow), and keep the interior
+            pieces = []
+            for sl in (slice(0, pre), slice(pre + n, pre + n + post)):
+                if sl.stop > sl.start:
+                    piece = out.index_select(d, index[sl])
+                    m = mult[sl] if torch.is_tensor(mult) else mult
+                    pieces.append(_mul_along(piece, m, d))
+                else:
+                    pieces.append(None)
+            pieces.insert(1, out)
+            out = torch.cat([q for q in pieces if q is not None], d)
+        else:
+            out = _mul_along(out.index_select(d, index), mult, d)
+    if out is inp:
+        out = inp.clone()
     return out
+
+
+def _is_identity(index, mult, pre, n):
+    """Whether in-range indices are mapped to themselves, with sign 1"""
+    inner = index[pre:pre + n]
+    if not torch.equal(inner, torch.arange(n, device=index.device)):
+        return False
+    return (not torch.is_tensor(mult) and mult == 1) or \
+        (torch.is_tensor(mult) and bool((mult[pre:pre + n] == 1).all()))
+
+
+def _mul_along(x, mult, d):
+    """Multiply `x` in-place by a scalar or a 1D tensor along dim `d`"""
+    if torch.is_tensor(mult):
+        shape = [1] * x.dim()
+        shape[d] = -1
+        x *= mult.reshape(shape)
+    elif mult != 1:
+        x *= mult
+    return x
 
 
 def roll(inp, shifts=1, dims=None, bound='dft'):
@@ -1903,6 +1938,10 @@ def quantile(input, q, dim=None, keepdim=False, bins=None, mask=None, *, out=Non
     bins : int, optional
         Number of histogram bins to use for fast quantile computation.
         By default: exact (but slow) computation using sorting.
+    mask : tensor, optional
+        Only values where `mask > 0` are used. With `bins`, the mask is
+        used as histogram weights; in the exact (sorting) mode it is
+        treated as binary.
     out : tensor, optional
         Output placeholder.
 
@@ -1953,16 +1992,42 @@ def quantile(input, q, dim=None, keepdim=False, bins=None, mask=None, *, out=Non
         q = q.mul_(input.shape[-1]-1)
         q = GridPull.apply(input[None], q[None, :, None], 1, 'replicate', 0)[0]
     elif not bins:
-        input, index = input.sort(-1)
-        mask = mask.gather(-1, index)
-        mask = mask.cumsum(-1) / mask.sum(-1, keepdim=True)
-        mask[:, -1] = 1
-        q = _hist_to_quantile(mask, q)
-        q = GridPull.apply(input[:, None], q[:, :, None], 1, 'replicate', 0)[:, 0]
+        # Exact quantiles over in-mask values only (mask > 0), with the
+        # same linear interpolation as the unmasked path / torch.quantile.
+        # Masked-out values are sorted to the end (+inf) and never sampled.
+        # (This used a weighted CDF that let masked-out values leak into
+        # q=0 / q=1 and returned NaN when the smallest values were masked.)
+        valid = mask > 0
+        if not input.dtype.is_floating_point:
+            input = input.to(q.dtype)
+        input = input.masked_fill(~valid, float('inf'))
+        input, _ = input.sort(-1)
+        count = valid.sum(-1, keepdim=True).to(q.dtype)  # (B, 1)
+        pos = q[None, :] * (count - 1).clamp_min(0)       # (B, Q)
+        lo = pos.floor().long()
+        # torch.min(a, b) == torch.minimum(a, b), which needs torch >= 1.7
+        hi = torch.min(lo + 1, (count - 1).clamp_min(0).long())
+        w = pos - lo.to(pos.dtype)
+        vlo = input.gather(-1, lo)
+        vhi = input.gather(-1, hi)
+        q = vlo + w.to(vlo.dtype) * (vhi - vlo)
+        q = torch.where(w == 0, vlo, q)  # avoid inf*0 when hi is masked
+        q = q.masked_fill(count == 0, float('nan'))
     else:
         # compute cumulative histogram
-        min = input.min(-1).values
-        max = input.max(-1).values
+        if mask is None:
+            min = input.min(-1).values
+            max = input.max(-1).values
+        else:
+            # bin range over in-mask values only, so that masked-out
+            # outliers do not coarsen the bins (they get zero weight and
+            # fall outside [min, max] -> discarded by histc)
+            valid = mask > 0
+            if not input.dtype.is_floating_point:
+                input = input.to(q.dtype)
+            min = input.masked_fill(~valid, float('inf')).min(-1).values
+            max = input.masked_fill(~valid, -float('inf')).max(-1).values
+            mask = mask * valid  # drop negative weights, if any
         bin_width = (max-min)/bins
         hist = histc(input, bins, dim=-1, min=min, max=max, weights=mask)
         del max, input

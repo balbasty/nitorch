@@ -6,7 +6,7 @@ import sys
 
 
 def cli(args=None):
-    f"""Command-line interface for `nireorient`
+    f"""Command-line interface for `nitorch reorient`
     
     {help}
     
@@ -18,8 +18,10 @@ def cli(args=None):
     except ParseError as e:
         print(help)
         print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
     except Exception as e:
         print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
 
 
 def _cli(args):
@@ -31,9 +33,11 @@ def _cli(args):
         return
 
     options.output = make_list(options.output, len(options.files))
-    for fname, ofname in zip(options.files, options.output):
-        reorient(fname, options.layout, ofname,
-                 transform=options.transform)
+    options.transform = make_list(options.transform or [None],
+                                  len(options.files))
+    for fname, ofname, tname in zip(options.files, options.output,
+                                    options.transform):
+        reorient(fname, options.layout, ofname, transform=tname)
 
 
 commands['reorient'] = cli

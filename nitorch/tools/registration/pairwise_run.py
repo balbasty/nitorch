@@ -6,6 +6,7 @@ from .pairwise_makeobj import make_affine, make_affine_optim, make_nonlin, make_
 from .optim import InterleavedOptimIterator, Optim
 from . import objects
 from nitorch.core.py import make_list
+from functools import partial
 import torch
 import math
 
@@ -25,14 +26,16 @@ def run(
     affine_optim=None,
     nonlin_optim=None,
     pyramid=True,
+    reg_modulation=1,
     interleaved=True,
     progressive=True,
     affine_then_nonlin=True,
-    max_iter=10,
-    tolerance=1e-5,
+    max_iter=None,
+    tolerance=None,
     verbose=True,
     framerate=1,
     figure=None,
+    hessian=False,
     save=None,
 ):
     """Run pairwise registration
@@ -51,20 +54,37 @@ def run(
         Instantiated nonlinear optimizer
     pyramid : bool, default=True
         Optimize pyramid levels in a coarse-to-fine manner
+    reg_modulation : float, default=1
+        Modulation of the nonlinear regularisation across pyramid levels:
+        the regularisation is multiplied by `reg_modulation` each time the
+        voxel size of the nonlinear grid doubles, i.e.,
+        `factor[n] = factor[0] * reg_modulation ** log2(vx[n] / vx[0])`,
+        where `vx[n]` is the voxel size at level `n` (0 = finest).
+        The finest level always uses the user-defined regularisation.
+        `1` (default) disables the modulation. Values > 1 (e.g., 4)
+        compensate for the sharper data term (less noise and fewer
+        unmatchable details) of coarse levels near convergence.
     interleaved : bool, default=False
         Fit the affine and nonlinear components in an interleaved manner
     progressive : bool
         Initialize the affine transform by progressively freeing DoF.
     affine_then_nonlin : bool
         Fit the affine from coarse to fine, then fit everything from coarse to fine.
-    max_iter : int, default=10
-        Maximum number of outer iterations in the interleaved case
-    tolerance : float, default=1e-5
-        Tolerance for early stopping the in the interleaved case
+    max_iter : int, default=10 if interleaved else 1
+        Maximum number of outer iterations of the joint affine+nonlin fit.
+        Interleaved: one iteration = one affine step + one nonlin step.
+        Sequential: one iteration = a full affine fit then a full
+        nonlin fit (each run until its own optimiser stops).
+    tolerance : float, default=1e-5 if interleaved else 0
+        Tolerance for early stopping of these outer iterations
     verbose : bool or int
         Verbosity level
     framerate : float
         Framerate for live plotting
+    hessian : bool, default=False
+        Evaluate the Hessian of the objective with respect to the
+        nonlinear parameters at the solution (finest level), and store it
+        in `nonlin.hess`.
 
     Returns
     -------
@@ -73,8 +93,8 @@ def run(
 
     """
     if verbose >= 3 and not figure:
-        import matplotlib.pyplot as plt
-        figure = plt.figure()
+        from .pairwise_impl import _new_figure
+        figure = _new_figure()
 
     line_size = 89 if nonlin else 74
     if not pyramid:
@@ -115,7 +135,8 @@ def run(
         'save': save
     }
 
-    runner = run_pyramid if pyramid else run_single
+    runner = (partial(run_pyramid, reg_modulation=reg_modulation)
+              if pyramid else run_single)
 
     try:
 
@@ -136,7 +157,8 @@ def run(
             affine_optim, nonlin_optim,
             sequential=not interleaved, max_iter=max_iter, tolerance=tolerance)
 
-        affine, nonlin, _ = runner(losses, affine, nonlin, optim, **plotopt)
+        affine, nonlin, _ = runner(losses, affine, nonlin, optim, **plotopt,
+                                   hessian=hessian)
 
     except UserInterruption as e:
         return e.affine, e.nonlin
@@ -241,6 +263,7 @@ def run_single(
     verbose=True,
     framerate=1,
     figure=None,
+    hessian=False,
     save=None,
 ):
     """Run pairwise registration at a single level"""
@@ -252,13 +275,10 @@ def run_single(
             nonlin_optim = optim[1]
         else:
             nonlin_optim = optim
-        if hasattr(nonlin_optim, 'voxel_size'):
-            nonlin_optim.voxel_size = nonlin.voxel_size
-        if hasattr(nonlin_optim, 'penalty'):
-            nonlin_optim.penalty = nonlin.penalty
+        _sync_nonlin_optim(nonlin_optim, nonlin)
     register = PairwiseRegister(losses, affine, nonlin, optim,
                                 verbose=verbose, framerate=framerate,
-                                figure=figure)
+                                figure=figure, hessian=hessian)
     torch.cuda.empty_cache()
 
     try:
@@ -281,9 +301,20 @@ def run_pyramid(
     verbose=True,
     framerate=1,
     figure=None,
-    save=None
+    reg_modulation=1,
+    hessian=False,
+    save=None,
 ):
-    """Run sequential pyramid registration"""
+    """Run sequential pyramid registration
+
+    The nonlinear regularisation is scaled at each level by
+    `reg_modulation ** log2(vx[n] / vx[0])`, where `vx[n]` is the voxel
+    size of the nonlinear grid at level `n` (0 = finest). Since the field is shared
+    across levels and fully re-optimised at the finest level, coarse levels
+    only provide an initialisation: making them (slightly) more regularised
+    is safe, and compensates for the data term being sharper (less noise,
+    fewer unmatchable details) at coarse levels.
+    """
     line_size = 89 if nonlin else 74
 
     if verbose:
@@ -306,6 +337,14 @@ def run_pyramid(
     losses = make_list(losses)
     nb_levels = len(losses)
 
+    # regularisation and voxel size of the finest level
+    # (the level that defines the solution)
+    scale_reg = bool(nonlin and not getattr(nonlin, 'frozen', False)
+                     and reg_modulation != 1 and nb_levels > 1)
+    if scale_reg:
+        factor0 = _get_reg_factor(nonlin)
+        vx0, shape0 = nonlin.voxel_size.tolist(), list(nonlin.shape)
+
     n_level = nb_levels - 1
     if nonlin and n_level > 0:
         shapes = [nonlin.shape]
@@ -317,21 +356,25 @@ def run_pyramid(
         else:
             nonlin = nonlin.downsample_(shape=shapes[n_level])
 
-    if nonlin and hasattr(nonlin_optim, 'penalty'):
-        nonlin_optim.penalty = nonlin.penalty
-
     while losses:
         loss_level = losses.pop(0)
         if verbose:
             print('-' * line_size)
             print(f'   PYRAMID LEVEL {n_level}')
             print('-' * line_size)
-        if nonlin and hasattr(nonlin_optim, 'voxel_size'):
-            nonlin_optim.voxel_size = nonlin.voxel_size
+        if scale_reg:
+            factor = _get_modulated_factor(
+                nonlin, factor0, vx0, shape0, reg_modulation)
+            _set_reg_factor(nonlin, factor)
+            if verbose:
+                print(f'   (regularisation factor: {factor:.3g})')
+        if nonlin:
+            _sync_nonlin_optim(nonlin_optim, nonlin)
         optim.reset_state()
         register = PairwiseRegister(loss_level, affine, nonlin, optim,
                                     verbose=verbose, framerate=framerate,
-                                    figure=figure)
+                                    figure=figure,
+                                    hessian=hessian and not losses)
         torch.cuda.empty_cache()
 
         try:
@@ -360,21 +403,75 @@ def run_pyramid(
                     elif n_level > 0:
                         nonlin.upsample_(shape=shapes[n_level])
 
+    if scale_reg:
+        _set_reg_factor(nonlin, factor0)
+
     return affine, nonlin, figure
+
+
+def _voxel_size_ratio(vx, vx0, shape0):
+    """Geometric mean of the voxel size ratio `vx / vx0`, across the
+    axes that are downsampled by the pyramid (i.e., not singleton axes,
+    such as the through-plane axis of a 2D registration)"""
+    ratios = [v / v0 for v, v0, s0 in zip(vx, vx0, shape0) if s0 > 1]
+    if not ratios:
+        return 1.
+    return math.prod(ratios) ** (1 / len(ratios))
+
+
+def _sync_nonlin_optim(nonlin_optim, nonlin):
+    """Copy the current voxel size and regularisation of `nonlin` into
+    its (Gauss-Newton) optimizer.
+
+    The objective (see `objects.py`) divides the regularisation factor
+    by the number of voxels of the transform, so the optimizer receives
+    the same normalised factor. This must be redone at each pyramid
+    level, since the shape changes."""
+    if hasattr(nonlin_optim, 'voxel_size'):
+        nonlin_optim.voxel_size = nonlin.voxel_size
+    if hasattr(nonlin_optim, 'penalty'):
+        penalty = dict(nonlin.penalty)
+        if 'factor' in penalty:
+            penalty['factor'] = penalty['factor'] / math.prod(nonlin.shape)
+        nonlin_optim.penalty = penalty
+
+
+def _get_modulated_factor(nonlin, factor0, vx0, shape0, modulation):
+    """Regularisation factor at the current pyramid level:
+    `factor0 * modulation ** log2(vx / vx0)`"""
+    ratio = _voxel_size_ratio(nonlin.voxel_size.tolist(), vx0, shape0)
+    return factor0 * modulation ** math.log2(ratio)
+
+
+def _get_reg_factor(nonlin):
+    model = getattr(nonlin, '_model', nonlin)  # unwrap Nonlin2dModel
+    return model.penalty['factor']
+
+
+def _set_reg_factor(nonlin, factor):
+    """Change the global regularisation factor of a nonlinear model"""
+    model = getattr(nonlin, '_model', nonlin)  # unwrap Nonlin2dModel
+    model.factor = factor
+    model.penalty['factor'] = factor
+    model.clear_cache()
+    if model.kernel is not None:  # shoot: the Greens kernel embeds it
+        model.set_kernel()
 
 
 def build_joint_optim(
     affine_optim,
     nonlin_optim,
-    max_iter=10,
-    tolerance=1e-5,
+    max_iter=None,
+    tolerance=None,
     crit='diff',
     sequential=True
 ):
+    if max_iter is None:
+        max_iter = 1 if sequential else 10
+    if tolerance is None:
+        tolerance = 0 if sequential else 1e-5
     if nonlin_optim:
         if affine_optim:
-            if sequential:
-                max_iter, tolerance = 1, 0
             joptim = InterleavedOptimIterator([affine_optim, nonlin_optim],
                                               max_iter=max_iter, tol=tolerance,
                                               stop=crit)

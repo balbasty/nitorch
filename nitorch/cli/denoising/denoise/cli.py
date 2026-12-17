@@ -4,6 +4,7 @@ from nitorch.core.py import make_list
 from .parser import parser, help
 from .main import denoise
 import sys
+import warnings
 import torch
 
 
@@ -20,8 +21,10 @@ def cli(args=None):
     except ParseError as e:
         print(help)
         print(f'[ERROR] {str(e)}', file=sys.stderr)
-    # except Exception as e:
-    #     print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
 
 
 commands['denoise'] = cli
@@ -45,7 +48,7 @@ def setup_device(device, ndevice):
 
 
 def _cli(args):
-    """Command-line interface for `nipaint` without exception handling"""
+    """Command-line interface for `denoise` without exception handling"""
     args = args or sys.argv[1:]
 
     options = parser.parse(args)
@@ -65,5 +68,6 @@ def _cli(args):
     denoise(*options.files, output=options.output,
             device=device, verbose=options.verbose,
             max_iter=options.max_iter, tol=options.tolerance,
-            lam=options.lam, sigma=options.sigma, jtv=options.joint)
+            lam=options.lam, sigma=options.sigma, jtv=options.joint,
+            optim=options.optim)
 

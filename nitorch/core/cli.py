@@ -11,8 +11,20 @@ class ParseError(RuntimeError):
     pass
 
 
+def _isnumber(arg):
+    """Return true if the argument can be parsed as a float"""
+    try:
+        float(arg)
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
 def istag(arg, symbol='-'):
     """Return true if the argument starts with a dash ('-') and is not a number
+
+    Anything that parses as a float (e.g., `-1`, `-0.5`, `-.5`, `-1e-3`,
+    `-inf`, `-nan`) is a value, not a tag.
 
     Parameters
     ----------
@@ -23,7 +35,8 @@ def istag(arg, symbol='-'):
     bool
 
     """
-    return arg.startswith(symbol) and len(arg) > 1 and arg[1] not in '0123456789'
+    return (arg.startswith(symbol) and len(arg) > 1
+            and arg[1] not in '0123456789' and not _isnumber(arg))
 
 
 def isvalue(arg, symbols='-'):
@@ -41,7 +54,7 @@ def isvalue(arg, symbols='-'):
     return not any(istag(arg, s) for s in symbols)
 
 
-def next_istag(args, symbol=''):
+def next_istag(args, symbol='-'):
     """Return true if the next argument starts with a dash ('-')
 
     Parameters
@@ -87,6 +100,192 @@ def check_next_isvalue(args, group='', symbols='-'):
     """
     if not next_isvalue(args, symbols):
         raise ParseError(f'Expected a value for tag {group} but found nothing.')
+
+
+DOUBLE_DASH = '--'
+
+
+def split_double_dash(args, marker=DOUBLE_DASH):
+    """Split a list of arguments at the end-of-options marker (`--`)
+
+    Unix convention: a bare `--` ends option parsing; every argument
+    after it is a value (an input file, typically), even if it starts
+    with a dash (e.g., `-odd.nii`) or looks like an option (`-h`).
+    Only the first `--` is a marker: any later `--` is a value.
+
+    Hand-written parsers call this first, parse options from `opts`
+    as usual (it does not contain the marker), and then use `rest`
+    as values (usually, appended to their positional inputs).
+
+    Parameters
+    ----------
+    args : sequence of str
+        Command-line arguments. Not modified.
+    marker : str, default='--'
+
+    Returns
+    -------
+    opts : list of str
+        Arguments before the marker (all of them if there is none).
+    rest : list of str
+        Arguments after the marker (empty if there is none).
+    """
+    args = list(args)
+    if marker in args:
+        index = args.index(marker)
+        return args[:index], args[index+1:]
+    return args, []
+
+
+def check_rest_used(rest, hint=None):
+    """Raise a `ParseError` if some arguments after `--` were not used
+
+    Parameters
+    ----------
+    rest : list of str
+        Arguments left over after `--` (see `split_double_dash`).
+    hint : str, optional
+        Appended to the error message (e.g., what `--` can be used for).
+    """
+    if rest:
+        msg = f"Unexpected value {rest[0]!r} after '--'"
+        if hint:
+            msg += f': {hint}'
+        raise ParseError(msg)
+
+
+def pop_values(args, opt, n=1, convert=None, names=None, nmin=None,
+               istag=istag, rest=None):
+    """Pop the values of an option from the front of a list of arguments
+
+    Helper for hand-written parsers: it replaces raw `args.pop(0)` calls,
+    which crash with `IndexError` when the value is missing, or silently
+    take the next option as the value.
+
+    Parameters
+    ----------
+    args : list of str
+        Remaining arguments (the option tag already popped).
+        Modified in place.
+    opt : str or sequence of str
+        Option name(s), used in error messages (e.g., `('-o', '--output')`
+        or `'-o/--output'`).
+    n : int, default=1
+        (Maximum) number of values to pop.
+    convert : callable, optional
+        Conversion applied to each value (e.g., `float`).
+        A `ValueError` or `TypeError` is turned into a `ParseError`.
+    names : str or sequence of str, optional
+        Name(s) of the values, used in error messages
+        (e.g., `'<fix> <mov> <path>'` or `['<fix>', '<mov>', '<path>']`).
+        Default: `<float>`/`<int>` if `convert` is `float`/`int`,
+        else `<value>`.
+    nmin : int, optional
+        If given, pop between `nmin` and `n` values, stopping at the
+        first tag or at the end of `args`. By default, exactly `n`.
+    istag : callable, default=istag
+        Predicate telling if an argument is a tag (i.e., not a value).
+        By default, dash-prefixed and not a number, so that `-1`, `-.5`
+        or `-inf` are values.
+    rest : list of str, optional
+        Arguments found after an end-of-options marker (`--`, see
+        `split_double_dash`). Modified in place.
+        Once `args` is exhausted (i.e., this option is the last one
+        before `--`), missing values are popped from `rest`, without
+        checking whether they look like tags. This lets parsers that
+        have no positional inputs accept dash-prefixed values for the
+        option just before `--` (e.g., `-o -- -odd.nii`).
+
+    Returns
+    -------
+    values : list
+        Popped (and converted) values.
+
+    Raises
+    ------
+    ParseError
+        If fewer than `n` (or `nmin`) values are available, e.g.
+        `-o/--output expects 1 value: <path>`, or if a conversion fails,
+        e.g. `-a/--absolute expects <float>, got 'abc'`.
+    """
+    if not isinstance(opt, str):
+        opt = '/'.join(opt)
+    if names is None:
+        names = {float: '<float>', int: '<int>'}.get(convert, '<value>')
+    if isinstance(names, str):
+        value_names = None
+    else:
+        value_names = list(names)
+        names = ' '.join(names)
+    nmin = n if nmin is None else nmin
+
+    def _count(k):
+        return f'{k} value' + ('s' if k != 1 else '')
+
+    values = []
+    while len(values) < n:
+        if not args and rest:
+            # after `--`: a value, even if dash-prefixed
+            value = rest.pop(0)
+        elif not args or istag(args[0]):
+            if len(values) >= nmin:
+                break
+            if nmin == n:
+                count = _count(n)
+            elif n == float('inf'):
+                count = f'at least {_count(nmin)}'
+            else:
+                count = f'{nmin} to {n} values'
+            raise ParseError(f'{opt} expects {count}: {names}')
+        else:
+            value = args.pop(0)
+        if convert is not None:
+            name = names
+            if value_names and len(values) < len(value_names):
+                name = value_names[len(values)]
+            value = convert_value(value, opt, convert, name)
+        values.append(value)
+    return values
+
+
+def convert_value(value, opt, convert, name=None):
+    """Convert the value of an option, raising a `ParseError` on failure
+
+    Companion of `pop_values`, for parsers that pop values themselves
+    (e.g., loops that mix keywords and numbers).
+
+    Parameters
+    ----------
+    value : str
+        Value to convert.
+    opt : str or sequence of str
+        Option name(s), used in error messages.
+    convert : callable
+        Conversion (e.g., `float`).
+        A `ValueError` or `TypeError` is turned into a `ParseError`.
+    name : str, optional
+        Name of the value, used in error messages.
+        Default: `<float>`/`<int>` if `convert` is `float`/`int`,
+        else `<value>`.
+
+    Returns
+    -------
+    value
+        Converted value.
+
+    Raises
+    ------
+    ParseError
+        If the conversion fails, e.g. `-w/--weight expects <float>, got 'abc'`.
+    """
+    if not isinstance(opt, str):
+        opt = '/'.join(opt)
+    if name is None:
+        name = {float: '<float>', int: '<int>'}.get(convert, '<value>')
+    try:
+        return convert(value)
+    except (ValueError, TypeError):
+        raise ParseError(f'{opt} expects {name}, got {value!r}')
 
 
 class Parsed(dict):
@@ -151,11 +350,14 @@ class Validations:
         Returns
         -------
         validate : callable(any) -> bool
-            A validation that checks that the input is a valid choice
+            A validation that checks that the input is a valid choice.
+            The valid choices are exposed in its `choices` attribute,
+            so that parse errors can list them.
 
         """
         def validate(value):
             return value in choices
+        validate.choices = choices
         return validate
 
 
@@ -166,12 +368,23 @@ class Conversions:
         """Parse a bool, that can be represented by true/false or yes/no"""
         if x.lower() in ('t', 'true', 'y', 'yes'):
             return True
-        if x.lower() in ('t', 'false', 'n', 'no'):
+        if x.lower() in ('f', 'false', 'n', 'no'):
             return False
         try:
             return bool(int(x))
         except ValueError:
             return x
+
+    @staticmethod
+    def strict_bool(x):
+        """Parse a bool (true/false, yes/no or an integer).
+
+        Unlike `bool`, raise a `ValueError` if the input is not a bool."""
+        if x.lower() in ('t', 'true', 'y', 'yes'):
+            return True
+        if x.lower() in ('f', 'false', 'n', 'no'):
+            return False
+        return bool(int(x))
 
     @staticmethod
     def device(device):
@@ -344,6 +557,33 @@ class Option:
 
     __str__ = __repr__
 
+    def _choices_str(self):
+        """'{a, b, c}' if validated by `Validations.choice`, else None"""
+        choices = getattr(self.validation, 'choices', None)
+        if choices is None:
+            return None
+        return '{' + ', '.join(map(str, choices)) + '}'
+
+    def _invalid_value(self, arg):
+        """ParseError for a value that is present but rejected"""
+        # name the option by its long tag (or its name if positional)
+        tags = [tag for tag in self.tags if tag.startswith('--')] or self.tags
+        label = tags[0] if tags else self.name
+        msg = f'Invalid value {arg!r} for {label}'
+        choices = self._choices_str()
+        if choices:
+            msg += f'; choose from {choices}'
+        return ParseError(msg)
+
+    def _missing_value(self, mn, count):
+        """ParseError for a value that is missing"""
+        msg = (f'Not enough arguments for option {self.name}: '
+               f'expected at least {mn} but got {count}.')
+        choices = self._choices_str()
+        if choices:
+            msg += f' Choose from {choices}.'
+        return ParseError(msg)
+
     def parse(self, args, stops=tuple()):
         """
 
@@ -364,16 +604,19 @@ class Option:
                 next_arg = args[0]
                 if next_arg not in stops:
                     try:
-                        next_arg = self.convert(next_arg)
-                        if self.validation(next_arg):
-                            args.pop(0)
-                            values.append(next_arg)
-                            continue
+                        value = self.convert(next_arg)
+                        valid = self.validation(value)
                     except Exception:
-                        pass
-            raise ParseError(f'Not enough arguments for option '
-                             f'{self.name}: expected at least {mn} '
-                             f'but got {nargs_count}.')
+                        valid = False
+                    if valid:
+                        args.pop(0)
+                        values.append(value)
+                        continue
+                    if isvalue(next_arg, '-@'):
+                        # a value is present (not an option or group
+                        # tag), but it is not accepted
+                        raise self._invalid_value(next_arg)
+            raise self._missing_value(mn, nargs_count)
         if mx == float('inf'):
             while args:
                 next_arg = args[0]
@@ -766,7 +1009,8 @@ class GroupList(ListWithTags):
 class CommandParser:
     """Main entry-point"""
 
-    def __init__(self, name=None, help=None, title=None, add_help=True):
+    def __init__(self, name=None, help=None, title=None, add_help=True,
+                 allow_unknown_options=False):
         """
 
         Parameters
@@ -775,10 +1019,16 @@ class CommandParser:
         help : str, The global help string of the command
         title : str, A title for the command [UNUSED]
         add_help : bool, Whether to automatically add a `-h, --help` option.
+        allow_unknown_options : bool, default=False
+            By default, any dash-prefixed argument that is not a number
+            (see `istag`) and is not a tag of this parser (or of one
+            of its groups) raises `ParseError('Unknown option ...')`.
+            If True, such arguments are parsed as values (legacy behavior).
         """
         self.name = name
         self.help = help
         self.title = title
+        self.allow_unknown_options = allow_unknown_options
         self.positionals = PositionalList()
         self.options = OptionList()
         self.groups = GroupList()
@@ -805,14 +1055,70 @@ class CommandParser:
                 return opt_help.parse(args[i+1:], stops=stops)
         return None
 
+    def _iter_all_tags(self):
+        """Tags of all options and groups, at any depth"""
+        seen = set()
+
+        def walk(node):
+            if id(node) in seen:
+                return
+            seen.add(id(node))
+            yield from node.options.iter_tags()
+            for options in getattr(node, 'suboptions', {}).values():
+                yield from options.iter_tags()
+            for group in node.groups:
+                yield from group.tags
+                yield from walk(group)
+
+        return walk(self)
+
+    def _check_unknown_options(self, args):
+        if getattr(self, 'allow_unknown_options', False):
+            return
+        known = set(self._iter_all_tags())
+        for arg in args:
+            if istag(arg) and arg not in known:
+                raise ParseError(f'Unknown option {arg}')
+
+    def _parse_positionals_with_rest(self, args, rest, stops):
+        """Parse top-level positionals from the leading values of `args`
+        followed by all the values found after `--` (`rest`)."""
+        if not self.positionals:
+            name = self.name or 'this command'
+            check_rest_used(rest, f'{name} takes no positional arguments '
+                                  f'(write a dash-prefixed file name '
+                                  f'as ./-name)')
+        nlead = next((i for i, arg in enumerate(args) if arg in stops),
+                     len(args))
+        values = args[:nlead] + list(rest)
+        del args[:nlead]
+        obj = self.positionals.parse(values, stops=[])
+        if values:
+            position = nlead + len(rest) - len(values)
+            if position < nlead:
+                raise ParseError(f"Don't know what to do with "
+                                 f"'{values[0]}' at position {position}")
+            check_rest_used(values, 'too many positional arguments')
+        return obj
+
     def parse(self, args):
+        # A bare `--` ends option parsing: everything after it is a
+        # positional of the top-level command, even if dash-prefixed.
+        # Groups have no closing tag (and nested groups do not inherit
+        # their parent's stops), so "the innermost open group" at `--`
+        # is not well defined: values after `--` never go to a group.
+        args, rest = split_double_dash(args)
         help_opt = self._check_help_arg(args)
         if help_opt is not None:
             return Parsed(help=help_opt)
+        self._check_unknown_options(args)
 
         nargs = len(args)
         alltags = list(self.options.tags) + list(self.groups.tags)
-        obj = self.positionals.parse(args, stops=alltags)
+        if rest:
+            obj = self._parse_positionals_with_rest(args, rest, alltags)
+        else:
+            obj = self.positionals.parse(args, stops=alltags)
         obj.merge(self.options.parse(args, stops=self.groups.tags))
         obj.merge(self.groups.parse(args))
         if args:

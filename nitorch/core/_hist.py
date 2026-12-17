@@ -13,6 +13,7 @@ from nitorch.core import kernels
 import torch
 from typing import List
 from . import py, dtypes
+from .math import maximum
 
 
 # ======================================================================
@@ -526,7 +527,7 @@ def _histc_backward(g, x, w=None, order=0, bound='replicate',
     out = []
 
     if gradx:
-        args = (g.unsqueeze(-1), x.unsqueeze(-1), bound, extrapolate)
+        args = (g.unsqueeze(1), x.unsqueeze(-1), bound, extrapolate)
         if order == 0:
             gx = iso0.grad(*args)
         elif order == 1:
@@ -540,7 +541,7 @@ def _histc_backward(g, x, w=None, order=0, bound='replicate',
         out.append(gx)
 
     if gradw:
-        args = (g.unsqueeze(-1), x.unsqueeze(-1), bound, extrapolate)
+        args = (g.unsqueeze(1), x.unsqueeze(-1), bound, extrapolate)
         if order == 0:
             gw = iso0.pull1d(*args)
         elif order == 1:
@@ -569,8 +570,93 @@ def _histc_backward(g, x, w=None, order=0, bound='replicate',
     return out[0] if len(out) == 1 else tuple(out)
 
 
+_SPLINE_SQ_CACHE = {}
+
+
+def _spline_sq_integrals(order):
+    """Return (w, d) = (integral of B_k^2, integral of (B_k')^2).
+
+    Computed once (exactly, by piecewise Gauss-Legendre quadrature) using
+    nitorch's own spline weight/grad functions, then cached.
+    w = mean_t sum_i B_k(t-i)^2 and d = mean_t sum_i B_k'(t-i)^2.
+    """
+    order = int(order)
+    if order not in _SPLINE_SQ_CACHE:
+        import numpy as np
+        from nitorch._C._ts.splines import Spline
+        nodes, weights = np.polynomial.legendre.leggauss(16)
+        nodes = torch.as_tensor(nodes, dtype=torch.double)
+        weights = torch.as_tensor(weights, dtype=torch.double)
+        # B_k is piecewise polynomial with knots on the half-integer grid
+        half = (order + 1) / 2
+        edges = torch.arange(-half, half, 0.5, dtype=torch.double)
+        t = (edges[:, None] + 0.25 * (nodes[None, :] + 1)).reshape(-1)
+        q = (weights.repeat(len(edges)) * 0.25)
+        spline = Spline(order)
+        w = (spline.weight(t).square() * q).sum().item()
+        d = (spline.grad(t).square() * q).sum().item() if order > 0 else 0.
+        _SPLINE_SQ_CACHE[order] = (w, d)
+    return _SPLINE_SQ_CACHE[order]
+
+
+def _hess_order_scale(order):
+    """Factors that rescale order-1 Gauss-Newton Hessians to order `order`.
+
+    For a single dimension, returns d_k / d_1.
+    For a list [kx, ky], returns the factors for the x and y components:
+    (d_kx*w_ky)/(d_1*w_1) and (w_kx*d_ky)/(w_1*d_1).
+    """
+    w1, d1 = _spline_sq_integrals(1)
+    if isinstance(order, (list, tuple)):
+        (wx, dx), (wy, dy) = [_spline_sq_integrals(o) for o in order]
+        return [(dx * wy) / (d1 * w1), (wx * dy) / (w1 * d1)]
+    return _spline_sq_integrals(order)[1] / d1
+
+
+_ORDER0_MSG = ('Gauss-Newton Hessian of a histogram with spline order 0 is '
+               'not defined (the derivative of B0 is zero almost '
+               'everywhere). Use order >= 1.')
+
+
+def _histc_backward2_diag(h, x, k=None, bound='replicate', extrapolate=True):
+    """Exact per-sample diagonal of `J^T diag(h) J` for an order-1 histogram.
+
+    For a sample at bin coordinate u in cell [a0, a1], the derivative of
+    the (smoothed) histogram is `dp[c] = k[c, a1] - k[c, a0]`. This
+    returns `sum_c h[c] dp[c]^2`. In edge half-bins, where both corners
+    clamp to the same bin, `dp = 0` and so is the result.
+
+    Parameters
+    ----------
+    h : (b, bins) tensor
+    x : (b, n) tensor
+    k : (bins, bins) tensor, optional
+        Smoothing matrix (the histogram is `k @ hist`).
+
+    Returns
+    -------
+    out : (b, n) tensor
+    """
+    nx = h.shape[-1]
+    k = (torch.eye(nx, dtype=x.dtype, device=x.device) if k is None
+         else k.to(x))
+    b = make_bound([bound_to_nitorch(bound, 'int')])[0]
+    extrapolate = 1 if extrapolate else 2
+    batch = max(x.shape[0], h.shape[0])
+    x = x.expand([batch, *x.shape[1:]])
+    h = h.expand([batch, *h.shape[1:]])
+    k0, k1 = _corner_columns(k, b)
+    dk2 = (k1 - k0).square()                         # (nx, nx+1)
+    i = x.floor().long().clamp_(-1, nx - 1) + 1      # (b, n) in [0, nx]
+    out = h.matmul(dk2).gather(-1, i)
+    mask = ts_utils.inbounds_mask_1d(extrapolate, x, nx)
+    if mask is not None:
+        out = out * mask
+    return out
+
+
 def _histc_backward2(h, x, w=None, order=0, bound='replicate',
-                     extrapolate=True):
+                     extrapolate=True, k=None):
     """Compute (Fisher's) second derivative of the histogram.
 
     The input must already be a soft mapping to bins indices.
@@ -588,26 +674,38 @@ def _histc_backward2(h, x, w=None, order=0, bound='replicate',
     -------
     hx : (b, n) tensor
 
+    Notes
+    -----
+    Only an order-1 Hessian kernel is implemented. For order != 1, the
+    order-1 result is rescaled (per component) so that its expectation
+    over the sub-bin position matches the expected Gauss-Newton curvature
+    of the order-k histogram. This is an approximate, position-averaged
+    Hessian. Order 0 is not supported (zero derivative a.e.).
+
     """
     order = inter_to_nitorch(order, 'int')
-    bound = make_bound([bound_to_nitorch(bound, 'int')])
-    extrapolate = 1 if extrapolate else 2
 
     is_diag = h.dim() == 2
 
-    args = (h.unsqueeze(-1), x.unsqueeze(-1), bound, extrapolate)
     if order == 0:
-        raise NotImplementedError
-    elif order == 1:
-        if is_diag:
-            gx = iso1_grad2_diag_1d(*args)
-        else:
-            gx = iso1_grad2_1d(*args)
+        raise NotImplementedError(_ORDER0_MSG)
+    if is_diag:
+        # exact per-sample diagonal (smoothing and edge half-bins included)
+        gx = _histc_backward2_diag(h, x, k, bound, extrapolate)
     else:
-        raise NotImplementedError
-    gx = gx.squeeze(1).squeeze(-1)
+        bound = make_bound([bound_to_nitorch(bound, 'int')])
+        extrapolate = 1 if extrapolate else 2
+        args = (h.unsqueeze(1), x.unsqueeze(-1), bound, extrapolate)
+        gx = iso1_grad2_1d(*args)
+        gx = gx.squeeze(1).squeeze(-1)
+    if order != 1:
+        gx = gx * _hess_order_scale(order)
     if w is not None:
-        gx *= w if is_diag else w.unsqueeze(-1)
+        if is_diag:
+            # the histogram is linear in w, so the GN term scales with w^2
+            gx = gx * w.square()
+        else:
+            gx *= w.unsqueeze(-1)
 
     return gx
 
@@ -771,8 +869,142 @@ def _jhistc_backward(g, x, w=None, order=0, bound='replicate',
     # return out[0] if len(out) == 1 else tuple(out)
 
 
+def _smooth_matrix(bins, fwhm, bound, dtype=None, device=None):
+    """Dense matrix `K` of the 1D histogram smoothing: `smooth(h) = K @ h`.
+
+    `K[c, a]` is the response in bin `c` to a unit count in bin `a`.
+    With a 'replicate' bound, `K` is neither symmetric nor
+    mass-preserving near the edges, so its adjoint is `K.T`, not `K`.
+    """
+    eye = torch.eye(bins, dtype=dtype, device=device)
+    if not fwhm:
+        return eye
+    return smooth(eye, fwhm=fwhm, bound=bound, dim=1).transpose(0, 1)
+
+
+def _corner_columns(k, bound):
+    """Columns of `k` at the lower/upper corners of each linear cell.
+
+    Cell `i` (i = -1, ..., n-1) spans [i, i+1]. Returns `(k0, k1)`, each
+    (n, n+1), with `k0[:, i+1] = sign * k[:, index(i)]` and
+    `k1[:, i+1] = sign * k[:, index(i+1)]`, using the same index/sign
+    mapping as the order-1 push/pull kernels.
+    """
+    n = k.shape[-1]
+    i = torch.arange(-1, n, device=k.device)
+    cols = []
+    for j in (i, i + 1):
+        sign = bound.transform(j, n)
+        col = k[:, bound.index(j, n)]
+        if sign is not None:
+            col = col * sign.to(col.dtype)
+        cols.append(col)
+    return tuple(cols)
+
+
+def _jhistc_backward2_diag_x(h, u, v, kx, ky, hx, hy, bx, by):
+    """x-component of the exact per-sample GN diagonal (order 1).
+
+    For a sample at bin coordinates (u, v), the derivative of the
+    (smoothed) joint histogram with respect to u is the separable
+    vector `dp[c, d] = phi'[c] * phi[d]`, with
+        phi'[c] = kx[c, a1] - kx[c, a0]
+        phi[d]  = (1 - t) * ky[d, b0] + t * ky[d, b1]
+    ((a0, a1), (b0, b1) the cell corners, t = v - floor(v)). This
+    returns, for each sample,
+        sum_cd h[c, d] dp[c, d]^2
+      + sum_c hx[c] (sum_d dp[c, d])^2
+      + sum_d hy[d] (sum_c dp[c, d])^2
+    i.e. `dp^T M dp` for the histogram-space matrix
+    `M = diag(h) + (hx 1^T)-blocks + (1 hy^T)-blocks`, without
+    approximating `M` (or its smoothing) by its diagonal.
+    """
+    kx0, kx1 = _corner_columns(kx, bx)
+    ky0, ky1 = _corner_columns(ky, by)
+    nx, ny = kx.shape[-1], ky.shape[-1]
+    dk2 = (kx1 - kx0).square()                       # (nx, nx+1)
+    i = u.floor().long().clamp_(-1, nx - 1) + 1      # (b, n) in [0, nx]
+    j = v.floor().long().clamp_(-1, ny - 1) + 1      # (b, n) in [0, ny]
+    t1 = (v - v.floor())
+    t0 = 1 - t1
+    w00, w01, w11 = t0 * t0, 2 * t0 * t1, t1 * t1
+    flat = i * (ny + 1) + j
+
+    def gather2(tab):
+        return tab.reshape([tab.shape[0], -1]).gather(-1, flat)
+
+    out = 0
+    if h is not None:
+        t00 = torch.einsum('ci,bcd,dj->bij', dk2, h, ky0 * ky0)
+        t01 = torch.einsum('ci,bcd,dj->bij', dk2, h, ky0 * ky1)
+        t11 = torch.einsum('ci,bcd,dj->bij', dk2, h, ky1 * ky1)
+        out = w00 * gather2(t00) + w01 * gather2(t01) + w11 * gather2(t11)
+    if hx is not None:
+        # (sum_d phi[d])^2 = 1 in the interior; computed exactly anyway
+        s0, s1 = ky0.sum(0)[j], ky1.sum(0)[j]
+        mx = torch.einsum('ci,bc->bi', dk2, hx).gather(-1, i)
+        out = out + mx * (t0 * s0 + t1 * s1).square()
+    if hy is not None:
+        # sum_c phi'[c] = 0 when smoothing preserves mass, so this term
+        # (the fixed marginal) only survives near the histogram edges.
+        ex = (kx1 - kx0).sum(0).square()[i]
+        y00 = (hy @ (ky0 * ky0)).gather(-1, j)
+        y01 = (hy @ (ky0 * ky1)).gather(-1, j)
+        y11 = (hy @ (ky1 * ky1)).gather(-1, j)
+        out = out + ex * (w00 * y00 + w01 * y01 + w11 * y11)
+    return out
+
+
+def _jhistc_backward2_diag(h, x, kx=None, ky=None, hx=None, hy=None,
+                           bound='replicate', extrapolate=True):
+    """Exact per-sample diagonal of `J^T M J` for an order-1 joint histogram.
+
+    Parameters
+    ----------
+    h : (b, nx, ny) tensor or None
+        Bin-diagonal part of the histogram-space matrix `M`.
+    x : (b, n, 2) tensor
+        Bin coordinates.
+    kx, ky : (nx, nx), (ny, ny) tensor, optional
+        Smoothing matrices (the histogram is `kx @ hist @ ky.T`).
+    hx : (b, nx) tensor, optional
+        Coefficients of the x-marginal term `sum_c hx[c] (sum_d dp[c,d])^2`
+    hy : (b, ny) tensor, optional
+        Coefficients of the y-marginal term `sum_d hy[d] (sum_c dp[c,d])^2`
+
+    Returns
+    -------
+    out : (b, n, 2) tensor
+
+    """
+    ref = h if h is not None else (hx if hx is not None else hy)
+    backend = dict(dtype=x.dtype, device=x.device)
+    if h is not None:
+        nx, ny = h.shape[-2:]
+    else:
+        nx = kx.shape[-1] if kx is not None else hx.shape[-1]
+        ny = ky.shape[-1] if ky is not None else hy.shape[-1]
+    kx = torch.eye(nx, **backend) if kx is None else kx.to(**backend)
+    ky = torch.eye(ny, **backend) if ky is None else ky.to(**backend)
+    bx, by = make_bound([bound_to_nitorch(bound, 'int')]*2)
+    extrapolate = 1 if extrapolate else 2
+    batch = max(x.shape[0], ref.shape[0])
+    x = x.expand([batch, *x.shape[1:]])
+    u, v = x.unbind(-1)
+    exp = lambda t: None if t is None else t.expand([batch, *t.shape[1:]])
+    h, hx, hy = exp(h), exp(hx), exp(hy)
+    out_x = _jhistc_backward2_diag_x(h, u, v, kx, ky, hx, hy, bx, by)
+    hT = None if h is None else h.transpose(-1, -2)
+    out_y = _jhistc_backward2_diag_x(hT, v, u, ky, kx, hy, hx, by, bx)
+    out = torch.stack([out_x, out_y], -1)
+    mask = ts_utils.inbounds_mask_2d(extrapolate, u, v, nx, ny)
+    if mask is not None:
+        out = out * mask.unsqueeze(-1)
+    return out
+
+
 def _jhistc_backward2(h, x, w=None, order=0, bound='replicate',
-                      extrapolate=True):
+                      extrapolate=True, kx=None, ky=None, hx=None, hy=None):
     """Compute (Fisher's) second derivative of the joint histogram.
 
     The input must already be a soft mapping to bins indices.
@@ -785,35 +1017,202 @@ def _jhistc_backward2(h, x, w=None, order=0, bound='replicate',
     order : int, default=0
     bound : {'zero', 'nearest'}, default='nearest'
     extrapolate : bool, default=True
+    kx, ky : (bins, bins) tensor, optional
+        Smoothing matrices (diagonal case only), see `_smooth_matrix`.
+    hx, hy : (b, bins) tensor, optional
+        Marginal terms of the histogram-space matrix (diagonal case only),
+        see `_jhistc_backward2_diag`.
 
     Returns
     -------
     hx : (b, n, 2) tensor
 
+    Notes
+    -----
+    In the diagonal case (`h` is (b, bins, bins)), the per-sample
+    diagonal of `J^T M J` is exact for order 1, including the
+    smoothing and the histogram edges (where the histogram does not
+    depend on the sample and the result is zero).
+    Only an order-1 Hessian kernel is implemented. For order != 1, the
+    order-1 result is rescaled (per component) so that its expectation
+    over the sub-bin position matches the expected Gauss-Newton curvature
+    of the order-k histogram. This is an approximate, position-averaged
+    Hessian. Order 0 is not supported (zero derivative a.e.).
+
     """
     order = py.make_list(order, 2)
     order = [inter_to_nitorch(o, 'int') for o in order]
-    bound = make_bound([bound_to_nitorch(bound, 'int')]*2)
-    extrapolate = 1 if extrapolate else 2
 
-    is_diag = h.dim() == 3
+    is_diag = h is None or h.dim() == 3
 
-    args = (h.unsqueeze(1), x.unsqueeze(1), bound, extrapolate)
-    if all(o == 0 for o in order):
-        raise NotImplementedError
-    elif all(o == 1 for o in order):
-        if is_diag:
-            gx = iso1_grad2_diag_2d(*args)
-        else:
-            gx = iso1_grad2_2d(*args)
+    if any(o == 0 for o in order):
+        raise NotImplementedError(_ORDER0_MSG)
+    if is_diag:
+        gx = _jhistc_backward2_diag(h, x, kx, ky, hx, hy, bound, extrapolate)
     else:
-        raise NotImplementedError
-    gx = gx.squeeze(1).squeeze(1)
+        bound = make_bound([bound_to_nitorch(bound, 'int')]*2)
+        extrapolate = 1 if extrapolate else 2
+        args = (h.unsqueeze(1), x.unsqueeze(1), bound, extrapolate)
+        gx = iso1_grad2_2d(*args)
+        gx = gx.squeeze(1).squeeze(1)
+    if any(o != 1 for o in order):
+        sx, sy = _hess_order_scale(order)
+        scl = torch.as_tensor([sx, sy], dtype=gx.dtype, device=gx.device)
+        gx = gx * scl
     if w is not None:
         w = w.unsqueeze(-1)
-        gx *= w if is_diag else w.unsqueeze(-1)
+        if is_diag:
+            # the histogram is linear in w, so the GN term scales with w^2
+            gx = gx * w.square()
+        else:
+            gx *= w.unsqueeze(-1)
 
     return gx
+
+
+def _jhistc_backward_hess(g, x, w=None, order=1, bound='replicate',
+                          extrapolate=True, axes=(0, 1)):
+    """Second derivative of `<g, hist(x)>` with respect to each sample.
+
+    The input must already be a soft mapping to bins indices.
+
+    Parameters
+    ----------
+    g : (b, bins, bins) tensor
+    x : (b, n, 2) tensor
+    w : ([b], n) tensor, optional
+    order : int, default=1
+    bound : {'zero', 'nearest'}, default='nearest'
+    extrapolate : bool, default=True
+    axes : sequence of {0, 1}, default=(0, 1)
+        Axes (sample components) whose second derivative is computed.
+
+    Returns
+    -------
+    hx : (b, n, len(axes)) tensor
+        `[sum_ab g[a, b] B''(u - a) B(v - b), sum_ab g[a, b] B(u - a) B''(v - b)]`
+        (the components listed in `axes`)
+
+    Notes
+    -----
+    This is the (voxel-diagonal) term of the Hessian that Gauss-Newton
+    drops. For order 1, `B''` is a sum of Diracs at the bin edges; we
+    return its average over the sub-bin position instead, which is
+    exactly the order-2 `B''` (since `B1 * B0 = B2`).
+    """
+    order = py.make_list(order, 2)
+    order = [inter_to_nitorch(o, 'int') for o in order]
+    if any(o == 0 for o in order):
+        raise NotImplementedError(_ORDER0_MSG)
+    bound = make_bound([bound_to_nitorch(bound, 'int')]*2)
+    extrapolate = 1 if extrapolate else 2
+    shape = list(g.shape[-2:])
+    batch = max(g.shape[0], x.shape[0])
+    g = g.reshape([g.shape[0], 1, -1]).expand([batch, 1, -1])
+    x = x.expand([batch, *x.shape[1:]])
+
+    out = []
+    for d in axes:
+        orders = list(order)
+        orders[d] = max(orders[d], 2)
+        weights, _, hesss, coords, signs = nd.get_weights(
+            x.unsqueeze(1), bound, make_spline(orders), shape, hess=True)
+        weights = [list(wd) for wd in weights]
+        weights[d] = hesss[d]
+        out1 = 0
+        for i in range(orders[0] + 1):
+            for j in range(orders[1] + 1):
+                idx = coords[0][i] * shape[1] + coords[1][j]
+                val = g.gather(-1, idx) * weights[0][i] * weights[1][j]
+                sign = ts_utils.make_sign([signs[0][i], signs[1][j]])
+                if sign is not None:
+                    val = val * sign
+                out1 = out1 + val
+        out.append(out1.squeeze(1))
+    out = torch.stack(out, -1)
+
+    mask = nd.inbounds_mask(extrapolate, x, shape)
+    if mask is not None:
+        out = out * mask.squeeze(1).unsqueeze(-1)
+    if w is not None:
+        # the histogram is linear in w
+        out = out * w.unsqueeze(-1)
+    return out
+
+
+def _jhistc_backward_grad_hess(g, x, w=None, order=1, bound='replicate',
+                               extrapolate=True, axes=(0, 1)):
+    """First and second derivatives of `<g, hist(x)>` with respect to each
+    sample, along `axes`.
+
+    Same as `_jhistc_backward(...)[..., axes]` and
+    `_jhistc_backward_hess(..., axes=axes)`, but the spline weights and
+    the gathers from `g` are shared between the two (and between axes).
+    Requires a spline order of at least 2 along `axes`: with order 1,
+    the second derivative uses the order-2 spline (see
+    `_jhistc_backward_hess`), so the two are computed separately.
+
+    Parameters
+    ----------
+    g : (b, bins, bins) tensor
+    x : (b, n, 2) tensor
+    w : ([b], n) tensor, optional
+    order : int, default=1
+    bound : {'zero', 'nearest'}, default='nearest'
+    extrapolate : bool, default=True
+    axes : sequence of {0, 1}, default=(0, 1)
+
+    Returns
+    -------
+    gx : (b, n, len(axes)) tensor
+    hx : (b, n, len(axes)) tensor
+    """
+    axes = list(axes)
+    orders = py.make_list(order, 2)
+    orders = [inter_to_nitorch(o, 'int') for o in orders]
+    if any(orders[d] < 2 for d in axes):
+        gx = _jhistc_backward(g, x, w, order, bound, extrapolate)
+        hx = _jhistc_backward_hess(g, x, w, order, bound, extrapolate, axes)
+        return gx[..., axes], hx
+    bound = make_bound([bound_to_nitorch(bound, 'int')]*2)
+    extrapolate = 1 if extrapolate else 2
+    shape = list(g.shape[-2:])
+    batch = max(g.shape[0], x.shape[0])
+    g = g.reshape([g.shape[0], 1, -1]).expand([batch, 1, -1])
+    x = x.expand([batch, *x.shape[1:]])
+
+    weights, grads, hesss, coords, signs = nd.get_weights(
+        x.unsqueeze(1), bound, make_spline(orders), shape,
+        grad=True, hess=True)
+    gx = [0] * len(axes)
+    hx = [0] * len(axes)
+    for i in range(orders[0] + 1):
+        for j in range(orders[1] + 1):
+            idx = coords[0][i] * shape[1] + coords[1][j]
+            val = g.gather(-1, idx)
+            sign = ts_utils.make_sign([signs[0][i], signs[1][j]])
+            if sign is not None:
+                val = val * sign
+            for n, d in enumerate(axes):
+                if d == 0:
+                    gx[n] = gx[n] + val * grads[0][i] * weights[1][j]
+                    hx[n] = hx[n] + val * hesss[0][i] * weights[1][j]
+                else:
+                    gx[n] = gx[n] + val * weights[0][i] * grads[1][j]
+                    hx[n] = hx[n] + val * weights[0][i] * hesss[1][j]
+    gx = torch.stack([o.squeeze(1) for o in gx], -1)
+    hx = torch.stack([o.squeeze(1) for o in hx], -1)
+
+    mask = nd.inbounds_mask(extrapolate, x, shape)
+    if mask is not None:
+        mask = mask.squeeze(1).unsqueeze(-1)
+        gx = gx * mask
+        hx = hx * mask
+    if w is not None:
+        # the histogram is linear in w
+        gx = gx * w.unsqueeze(-1)
+        hx = hx * w.unsqueeze(-1)
+    return gx, hx
 
 
 # ======================================================================
@@ -866,6 +1265,36 @@ def _postproc_grad(g, batch, inshape, dim):
     return g
 
 
+def _guard_range(min, max):
+    """Widen degenerate intensity ranges (max - min <= eps * scale).
+
+    When `max - min` is (numerically) zero -- e.g., a constant image or a
+    constant slice -- the intensity-to-bin mapping divides by zero.
+    In that case the range is widened symmetrically around its center
+    `c` by `delta = max(|c|, 1) / 2`, so that all the mass falls at the
+    center of the histogram and the gradient/Hessian w.r.t. intensities
+    are finite (scaled by `bins / (max - min)`). Non-degenerate ranges
+    are returned untouched (bitwise). Applied per batch element and
+    per channel, to both data-driven and user-supplied limits.
+    """
+    min = torch.as_tensor(min)
+    max = torch.as_tensor(max)
+    if not min.dtype.is_floating_point:
+        min = min.to(max.dtype if max.dtype.is_floating_point
+                     else torch.get_default_dtype())
+    if not max.dtype.is_floating_point:
+        max = max.to(min.dtype)
+    min, max = torch.broadcast_tensors(min, max)
+    scale = maximum(min.abs(), max.abs()).clamp_min(1)
+    bad = (max - min) <= 4 * torch.finfo(min.dtype).eps * scale
+    if bad.any():
+        center = (min + max) / 2
+        delta = center.abs().clamp_min(1) / 2
+        min = torch.where(bad, center - delta, min)
+        max = torch.where(bad, center + delta, max)
+    return min, max
+
+
 def _intensity_to_bin(x, min, max, batch, n):
     # compute limits
     if min is None:
@@ -885,6 +1314,7 @@ def _intensity_to_bin(x, min, max, batch, n):
         ftype = torch.get_default_dtype()
         x = x.to(ftype)
     x = x.clone()
+    min, max = _guard_range(min.to(x.dtype), max.to(x.dtype))
     x = x.mul_(n / (max - min)).add_(n / (1 - max / min)).sub_(0.5)
 
     return x, min, max
@@ -1002,7 +1432,7 @@ def histc_backward(g, x, min=None, max=None, dim=None, weights=None,
         g, weights = g
 
     # backward pass of linear transform
-    g = g.mul_(n / (max - min)).add_(n / (1 - max / min)).sub_(0.5)
+    g = g.mul_(n / (max - min))
 
     # reshape
     g = _postproc_grad(g, batch, inshape, dim)
@@ -1097,11 +1527,17 @@ def histc(x, n=64, min=None, max=None, dim=None, keepdim=False, weights=None,
 
 class HistCount:
 
-    def __init__(self, bins=64, order=1, bound='replicate', extrapolate=False):
+    def __init__(self, bins=64, order=1, bound='replicate', extrapolate=False,
+                 fwhm=0):
         self.bins = bins
         self.order = order
         self.bound = bound
         self.extrapolate = extrapolate
+        self.fwhm = fwhm
+
+    def smoothing_matrix(self, dtype=None, device=None):
+        """Dense matrix `k` of the histogram smoothing (`k @ h`)."""
+        return _smooth_matrix(self.bins, self.fwhm, self.bound, dtype, device)
 
     def forward(self, x, w=None, min=None, max=None, return_minmax=False):
         """
@@ -1139,15 +1575,18 @@ class HistCount:
             max = torch.as_tensor(max, **backend).expand(xbatch).reshape([-1, 1])
 
         x = x.clone()
+        min, max = _guard_range(min, max)
         x = x.mul_(self.bins / (max - min)).add_(self.bins / (1 - max / min)).sub_(0.5)
         min = min.reshape(xbatch)
         max = max.reshape(xbatch)
 
         # push data into the histogram
         h = _histc_forward(x, self.bins, w, self.order, self.bound, self.extrapolate)
+        if self.fwhm:
+            h = smooth(h, fwhm=self.fwhm, bound=self.bound, dim=1)
 
         # reshape
-        h = h.reshape(h, [*batch, self.bins])
+        h = h.reshape([*batch, self.bins])
         return (h, min, max) if return_minmax else h
 
     def backward(self, g, x, w=None, min=None, max=None):
@@ -1180,25 +1619,28 @@ class HistCount:
         g = g.reshape([-1, self.bins])
 
         if min is None:
-            min = x.min(-1).values
+            min = x.min(-1, keepdim=True).values
         else:
             min = torch.as_tensor(min, **backend).expand(xbatch).reshape([-1, 1])
         if max is None:
-            max = x.max(-1).values
+            max = x.max(-1, keepdim=True).values
         else:
             max = torch.as_tensor(max, **backend).expand(xbatch).reshape([-1, 1])
 
         x = x.clone()
+        min, max = _guard_range(min, max)
         x = x.mul_(self.bins / (max - min)).add_(self.bins / (1 - max / min)).sub_(0.5)
+
+        # smooth backward (adjoint of the forward smoothing: k.T @ g)
+        if self.fwhm:
+            g = g.matmul(self.smoothing_matrix(**backend))
 
         # push data into the histogram
         g = _histc_backward(g, x, w, self.order, self.bound, self.extrapolate)
-        if w is not None:
-            g, _ = g
-        g = g.mul_(self.bins / (max - min)).add_(self.bins / (1 - max / min)).sub_(0.5)
+        g = g.mul_(self.bins / (max - min))
 
         # reshape
-        g = g.reshape(g, [*batch, n])
+        g = g.reshape([*batch, n])
         return g
 
     def backward2(self, h, x, w=None, min=None, max=None):
@@ -1236,23 +1678,32 @@ class HistCount:
             raise ValueError('Don\'t know what to do with input shape')
 
         if min is None:
-            min = x.min(-1).values
+            min = x.min(-1, keepdim=True).values
         else:
             min = torch.as_tensor(min, **backend).expand(xbatch).reshape([-1, 1])
         if max is None:
-            max = x.max(-1).values
+            max = x.max(-1, keepdim=True).values
         else:
             max = torch.as_tensor(max, **backend).expand(xbatch).reshape([-1, 1])
 
         x = x.clone()
+        min, max = _guard_range(min, max)
         x = x.mul_(self.bins / (max - min)).add_(self.bins / (1 - max / min)).sub_(0.5)
 
-        # push data into the histogram
-        h = _histc_backward2(h, x, w, self.order, self.bound, self.extrapolate)
-        h = h.mul_(self.bins / (max - min)).add_(self.bins / (1 - max / min)).sub_(0.5)
+        k = None
+        if self.fwhm:
+            k = self.smoothing_matrix(**backend)
+            if h.dim() == 3:
+                # full histogram-space Hessian: K^T H K
+                h = torch.einsum('ca,ncd,db->nab', k, h, k)
+                k = None
+        # (diagonal case: smoothing handled exactly inside the kernel)
+        h = _histc_backward2(h, x, w, self.order, self.bound,
+                             self.extrapolate, k=k)
+        h = h.mul_((self.bins / (max - min)).square_())
 
         # reshape
-        h = h.reshape(h, [*batch, n])
+        h = h.reshape([*batch, n])
         return h
 
 
@@ -1269,6 +1720,12 @@ class JointHistCount:
         self.bound = bound
         self.extrapolate = extrapolate
         self.fwhm = py.make_list(fwhm, 2)
+
+    def smoothing_matrices(self, dtype=None, device=None):
+        """Dense matrices (kx, ky) of the histogram smoothing, such that
+        the smoothed histogram is `kx @ h @ ky.T`."""
+        return tuple(_smooth_matrix(b, f, self.bound, dtype, device)
+                     for b, f in zip(self.bins, self.fwhm))
 
     def forward(self, x, w=None, min=None, max=None, return_minmax=False):
         """
@@ -1308,6 +1765,7 @@ class JointHistCount:
 
         x = x.clone()
         bins = torch.as_tensor(self.bins, **backend)
+        min, max = _guard_range(min, max)
         x = x.mul_(bins / (max - min)).add_(bins / (1 - max / min)).sub_(0.5)
         min = min.reshape([*batch, 2])
         max = max.reshape([*batch, 2])
@@ -1323,22 +1781,9 @@ class JointHistCount:
         h = h.reshape([*batch, *self.bins])
         return (h, min, max) if return_minmax else h
 
-    def backward(self, g, x, w=None, min=None, max=None):
-        """
-
-        Parameters
-        ----------
-        g : (..., *bins) tensor
-        x : (..., n, 2) tensor
-        w : (..., n) tensor, optional
-        min : (...) tensor_like, optional
-        max : (...) tensor_like, optional
-
-        Returns
-        -------
-        g : (..., n, 2) tensor
-
-        """
+    def _prepare_backward(self, g, x, w, min, max):
+        """Shared preprocessing of the backward passes: reshape, map the
+        samples to bin coordinates and apply the adjoint smoothing."""
         backend = dict(dtype=x.dtype, device=x.device)
         n = x.shape[-2]
         xbatch = x.shape[:-2]
@@ -1362,38 +1807,141 @@ class JointHistCount:
 
         x = x.clone()
         bins = torch.as_tensor(self.bins, **backend)
+        min, max = _guard_range(min, max)
         x = x.mul_(bins / (max - min)).add_(bins / (1 - max / min)).sub_(0.5)
-        min = min.reshape([*xbatch, 2])
-        max = max.reshape([*xbatch, 2])
+        scl = bins / (max - min)  # (B, 1, 2)
 
         g = g.reshape([-1, *self.bins])
 
-        # smooth backward
+        # smooth backward (adjoint of the forward smoothing: kx.T @ g @ ky,
+        # which differs from smoothing `g` again near the edges)
         if any(self.fwhm):
-            g = smooth(g, fwhm=self.fwhm, bound=self.bound, dim=2)
+            kx, ky = self.smoothing_matrices(**backend)
+            g = kx.transpose(0, 1).matmul(g).matmul(ky)
+        return g, x, w, scl, batch, n
 
-        # push data into the histogram
-        g = _jhistc_backward(g, x, w, self.order, self.bound, self.extrapolate)
-        g = g.mul_(bins / (max - min))
-
-        # reshape
-        g = g.reshape([*batch, n, 2])
-        return g
-
-    def backward2(self, h, x, w=None, min=None, max=None):
+    def backward(self, g, x, w=None, min=None, max=None, axes=(0, 1)):
         """
 
         Parameters
         ----------
-        h : (..., *bins, [*bins]) tensor
+        g : (..., *bins) tensor
         x : (..., n, 2) tensor
         w : (..., n) tensor, optional
         min : (...) tensor_like, optional
         max : (...) tensor_like, optional
+        axes : sequence of {0, 1}, default=(0, 1)
+            Components of the samples to differentiate with respect to.
+
+        Returns
+        -------
+        g : (..., n, len(axes)) tensor
+
+        """
+        axes = list(axes)
+        g, x, w, scl, batch, n = self._prepare_backward(g, x, w, min, max)
+        g = _jhistc_backward(g, x, w, self.order, self.bound, self.extrapolate)
+        g = g.mul_(scl)
+        if axes != [0, 1]:
+            g = g[..., axes]
+        return g.reshape([*batch, n, len(axes)])
+
+    def backward_hess(self, g, x, w=None, min=None, max=None, axes=(0, 1)):
+        """Second derivative of `<g, hist(x)>` with respect to each sample.
+
+        If `g` is the gradient of a loss with respect to the histogram,
+        this is the voxel-diagonal term of the Hessian of the loss that
+        Gauss-Newton drops (`sum_ab g[a, b] d2 hist[a, b] / dx_n^2`).
+        For spline order 1, it is averaged over the sub-bin position
+        (see `_jhistc_backward_hess`).
+
+        Parameters
+        ----------
+        g : (..., *bins) tensor
+        x : (..., n, 2) tensor
+        w : (..., n) tensor, optional
+        min : (...) tensor_like, optional
+        max : (...) tensor_like, optional
+        axes : sequence of {0, 1}, default=(0, 1)
+            Components of the samples to differentiate with respect to
+            (each one costs as much as the other).
+
+        Returns
+        -------
+        h : (..., n, len(axes)) tensor
+
+        """
+        axes = list(axes)
+        g, x, w, scl, batch, n = self._prepare_backward(g, x, w, min, max)
+        h = _jhistc_backward_hess(g, x, w, self.order, self.bound,
+                                  self.extrapolate, axes)
+        h = h.mul_(scl[..., axes].square())
+        return h.reshape([*batch, n, len(axes)])
+
+    def backward_grad_hess(self, g, x, w=None, min=None, max=None,
+                           axes=(0, 1)):
+        """`backward` and `backward_hess` together.
+
+        With spline order >= 2, they share their spline weights and
+        gathers, which is cheaper than calling both.
+
+        Parameters
+        ----------
+        g : (..., *bins) tensor
+        x : (..., n, 2) tensor
+        w : (..., n) tensor, optional
+        min : (...) tensor_like, optional
+        max : (...) tensor_like, optional
+        axes : sequence of {0, 1}, default=(0, 1)
+            Components of the samples to differentiate with respect to.
+
+        Returns
+        -------
+        g : (..., n, len(axes)) tensor
+        h : (..., n, len(axes)) tensor
+
+        """
+        axes = list(axes)
+        g, x, w, scl, batch, n = self._prepare_backward(g, x, w, min, max)
+        gx, hx = _jhistc_backward_grad_hess(g, x, w, self.order, self.bound,
+                                            self.extrapolate, axes)
+        scl = scl[..., axes]
+        gx = gx.mul_(scl).reshape([*batch, n, len(axes)])
+        hx = hx.mul_(scl.square()).reshape([*batch, n, len(axes)])
+        return gx, hx
+
+    def backward2(self, h, x, w=None, min=None, max=None, hx=None, hy=None):
+        """Per-sample diagonal of the Gauss-Newton term `J^T M J`.
+
+        `J` is the Jacobian of the (smoothed) histogram with respect to
+        the sample values and `M` is a histogram-space matrix.
+
+        Parameters
+        ----------
+        h : (..., *bins, [*bins]) tensor
+            Bin-diagonal part of `M` (or the full `M`).
+        x : (..., n, 2) tensor
+        w : (..., n) tensor, optional
+        min : (...) tensor_like, optional
+        max : (...) tensor_like, optional
+        hx : (..., bins[0]) tensor, optional
+            Marginal part of `M` along the first axis:
+            `M[(a, b), (c, d)] += delta(a, c) * hx[a]`
+            (only when `h` is bin-diagonal).
+        hy : (..., bins[1]) tensor, optional
+            Marginal part of `M` along the second axis:
+            `M[(a, b), (c, d)] += delta(b, d) * hy[b]`
+            (only when `h` is bin-diagonal).
 
         Returns
         -------
         h : (..., n, 2) tensor
+
+        Notes
+        -----
+        When `h` is bin-diagonal, the result is the exact diagonal of
+        `J^T M J` for spline order 1, smoothing included (the marginal
+        terms are not approximated by their bin-diagonal).
 
         """
         backend = dict(dtype=x.dtype, device=x.device)
@@ -1426,29 +1974,41 @@ class JointHistCount:
 
         x = x.clone()
         bins = torch.as_tensor(self.bins, **backend)
+        min, max = _guard_range(min, max)
         x = x.mul_(bins / (max - min)).add_(bins / (1 - max / min)).sub_(0.5)
         min = min.reshape([*xbatch, 2])
         max = max.reshape([*xbatch, 2])
 
         if is_diag:
             h = h.reshape([-1, *self.bins])
+            if hx is not None:
+                hx = hx.reshape([-1, self.bins[0]])
+            if hy is not None:
+                hy = hy.reshape([-1, self.bins[1]])
         else:
+            if hx is not None or hy is not None:
+                raise ValueError('hx/hy are only supported with a '
+                                 'bin-diagonal h')
             h = h.reshape([-1, *self.bins, *self.bins])
 
-        # smooth backward
-        if any(self.fwhm):
-            ker = kernels.smooth(fwhm=self.fwhm)
-            if is_diag:
-                ker = [k.square_() for k in ker]
-                h = smooth(h, kernel=ker, bound=self.bound, dim=2)
-            else:
-                h = smooth(h, kernel=ker, bound=self.bound, dim=2)
-                h = h.transpose(-4, -2).transpose(-3, -1)
-                h = smooth(h, kernel=ker, bound=self.bound, dim=2)
-                h = h.transpose(-4, -2).transpose(-3, -1)
-
-        # push data into the histogram
-        h = _jhistc_backward2(h, x, w, self.order, self.bound, self.extrapolate)
+        if is_diag:
+            # The smoothing is handled exactly inside the kernel: the
+            # diagonal of K^T M K is *not* enough, since each sample
+            # touches several (signed) bins at once.
+            kx = ky = None
+            if any(self.fwhm):
+                kx, ky = self.smoothing_matrices(**backend)
+            h = _jhistc_backward2(h, x, w, self.order, self.bound,
+                                  self.extrapolate, kx=kx, ky=ky,
+                                  hx=hx, hy=hy)
+        else:
+            # full histogram-space Hessian: K^T H K
+            if any(self.fwhm):
+                kx, ky = self.smoothing_matrices(**backend)
+                h = torch.einsum('ca,db,ncdef,eg,fh->nabgh',
+                                 kx, ky, h, kx, ky)
+            h = _jhistc_backward2(h, x, w, self.order, self.bound,
+                                  self.extrapolate)
         h = h.mul_((bins / (max - min)).square_())
 
         # reshape

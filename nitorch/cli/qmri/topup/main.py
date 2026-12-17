@@ -24,8 +24,10 @@ def cli(args=None):
     except ParseError as e:
         print(help)
         print(f'[ERROR] {str(e)}', file=sys.stderr)
-    # except Exception as e:
-    #     print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
 
 
 commands['topup'] = cli
@@ -33,17 +35,20 @@ commands['topup'] = cli
 
 def _cli(args):
     """Command-line interface for `topup` without exception handling"""
-    args = args or sys.argv[1:]
+    args = sys.argv[1:] if args is None else list(args)
 
-    if args[0] == '-h':
+    if not args or args[0] in ('-h', '--help'):
         print(help)
         return
 
     mode, *args = args
     if mode == 'fit':
         options = parser_fit.parse(args)
-    else:
+    elif mode == 'apply':
         options = parser_apply.parse(args)
+    else:
+        raise ParseError(f'Unknown subcommand {mode!r}: '
+                         f'topup subcommand should be fit or apply')
     if not options:
         return
     if options.help:
@@ -56,11 +61,8 @@ def _cli(args):
 
     if mode == 'fit':
         main_fit(options)
-    elif mode == 'apply':
-        main_apply(options)
     else:
-        raise ParseError('topup subcommand should be fit or apply but got ',
-                         mode)
+        main_apply(options)
 
 
 def downsample(x, aff_in, vx_out):
@@ -122,11 +124,17 @@ def get_readout(readout, affine, shape):
     if readout is None:
         readout = py.argmax(shape)
     else:
+        readout_name = readout
         readout = readout.lower()
         for i, l in enumerate(layout):
             if l in readout:
                 readout = i
                 break
+        else:
+            raise ValueError(
+                f'Readout direction {readout_name!r} (-r) does not match '
+                f'any axis of the image layout {layout.upper()}. '
+                f'Use one of the letters L/R, A/P, I/S (e.g. -r lr, ap, is).')
     print(f'Layout: {layout.upper()} | readout direction: {layout[readout].upper()}')
     if readout > 0:
         readout = readout - dim
@@ -139,8 +147,22 @@ def ras_to_layout(x, affine):
     return [x[i] for i in ras_to_layout]
 
 
-def get_kernel(kernel, affine, shape, level):
-    """Convert the provided kernel size (RAS mm or pct) to native voxels"""
+def get_kernel(kernel, affine, shape, affine0=None):
+    """Convert the provided kernel size (RAS mm, pct or vox) to native voxels
+
+    Parameters
+    ----------
+    kernel : list[float or str]
+        Kernel size, optionally followed by a unit {'vox', 'mm', 'pct'}
+    affine : tensor
+        Orientation matrix of the current (possibly downsampled) grid
+    shape : list[int]
+        Shape of the current (possibly downsampled) grid
+    affine0 : tensor, optional
+        Orientation matrix of the original (full-resolution) grid.
+        Kernel sizes expressed in voxels refer to voxels of this grid.
+        Default: `affine`.
+    """
     dim = affine.shape[-1] - 1
     kernel = py.make_list(kernel)
     unit = 'pct'
@@ -148,8 +170,10 @@ def get_kernel(kernel, affine, shape, level):
         *kernel, unit = kernel
     kernel = py.make_list(kernel, dim)
     unit = unit.lower()
-    if unit[0] == 'v':  # voxels
-        kernel = [p / 2**level for p in kernel]
+    if unit[0] == 'v':  # voxels of the original (full-resolution) grid
+        vx = spatial.voxel_size(affine).tolist()
+        vx0 = vx if affine0 is None else spatial.voxel_size(affine0).tolist()
+        kernel = [p * v0 / v for p, v0, v in zip(kernel, vx0, vx)]
     elif unit in ('m', 'mm', 'cm', 'um'):  # assume RAS orientation
         factor = (1e-3 if unit == 'um' else
                   1e1 if unit == 'cm' else
@@ -234,14 +258,15 @@ def main_fit(options):
         scl = py.prod(d00.shape) / py.prod(d0.shape)
         penalty = penalty * scl
 
-        kernel = get_kernel(options.kernel, aff, d0.shape[-dim:], dwn)
+        kernel = get_kernel(options.kernel, aff, d0.shape[-dim:], f0.affine)
 
         # prepare loss
         if options.loss == 'mse':
             prm0, _ = estimate_noise(d0)
             prm1, _ = estimate_noise(d1)
             sd = ((prm0['sd'].log() + prm1['sd'].log())/2).exp()
-            print(sd.item())
+            if options.verbose > 1:
+                print(f'Noise SD: {sd.item()}')
             loss = MSE(lam=1/(sd*sd), dim=dim)
         elif options.loss == 'lncc':
             loss = LNCC(dim=dim, patch=kernel)
@@ -337,7 +362,8 @@ def main_apply(options):
         else:
             jac = None
             if options.modulation:
-                jac = spatial.diff1d(phi, dim=readout, bound='dct2', side='c')
+                # readout axis was moved to the last dimension
+                jac = spatial.diff1d(phi, dim=-1, bound='dct2', side='c')
                 jac += 1
         phi = spatial.add_identity_grid_(phi.unsqueeze(-1)).squeeze(-1)
 
@@ -352,7 +378,8 @@ def main_apply(options):
         else:
             jac = None
             if options.modulation:
-                jac = spatial.diff1d(phi, dim=readout, bound='dct2', side='c')
+                # readout axis was moved to the last dimension
+                jac = spatial.diff1d(phi, dim=-1, bound='dct2', side='c')
                 jac += 1
         phi = spatial.add_identity_grid_(phi.unsqueeze(-1)).squeeze(-1)
 

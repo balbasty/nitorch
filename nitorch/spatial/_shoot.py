@@ -4,6 +4,7 @@ from nitorch.core import py, utils, linalg, fft
 from ._finite_differences import diff
 from ._regularisers import regulariser, regulariser_grid
 from ._grid import identity_grid, grid_pull, grid_push
+from ._grid_inv import grid_inv, check_inversion
 
 _default_absolute = 1e-4
 _default_membrane = 1e-3
@@ -11,65 +12,16 @@ _default_bending = 0.2
 _default_lame = (0.05, 0.2)
 
 
-@torch.jit.script
-def _det2(A):
-    dt = A[0, 0] * A[1, 1] - A[0, 1] * A[1, 0]
-    return dt
-
-
-@torch.jit.script
-def _det3(A):
-    dt = A[0, 0] * (A[1, 1] * A[2, 2] - A[1, 2] * A[2, 1]) + \
-         A[0, 1] * (A[1, 2] * A[2, 0] - A[1, 0] * A[2, 2]) + \
-         A[0, 2] * (A[1, 0] * A[2, 1] - A[1, 1] * A[2, 0])
-    return dt
-
-
-@torch.jit.script
-def _inv2(A):
-    F = torch.empty_like(A)
-    F[0, 0] = A[1, 1]
-    F[1, 1] = A[0, 0]
-    F[0, 1] = -A[1, 0]
-    F[1, 0] = -A[0, 1]
-    dt = _det2(A)
-    Aabs = A.reshape((-1,) + A.shape[2:]).abs()
-    rnge = Aabs.max(dim=0).values - Aabs.min(dim=0).values
-    dt += rnge * 1E-12
-    F /= dt[None, None]
-    return F
-
-
-@torch.jit.script
-def _inv3(A):
-    F = torch.empty_like(A)
-    F[0, 0] = A[1, 1] * A[2, 2] - A[1, 2] * A[2, 1]
-    F[1, 1] = A[0, 0] * A[2, 2] - A[0, 2] * A[2, 0]
-    F[2, 2] = A[0, 0] * A[1, 1] - A[0, 1] * A[1, 0]
-    F[0, 1] = A[0, 2] * A[2, 1] - A[0, 1] * A[2, 2]
-    F[0, 2] = A[0, 1] * A[1, 2] - A[0, 2] * A[1, 1]
-    F[1, 0] = A[1, 2] * A[2, 0] - A[1, 0] * A[2, 2]
-    F[1, 2] = A[1, 0] * A[0, 2] - A[1, 2] * A[0, 0]
-    F[2, 0] = A[2, 1] * A[1, 0] - A[2, 0] * A[1, 1]
-    F[2, 1] = A[2, 0] * A[0, 1] - A[2, 1] * A[0, 0]
-    dt = _det3(A)
-    Aabs = A.reshape((-1,) + A.shape[2:]).abs()
-    rnge = Aabs.max(dim=0).values - Aabs.min(dim=0).values
-    dt += rnge * 1E-12
-    F /= dt[None, None]
-    return F
-
-
 def _inv(A):
-    A = utils.movedim(A, [-2, -1], [0, 1])
-    if len(A) == 3:
-        A = _inv3(A)
-    elif len(A) == 2:
-        A = _inv2(A)
-    else:
+    """Inverse of a field of small (D <= 3) matrices, with a determinant
+    slightly regularised by the range of the matrix entries."""
+    if A.shape[-1] not in (2, 3):
         raise NotImplementedError
-    A = utils.movedim(A, [0, 1], [-2, -1])
-    return A
+    dt = linalg.small_det(A)
+    Aabs = A.reshape(A.shape[:-2] + (-1,)).abs()
+    rnge = Aabs.max(dim=-1).values - Aabs.min(dim=-1).values
+    dt += rnge * 1E-12
+    return linalg.small_adj(A).div_(dt[..., None, None])
 
 
 def greens(shape, absolute=_default_absolute, membrane=_default_membrane,
@@ -132,23 +84,21 @@ def greens(shape, absolute=_default_absolute, membrane=_default_membrane,
     else:
         kernel = torch.zeros([*shape, 1, 1], **backend)
 
-    # only use center to generate kernel
-    if bending:
-        subkernel = kernel[tuple(slice(s//2-2, s//2+3) for s in shape)]
-        subsize = 5
-    else:
-        subkernel = kernel[tuple(slice(s//2-1, s//2+2) for s in shape)]
-        subsize = 3
-
-    # generate kernel
+    # generate kernel: impulse response of the regulariser, computed
+    # on a patch around the center (the stencil's support) along
+    # dimensions that are at least as large as the stencil, and on the
+    # full extent along smaller dimensions, which wrap around.
+    subsize = 5 if bending else 3
+    patch = tuple(slice(s//2 - subsize//2, s//2 + subsize//2 + 1)
+                  if s >= subsize else slice(None) for s in shape)
+    subkernel = kernel[patch]
+    center = tuple(subsize//2 if s >= subsize else s//2 for s in shape)
     if lame1 or lame2:
         for d in range(dim):
-            center = (subsize//2,)*dim + (d, d)
-            subkernel[center] = 1
+            subkernel[center + (d, d)] = 1
             subkernel[..., :, d] = regulariser_grid(subkernel[..., :, d], **prm)
     else:
-        center = (subsize//2,)*dim
-        subkernel[center] = 1
+        subkernel[center + (0, 0)] = 1
         subkernel[..., 0, 0] = regulariser(subkernel[None, ..., 0, 0], **prm, dim=dim)[0]
 
     kernel = fft.ifftshift(kernel, dim=range(dim))
@@ -293,8 +243,9 @@ def shoot(
     steps=8,
     fast=True,
     verbose=False,
+    inversion='default',
 ):
-    """Exponentiate a velocity field by geodesic shooting.
+    r"""Exponentiate a velocity field by geodesic shooting.
 
     Notes
     -----
@@ -331,6 +282,29 @@ def shoot(
         If True, use a faster integration scheme, which may induce
         some numerical error (the energy is not exactly preserved
         along time). Else, use the slower but more precise scheme.
+    verbose : bool, default=False
+        Print the energy at each time step.
+    inversion : {'default', 'push', 'newton'}, default='default'
+        How the forward transform (`grid`) is computed.
+
+        - 'default': accumulate the small inverse steps by
+          right-composition, $\psi \gets \psi \circ (id - v_t/T)$.
+          This first-order scheme interpolates the accumulated
+          transform at every step, so `grid` is less accurate than
+          `igrid`, and the two are not exactly inverse of each other.
+        - 'push', 'newton': only the inverse transform `igrid`
+          ($\varphi$, which is integrated more accurately) is
+          integrated, and `grid` is its numerical inverse
+          `grid_inv(igrid, method=inversion)`. 'push' (push + count +
+          regularised fill) is robust to steep warps; 'newton' refines
+          it with a few regularised Gauss-Newton steps and is the most
+          inverse-consistent. Both are slower than 'default'
+          (at 64^3, push and newton take about 2.5x and 13x the time
+          of the default shooting with `return_inverse=True`).
+
+        The numerical inversion is not differentiable: 'push' and
+        'newton' cannot be backpropagated through (use them without
+        grad, or under `torch.no_grad()`). 'default' is differentiable.
 
     Returns
     -------
@@ -354,6 +328,9 @@ def shoot(
     # and was distributed as part of [SPM](https://www.fil.ion.ucl.ac.uk/spm)
     # under the GNU General Public Licence (version >= 2).
 
+    inversion = check_inversion(inversion)
+    invert = inversion != 'default'
+
     vel = torch.as_tensor(vel)
     backend = utils.backend(vel)
     dim = vel.shape[-1]
@@ -374,8 +351,17 @@ def shoot(
     id = identity_grid(spatial, **backend)
     mom = mom0 = regulariser_grid(vel, **prm, bound='dft')
     vel = vel / steps
-    disp = -vel
-    if return_inverse or not fast:
+    # the inverse is needed by the exact scheme, and to compute the
+    # forward transform by inversion
+    need_inverse = return_inverse or not fast or invert
+    # With the TS backend, grid_pull returns a view created inside a
+    # custom autograd Function, which autograd forbids modifying in
+    # place (issue #171). Use out-of-place ops when building a graph;
+    # they give the same values as the in-place ones.
+    inplace = not (torch.is_grad_enabled() and
+                   (vel.requires_grad or greens.requires_grad))
+    disp = None if invert else -vel
+    if need_inverse:
         idisp = vel.clone()
 
     for i in range(1, abs(steps)):
@@ -403,14 +389,20 @@ def shoot(
         # $\psi \gets \psi \circ (id - \tfrac{1}{T} v)$
         # JA: I found that simply using
         # $\psi \gets \psi - \tfrac{1}{T} (D \psi) v$ was not so stable.
-        disp = _pull_grid(disp, id - vel, **pull_prm).sub_(vel)
-        if return_inverse or not fast:
+        if not invert:
+            disp = _pull_grid(disp, id - vel, **pull_prm)
+            disp = disp.sub_(vel) if inplace else disp - vel
+        if need_inverse:
             idisp += _pull_grid(vel, id + idisp, **pull_prm)
 
     if verbose:
         print('')
+    if invert:
+        # $\psi \gets \varphi^{-1}$
+        jac = mom = mom0 = vel = greens = None  # free integration buffers
+        disp = grid_inv(idisp, type='disp', bound='dft', method=inversion)
     if not displacement:
-        disp += id
+        disp = disp.add_(id) if inplace else disp + id
         if return_inverse:
             idisp += id
     return (disp, idisp) if return_inverse else disp
@@ -452,35 +444,44 @@ def shoot(
 
 
 class _ApproximateShoot(torch.autograd.Function):
+    """Geodesic shooting with an approximate backward pass.
+
+    Positional arguments follow `shoot_approx` / `shoot`:
+    (vel, greens, absolute, membrane, bending, lame, factor, voxel_size,
+     return_inverse, displacement, steps, fast, verbose)
+
+    Since `shoot` returns phi ~= id - v and iphi ~= id + v, the gradient
+    is approximated by `-push(g, phi) + ig`.
+    """
 
     @staticmethod
-    def forward(ctx, *args):
-        has_inverse = args[7]
-        displacement = args[8]
-        outputs = shoot(*args)
-        if has_inverse:
-            # forward + inverse (only save forward)
-            ctx.save_for_backward(outputs[0])
-        else:
-            # forward only
-            ctx.save_for_backward(outputs)
-        ctx.args = {'nb_args': len(args),
-                    'displacement': displacement,
-                    'inverse': has_inverse}
+    def forward(ctx, vel, greens, absolute, membrane, bending, lame, factor,
+                voxel_size, return_inverse, displacement, steps, fast,
+                verbose):
+        outputs = shoot(vel, greens, absolute, membrane, bending, lame,
+                        factor, voxel_size, return_inverse, displacement,
+                        steps, fast, verbose)
+        grid = outputs[0] if return_inverse else outputs
+        if displacement:
+            grid = grid + identity_grid(grid.shape[-grid.shape[-1]-1:-1],
+                                        **utils.backend(grid))
+        # only save the forward transform (as a coordinate grid)
+        ctx.save_for_backward(grid)
+        ctx.inverse = return_inverse
         return outputs
 
     @staticmethod
-    def backward(ctx, grad_output):
+    def backward(ctx, *grad_outputs):
         grid, = ctx.saved_tensors
-        if ctx.args['inverse']:
-            grad_output, igrad_output = grad_output
+        grad_output = grad_outputs[0]
+        igrad_output = grad_outputs[1] if ctx.inverse else None
         pull_prm = dict(bound='dft', interpolation=1, extrapolate=True)
-        grad = _push_grid(grad_output, grid, **pull_prm)
-        if ctx.args['inverse']:
-            grad -= igrad_output
-        output = [None] * ctx.args['nb_args']
-        output[0] = grad
-        return tuple(output)
+        grad = None
+        if grad_output is not None:
+            grad = _push_grid(grad_output, grid, **pull_prm).neg_()
+        if igrad_output is not None:
+            grad = igrad_output.clone() if grad is None else grad.add_(igrad_output)
+        return (grad,) + (None,) * 12
 
 
 def shoot_approx(vel, greens=None,

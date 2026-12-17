@@ -1709,6 +1709,27 @@ def affine_rmdiv(a, b):
     return affine_matmul(a, affine_inv(b))
 
 
+def _resize_shape_single(inshp, factor, anchor):
+    """Output size of a resized dimension (when the shape is not given).
+
+    * 'c' / 'e' : `floor(N * f)`
+    * 'f' / 'l' : `floor((N - 1) * f) + 1`, so that the last (resp. first)
+      output voxel stays inside the input field of view.
+
+    `N * f` (resp. `(N - 1) * f`) is rounded to the nearest integer when
+    it is within 1e-6 of it, to guard against floating point error.
+    """
+    def _floor(x):
+        if abs(x - round(x)) < 1e-6:
+            return int(round(x))
+        return int(math.floor(x))
+
+    anchor = anchor[0].lower()
+    if anchor in ('f', 'l'):
+        return max(1, _floor((inshp - 1) * factor) + 1)
+    return max(1, _floor(inshp * factor))
+
+
 def affine_resize(affine, shape, factor, anchor='c', shape_out=None):
     """Update an affine matrix according to a resizing of the lattice.
 
@@ -1724,8 +1745,10 @@ def affine_resize(affine, shape, factor, anchor='c', shape_out=None):
     factor (and eventually truncated), and two anchor points are used
     to determine the voxel size (neurite's behavior corresponds to 'c').
     In cases 'f' and 'l', a single anchor point is used so that the voxel
-    size is exactly divided by the zoom factor. This case with an integer
-    factor corresponds to subslicing the volume (e.g., vol[::f, ::f, ::f]).
+    size is exactly divided by the zoom factor, and the output shape is
+    `floor((N-1)*f) + 1`, so that the last (resp. first) output voxel
+    stays inside the input field of view. This case with factor `1/k`
+    (k integer) corresponds to subslicing the volume (e.g., vol[::k]).
 
     Parameters
     ----------
@@ -1739,6 +1762,10 @@ def affine_resize(affine, shape, factor, anchor='c', shape_out=None):
         * < 1 : smaller image <-> larger voxels
     anchor : {'centers', 'edges', 'first', 'last'} or list, default='centers'
         Anchor points.
+    shape_out : (ndim,) sequence[int], optional
+        Output shape. By default, `floor(N*f)` for 'centers'/'edges'
+        and `floor((N-1)*f) + 1` for 'first'/'last' (same rule as
+        `resize`).
 
     Returns
     -------
@@ -1758,7 +1785,8 @@ def affine_resize(affine, shape, factor, anchor='c', shape_out=None):
 
     # compute output shape
     if shape_out is None:
-        shape_out = [max(1, int(round(s * f))) for s, f in zip(shape, factor)]
+        shape_out = [_resize_shape_single(s, f, a)
+                     for s, f, a in zip(shape, factor, anchor)]
 
     # compute shift and scale in each dimension
     shifts = []
@@ -2086,8 +2114,10 @@ def affine_conv(affine, shape, kernel_size, stride=1, padding=0,
         Kernel size
     stride : int or sequence[int], default=1
         Strides (= step size when moving the kernel)
-    padding : int or sequence[int], default=0
-        Amount of padding added to (both sides of) the input
+    padding : int or sequence[int or (int, int)], default=0
+        Amount of padding added to (both sides of) the input.
+        A per-dimension pair `(low, high)` gives the padding on each
+        side (only for non-transposed convolutions).
     output_padding : int or sequence[int], default=0
         Additional size added to (the bottom/right) side of each
         dimension in the output shape. Only used if `transposed is True`.
@@ -2130,14 +2160,24 @@ def affine_conv(affine, shape, kernel_size, stride=1, padding=0,
                 raise ValueError('Cannot compute automatic padding '
                                  'for even-sized kernels.')
             Pi = D * (K // 2)
+        if isinstance(Pi, (list, tuple)):
+            if transposed:
+                raise ValueError('Asymmetric padding not supported for '
+                                 'transposed convolutions.')
+            Plo, Phi = Pi
+        else:
+            Plo = Phi = Pi
         if transposed:
             oshape += [(L - 1) * S - 2 * Pi + D * (K - 1) + Po + 1]
             scale += [1/S]
-            offset += [(Pi - (K-1)/2)/S]
+            # inverse of the forward map below: j = (i + P - D*(K-1)/2) / S
+            offset += [(Pi - D*(K-1)/2)/S]
         else:
-            oshape += [math.floor((L + 2 * Pi - D * (K - 1) - 1) / S + 1)]
+            oshape += [math.floor((L + Plo + Phi - D * (K - 1) - 1) / S + 1)]
             scale += [S]
-            offset += [(K-1)/2 - Pi]
+            # output voxel j covers input voxels j*S - Plo + D*k,
+            # k = 0..K-1, whose centre is j*S - Plo + D*(K-1)/2
+            offset += [D*(K-1)/2 - Plo]
 
     # build voxel-to-voxel transformation matrix
     lin = torch.diag(torch.as_tensor(scale, **info))
@@ -2594,8 +2634,10 @@ def compute_fov(mat, affines, shapes, pad=0, pad_unit='%'):
         Input shapes
     pad : [sequence of] float, default=0
         Amount of padding (or cropping) to add to the bounding box.
-    pad_unit : [sequence of] {'mm', '%'}, default='%'
-        Unit of the padding/cropping.
+    pad_unit : {'mm', 'vox', '%'}, default='%'
+        Unit of the padding/cropping. With '%', a percentage of the
+        bounding box size (split between both sides). Any other unit
+        than 'vox' or '%' is interpreted as millimetres.
 
     Returns
     -------
@@ -2609,8 +2651,8 @@ def compute_fov(mat, affines, shapes, pad=0, pad_unit='%'):
     backend = dict(device=mat.device, dtype=mat.dtype)
     affines = utils.as_tensor(affines, **backend)
     shapes = utils.as_tensor(shapes, **backend)
-    affines.reshape([-1, *affines.shape[-2:]])
-    shapes.reshape([-1, shapes.shape[-1]])
+    affines = affines.reshape([-1, *affines.shape[-2:]])
+    shapes = shapes.reshape([-1, shapes.shape[-1]])
     shapes = shapes.expand([len(affines), shapes.shape[-1]])
     dim = mat.shape[-1] - 1
 
@@ -2628,9 +2670,12 @@ def compute_fov(mat, affines, shapes, pad=0, pad_unit='%'):
     if pad is None:
         pad = 0
     pad = utils.make_vector(pad, dim, **backend)
-    if pad_unit == '%':
+    if pad_unit in ('%', 'pct'):
         pad = pad / 100.
         pad = pad * (mx - mn) / 2.
+    elif pad_unit not in ('vox', 'voxel', 'voxels'):
+        # millimetres -> voxels of the output space
+        pad = pad / voxel_size(mat)
     mx = mx + pad
     mn = mn - pad
     return mn, mx
@@ -2666,11 +2711,16 @@ def fov_max(mat, affines, shapes, pad=0, pad_unit='%'):
     mn, mx = compute_fov(mat, affines, shapes, pad=pad, pad_unit=pad_unit)
 
     # make it integer and adapt orientation matrix
-    mx = torch.ceil(mx)
-    mn = torch.floor(mn)
+    # (with some tolerance, so that round-off errors -- or the
+    # approximate `affine_mean` -- do not add a voxel)
+    tol = 1e-2
+    mx = torch.ceil(mx - tol)
+    mn = torch.floor(mn + tol)
     shape = (mx - mn + 1).long()
-    # M = mn - 1
-    M = mn
+    # `compute_fov` uses one-based voxel coordinates (corners are at
+    # 1 and N), so the first voxel of the bounding box is at `mn - 1`
+    # in zero-based coordinates.
+    M = mn - 1
     M = torch.cat((torch.eye(dim, **backend), M[:, None]), dim=1)
     M = affine_make_homogeneous(as_euclidean(M))
     mat = torch.matmul(mat, M)

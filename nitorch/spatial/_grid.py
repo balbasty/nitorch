@@ -7,10 +7,10 @@ from nitorch.core.utils import make_vector
 from nitorch.core.py import make_list, prod
 from nitorch._C.grid import (
     GridPull, GridPush, GridCount, GridGrad,
-    BoundType, InterpolationType,
+    BoundType, InterpolationType, COMPILED_BACKEND,
     SplineCoeff, SplineCoeffND
 )
-from ._affine import affine_resize, affine_lmdiv
+from ._affine import affine_resize, affine_lmdiv, _resize_shape_single
 from ._finite_differences import diff
 
 
@@ -99,6 +99,11 @@ def _preproc(grid, input=None, mode=None):
             /!\ This *can* trigger large allocations /!\
     """
     dim = grid.shape[-1]
+    if grid.dim() < dim + 1:
+        # fewer output spatial dimensions than `dim`: left-pad them with
+        # singletons (what the TorchScript kernels do implicitly; the
+        # compiled ones require it)
+        grid = grid.reshape([*([1] * (dim + 1 - grid.dim())), *grid.shape])
     if input is None:
         spatial = grid.shape[-dim-1:-1]
         batch = grid.shape[:-dim-1]
@@ -121,6 +126,11 @@ def _preproc(grid, input=None, mode=None):
     grid = grid.reshape([-1, *grid_spatial, dim])
     input = input.expand([*batch, channel or 1, *input_spatial])
     input = input.reshape([-1, channel or 1, *input_spatial])
+    if (COMPILED_BACKEND == 'C' and input.dtype.is_floating_point
+            and grid.dtype != input.dtype):
+        # the compiled kernels require a common dtype; the output has the
+        # dtype of the input, as with the TorchScript kernels
+        grid = grid.to(input.dtype)
 
     out_channel = [channel] if channel else ([1] if batch else [])
     info = dict(batch=batch, channel=out_channel, dim=dim)
@@ -191,7 +201,7 @@ def grid_pull(input, grid, interpolation='linear', bound='zero',
         for label in input.unique():
             soft = (input == label).to(grid.dtype)
             if prefilter:
-                input = spline_coeff_nd(soft, interpolation=interpolation,
+                soft = spline_coeff_nd(soft, interpolation=interpolation,
                                         bound=bound, dim=dim, inplace=True)
             soft = GridPull.apply(soft, grid, interpolation, bound, extrapolate)
             out[soft > pmax] = label
@@ -657,9 +667,12 @@ def resize(image, factor=None, shape=None, affine=None, anchor='c',
           zoom factor (and eventually truncated), and two anchor points
           are used to determine the voxel size.
         * In cases 'f' and 'l', a single anchor point is used so that
-          the voxel size is exactly divided by the zoom factor.
-          This case with an integer factor corresponds to subslicing
-          the volume (e.g., `vol[::f, ::f, ::f]`).
+          the voxel size is exactly divided by the zoom factor, and
+          (unless `shape` is provided) the output shape is
+          `floor((N-1)*f) + 1`, so that the last (resp. first) output
+          voxel stays inside the input field of view.
+          With a factor `1/k` (k integer), this case corresponds to
+          subslicing the volume (e.g., `vol[::k, ::k, ::k]`).
         * A list of anchors (one per dimension) can also be provided.
     dim : int, optional
         Number of spatial dimensions.
@@ -695,7 +708,8 @@ def resize(image, factor=None, shape=None, affine=None, anchor='c',
     return_trf = kwargs.pop('_return_trf', False)  # hidden option
 
     # compute output shape
-    outshape = [o or max(1, int(i*f)) for i, o, f in zip(inshape, outshape, factor)]
+    outshape = [o or (_resize_shape_single(i, f, a) if f else None)
+                for i, o, f, a in zip(inshape, outshape, factor, anchor)]
     if any(not s for s in outshape):
         raise ValueError('Either factor or shape must be set in '
                          'all dimensions')
@@ -795,14 +809,22 @@ def resize_grid(grid, factor=None, shape=None, type='grid',
           zoom factor (and eventually truncated), and two anchor points
           are used to determine the voxel size.
         * In cases 'f' and 'l', a single anchor point is used so that
-          the voxel size is exactly divided by the zoom factor.
-          This case with an integer factor corresponds to subslicing
-          the volume (e.g., `vol[::f, ::f, ::f]`).
+          the voxel size is exactly divided by the zoom factor, and
+          (unless `shape` is provided) the output shape is
+          `floor((N-1)*f) + 1`, so that the last (resp. first) output
+          voxel stays inside the input field of view.
+          With a factor `1/k` (k integer), this case corresponds to
+          subslicing the volume (e.g., `vol[::k, ::k, ::k]`).
         * A list of anchors (one per dimension) can also be provided.
     **kwargs
         Parameters of `grid_pull`.
-        Note that here, `prefilter=True` by default, whereas in
-        `grid_pull`, `prefilter=False` by default.
+        Note that here, `prefilter=True`, `bound='dct2'` and
+        `extrapolate=True` by default, whereas in `grid_pull`,
+        `prefilter=False`, `bound='zero'` and `extrapolate=False` by
+        default. This matters for samples that fall outside of the
+        input field of view (e.g., up to half a voxel with
+        `anchor='edges'` when upsampling), which would otherwise be
+        zeroed.
 
     Returns
     -------
@@ -815,8 +837,10 @@ def resize_grid(grid, factor=None, shape=None, type='grid',
     # resize grid
     kwargs['_return_trf'] = True
     kwargs.setdefault('prefilter', True)
+    kwargs.setdefault('bound', 'dct2')
+    kwargs.setdefault('extrapolate', True)
     ndim = grid.shape[-1]
-    *spatial, _ = grid.shape[-ndim-1:-1]
+    spatial = grid.shape[-ndim-1:-1]
     batch = grid.shape[:-ndim-1]
     if len(batch) == 0:
         grid = grid[None]
@@ -825,6 +849,13 @@ def resize_grid(grid, factor=None, shape=None, type='grid',
     if affine is not None:
         affine = affine.expand([*batch, *affine.shape[-2:]])
         affine = affine.reshape([-1, *affine.shape[-2:]])
+    is_grid = type[0].lower() == 'g'
+    if is_grid:
+        # Resize transformation grids as displacement fields, so that
+        # boundary conditions / extrapolation (e.g. dct2) act on the
+        # displacement only and do not reflect absolute coordinates.
+        grid = grid - identity_grid(spatial, dtype=grid.dtype,
+                                    device=grid.device)
     grid = utils.last2channel(grid)
     outputs = resize(grid, factor, shape, affine, *args, **kwargs)
     if affine is not None:
@@ -836,16 +867,19 @@ def resize_grid(grid, factor=None, shape=None, type='grid',
     # rescale each component
     # scales and shifts map resized coordinates to original coordinates:
     #   original = scale * resized + shift
-    # here we want to transform original coordinates into resized ones:
-    #   resized = (original - shift) / scale
+    # here we want to transform original displacements into resized ones:
+    #   resized = original / scale
     grids = []
-    for d, (scl, shft) in enumerate(zip(scales, shifts)):
+    for d, scl in enumerate(scales):
         grid1 = utils.slice_tensor(grid, d, dim=-1)
-        if type[0].lower() == 'g':
-            grid1 = grid1 - shft
         grid1 = grid1 / scl
         grids.append(grid1)
     grid = torch.stack(grids, -1)
+    if is_grid:
+        # the identity in the original space maps to the identity
+        # in the resized space: (scale * resized + shift - shift) / scale
+        grid = grid + identity_grid(grid.shape[-ndim-1:-1], dtype=grid.dtype,
+                                    device=grid.device)
 
     grid = grid.reshape([*batch, *grid.shape[-ndim-1:]])
 

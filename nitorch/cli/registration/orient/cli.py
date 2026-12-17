@@ -6,7 +6,7 @@ import sys
 
 
 def cli(args=None):
-    f"""Command-line interface for `niorient`
+    f"""Command-line interface for `nitorch orient`
     
     {help}
     
@@ -18,12 +18,14 @@ def cli(args=None):
     except ParseError as e:
         print(help)
         print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
     except Exception as e:
         print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
 
 
 def _cli(args):
-    """Command-line interface for `niorient` without exception handling"""
+    """Command-line interface for `nitorch orient` without exception handling"""
     args = args or sys.argv[1:]
 
     options = parse(args)
@@ -31,7 +33,8 @@ def _cli(args):
         return
 
     options.output = make_list(options.output, len(options.files))
-    options.transform = make_list(options.transform, len(options.files))
+    options.transform = make_list(options.transform or [None],
+                                  len(options.files))
     for fname, ofname, otname in zip(options.files,
                                      options.output,
                                      options.transform):

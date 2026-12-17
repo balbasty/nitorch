@@ -4,9 +4,11 @@ from . import autoreg
 from . import compose
 from . import orient
 from . import meanspace
+from . import optinorm
 from . import register
 from . import reorient
 from . import reslice
 from . import resize
+from . import simplereg
 from . import vopt
 from . import vexp

@@ -5,7 +5,7 @@ import sys
 
 
 def cli(args=None):
-    f"""Command-line interface for `nichunk`
+    f"""Command-line interface for `extract_patches`
     
     {help}
     
@@ -17,12 +17,14 @@ def cli(args=None):
     except ParseError as e:
         print(help)
         print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
     except Exception as e:
         print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
 
 
 def _cli(args):
-    """Command-line interface for `nichunk` without exception handling"""
+    """Command-line interface for `extract_patches` without exception handling"""
     args = args or sys.argv[1:]
 
     options = parse(args)

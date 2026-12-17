@@ -18,12 +18,14 @@ def cli(args=None):
     except ParseError as e:
         print(help)
         print(f'[ERROR] {str(e)}', file=sys.stderr)
-    # except Exception as e:
-    #     print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
 
 
 def _cli(args):
-    """Command-line interface for `niinfo` without exception handling"""
+    """Command-line interface for `convert` without exception handling"""
     args = args or sys.argv[1:]
 
     options = parse(args)

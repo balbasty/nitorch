@@ -21,7 +21,7 @@ usage:
     -dt, --dtype DTYPE           Output data type (default: same)
     -c, --casting CAST           Casting type (default: unsafe) 
                                     unsafe, rescale, rescale_zero
-    -m, --metadata KEY=VAL       List of (key, value) pairs.
+    -m, --meta, --metadata KEY=VAL  List of (key, value) pairs.
     -f,--format FMT              Format name (default: guessed from extension)
     -o, --output *FILES          Output filenames (default: {dir}/{base}{ext})
     
@@ -49,17 +49,20 @@ def parse(args):
 
     struct = Convert()
 
+    # `--` ends option parsing: what follows are input files
+    args, files_after_dd = cli.split_double_dash(args)
     struct.files = []
     while cli.next_isvalue(args):
         val, *args = args
         struct.files.append(val)
+    struct.files += files_after_dd
 
     while args:
         if cli.next_isvalue(args):
             raise ParseError(f'Value {args[0]} does not seem to belong '
                              f'to a tag.')
         tag, *args = args
-        if tag in ('-m', '--meta'):
+        if tag in ('-m', '--meta', '--metadata'):
             struct.meta = {}
             while cli.next_isvalue(args):
                 val, *args = args

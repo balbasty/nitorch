@@ -4,7 +4,7 @@ from nitorch.core.struct import Structure
 
 
 class Orient(Structure):
-    """Structure that holds parameters of the `nireorient` command"""
+    """Structure that holds parameters of the `nitorch orient` command"""
     files: list = []
     affine: list = 'like'
     layout: str = 'like'
@@ -20,7 +20,8 @@ help = r"""[nitorch] Orient volumes
 !! This command assumes that the orientation matrix in the input file is !!
 !! INCORRECT and must be OVERWRITTEN. The original vox2ras mapping will  !!
 !! be LOST. If you wish to simply change the on-disk layout of the data  !!
-!! and preserve the original world mapping, use `nireorient` instead.    !!
+!! and preserve the original world mapping, use `nitorch reorient`       !!
+!! instead.                                                              !!
 
 The on-disk layout (or orientation) of a volume is the order in which 
 dimensions are stored. A layout can be encoded by a permutation of three 
@@ -30,7 +31,7 @@ letters:
     - S (inferior to Superior) or I (superior to Inferior)
     
 usage:
-    nitorch orient *FILES [-l LAYOUT] [-v *VX] [-c *CTR] [-k FILE] [-o *FILES]
+    nitorch orient *FILES [-l LAYOUT] [-v *VX] [-c *CTR] [-k FILE] [-o *FILES] [-t [*FILES]]
 
     -a, --affine *AFF      Target affine matrix (default: like)
     -l, --layout LAYOUT    Target orientation (default: like)
@@ -38,7 +39,8 @@ usage:
     -c, --center *CTR      Target coordinates of the FOV center (default: like)
     -k, --like FILE        Reference file from which to copy parameters (default: self)
     -o, --output *FILES    Output filenames (default: {dir}/{base}.{layout}{ext})
-    -t, --transform FILE   Output transformation file (default: {dir}/{base}_to_{layout}.lta)
+    -t, --transform [*FILES] Output transformation files (default: none;
+                           if -t is given without value: {dir}/{base}_to_{layout}.lta)
 
     Options a/l/v/c can either receive a value, or one of {self, like}.
     - If 'self', the value of the input file is preserved.
@@ -51,7 +53,7 @@ usage:
 
     To overwrite the affine with a default RAS orientation and a voxel 
     size of [2, 2, 2], use:
-        niorient broken_file.nii.gz -l RAS -c 0 -o 2
+        nitorch orient broken_file.nii.gz -l RAS -c 0 -v 2
 """
 
 
@@ -69,10 +71,13 @@ def parse(args):
 
     struct = Orient()
 
+    # `--` ends option parsing: what follows are input files
+    args, files_after_dd = cli.split_double_dash(args)
     struct.files = []
     while cli.next_isvalue(args):
         val, *args = args
         struct.files.append(val)
+    struct.files += files_after_dd
 
     while args:
         if cli.next_isvalue(args):
@@ -107,6 +112,7 @@ def parse(args):
                     break
                 struct.center.append(float(val))
         elif tag in ('-k', '--like'):
+            cli.check_next_isvalue(args, tag)
             struct.like, *args = args
         elif tag in ('-o', '--output'):
             struct.output = []
@@ -114,7 +120,10 @@ def parse(args):
                 val, *args = args
                 struct.output.append(val)
         elif tag in ('-t', '--transform'):
-            struct.transform = []
+            if not cli.next_isvalue(args):
+                struct.transform = ['{dir}{sep}{base}_to_{layout}.lta']
+            else:
+                struct.transform = []
             while cli.next_isvalue(args):
                 val, *args = args
                 struct.transform.append(val)

@@ -8,20 +8,6 @@ import torch
 from .optionals import numpy as np
 
 
-def _scipy_logm(mat):
-    """Wrap `scipy.linalg.logm`, compatible with old and new scipy.
-
-    scipy < 1.18 returns `(result, errest)` and accepts `disp=False` to
-    suppress its convergence warning; scipy >= 1.18 dropped the `disp`
-    argument entirely and always returns the matrix directly.
-    """
-    from scipy.linalg import logm
-    try:
-        return logm(mat, disp=False)[0]
-    except TypeError:
-        return logm(mat)
-
-
 def matrix_chain_rule(A, G, f):
     """Analytical chain rule for functions of square matrices.
 
@@ -72,6 +58,20 @@ def matrix_chain_rule(A, G, f):
     return f(M)[..., :n, n:]
 
 
+def _scipy_logm_nowarn(x):
+    """scipy.linalg.logm without accuracy warnings (old and new SciPy)."""
+    import warnings
+    from scipy.linalg import logm
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        try:
+            out = logm(x, disp=False)
+        except TypeError:
+            # SciPy >= 1.16 removed `disp` and returns only the matrix
+            return logm(x)
+    return out[0] if isinstance(out, tuple) else out
+
+
 class _LogM(torch.autograd.Function):
     """Autograd implementation of th ematrix logarithm.
 
@@ -81,7 +81,7 @@ class _LogM(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, mat):
-        logm_nowarn = _scipy_logm
+        logm_nowarn = _scipy_logm_nowarn
         if mat.requires_grad:
             ctx.save_for_backward(mat)
         device = mat.device
@@ -95,7 +95,7 @@ class _LogM(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, output_grad):
-        logm_nowarn = _scipy_logm
+        logm_nowarn = _scipy_logm_nowarn
         mat, = ctx.saved_tensors
         device = output_grad.device
         input_complex = output_grad.is_complex()

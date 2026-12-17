@@ -5,7 +5,7 @@ import sys
 
 
 def cli(args=None):
-    f"""Command-line interface for `vexp`
+    f"""Command-line interface for `compose`
     
     {help}
     
@@ -17,12 +17,14 @@ def cli(args=None):
     except ParseError as e:
         print(help)
         print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
     except Exception as e:
         print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
 
 
 def _cli(args):
-    """Command-line interface for `nicrop` without exception handling"""
+    """Command-line interface for `compose` without exception handling"""
     args = args or sys.argv[1:]
 
     options = parse(args)

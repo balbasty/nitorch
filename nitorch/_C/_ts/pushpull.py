@@ -106,7 +106,8 @@ def grid_count(grid, shape: Optional[List[int]], bound: List[int],
     grid_shape = grid.shape[-dim-1:-1]
     if shape is None:
         shape = grid_shape
-    inp = torch.ones([1, 1, *grid_shape], dtype=grid.dtype, device=grid.device)
+    inp = torch.ones([grid.shape[0], 1, *grid_shape],
+                     dtype=grid.dtype, device=grid.device)
     is_iso1 = list_all([order == 1 for order in interpolation])
     if is_iso1:
         if dim == 3:
@@ -160,7 +161,7 @@ def grid_grad(inp, grid, bound: List[int], interpolation: List[int],
 # @torch.jit.script
 def grid_pushgrad(inp, grid, shape: List[int], bound: List[int],
                   interpolation: List[int], extrapolate: int):
-    """ /!\ Used only in backward pass of grid_grad
+    r""" /!\ Used only in backward pass of grid_grad
     inp: (B, C, *spatial_in, D) tensor
     grid: (B, *spatial_in, D) tensor
     shape: List{D}[int], optional
@@ -191,7 +192,7 @@ def grid_pushgrad(inp, grid, shape: List[int], bound: List[int],
 # @torch.jit.script
 def grid_hess(inp, grid, bound: List[int], interpolation: List[int],
               extrapolate: int):
-    """ /!\ Used only in backward pass of grid_grad
+    r""" /!\ Used only in backward pass of grid_grad
     inp: (B, C, *spatial_in) tensor
     grid: (B, *spatial_out, D) tensor
     bound: List{D}[int] tensor

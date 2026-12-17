@@ -1,5 +1,8 @@
 from nitorch import spatial, io
 from nitorch.core import py, dtypes
+from nitorch.io.optionals import nibabel
+if nibabel:
+    from nitorch.io.volumes.babel._compat import mgh_dtypes as get_mgh_dtypes
 import torch
 import os
 
@@ -40,10 +43,9 @@ def convert(inp, meta=None, dtype=None, casting='unsafe', format=None, output=No
     output = output.format(dir=dir or '.', sep=os.sep, base=base, ext=ext)
 
     odtype = meta.get('dtype', None) or f.dtype
-    if ext in ('.mgh', '.mgz'):
-        from nibabel.freesurfer.mghformat import _dtdefs
+    if output.lower().endswith(('.mgh', '.mgz')):
         odtype = dtypes.dtype(odtype)
-        mgh_dtypes = [dtypes.dtype(dt[2]) for dt in _dtdefs]
+        mgh_dtypes = [dtypes.dtype(dt) for dt in get_mgh_dtypes()]
         for mgh_dtype in mgh_dtypes:
             if odtype <= mgh_dtype:
                 odtype = mgh_dtype

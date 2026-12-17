@@ -1,15 +1,18 @@
 import sys
+import shutil
 import torch
 import os.path as op
-from tempfile import NamedTemporaryFile
+from tempfile import mkdtemp
 
 from nitorch.cli.cli import commands
+from nitorch.cli.utils import setup_device as _setup_device
 from nitorch.core.cli import ParseError
 from nitorch import io
-from nitorch.cli.registration.reslice.main import reslice
+# raising variant: errors must propagate to this command
+from nitorch.cli.registration.reslice.main import _reslice as reslice
 from nitorch.spatial import mean_space
 from nitorch.core.py import make_list, fileparts
-from .parser import parser
+from .parser import parser, help
 
 
 def cli(args=None):
@@ -24,51 +27,25 @@ def cli(args=None):
         _cli(args)
     except ParseError as e:
         print(help)
-        print('[ERROR]', e)
-        return
-    # except Exception as e:
-    #     print(f'[ERROR] {str(e)}', file=sys.stderr)
+        print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
 
 
 commands['meanspace'] = cli
 
-help = r"""
-Compute an average "oriented voxel space" from a series of oriented images.
 
-usage:
-    nitorch meanspace --input <path> [--input ...]
+def setup_device(device='cpu', ndevice=None):
+    return _setup_device(device, ndevice, strict=False)
 
-arguments:
-    -i, --input         Affine transform for one pair of images
-                          <fix>   Index (or label) of fixed image
-                          <mov>   Index (or label) of moving image
-                          <path>  Path to an LTA file that warps <mov> to <fix>
-    -o, --output        Path to output transforms (default: {label}_optimal.lta)
-    -l, --log           Minimize L2 in Lie algebra (default: L2 in matrix space)
-    -a, --affine        Assume transforms are all affine (default)
-    -s, --similitude    Assume transforms are all similitude
-    -r, --rigid         Assume transforms are all rigid
 
-example:
-    optimal_affine \
-      -i mtw pdw mtw_to_pdw.lta \
-      -i mtw t1w mtw_to_t1w.lta \
-      -i pdw mtw pdw_to_mtw.lta \
-      -i pdw t1w pdw_to_t1w.lta \
-      -i t1w mtw t1w_to_mtw.lta \
-      -i t1w pdw t1w_to_pdw.lta \
-      -o out/{label}_to_mean.lta
-
-references:
-    "Consistent multi-time-point brain atrophy estimation from the
-    boundary shift integral"
-    Leung, Ridgway, Ourselin, Fox
-    NeuroImage (2011)
-
-    "Symmetric Diffeomorphic Modeling of Longitudinal Structural MRI"
-    Ashburner, Ridgway
-    Front Neurosci. (2012)
-"""
+def _device_args(device):
+    """Device option to forward to `reslice`"""
+    if device.type == 'cuda':
+        return ['--gpu'] + ([str(device.index)] if device.index is not None else [])
+    return ['--cpu']
 
 
 def _cli(args):
@@ -81,13 +58,15 @@ def _cli(args):
         print(help)
         return
 
+    device = setup_device(*options.device)
+
     # get all shape and matrices
     shapes = []
     affines = []
     for path in options.input:
         f = io.map(path)
         shapes += [f.shape[:3]]
-        affines += [f.affine]
+        affines += [torch.as_tensor(f.affine, device=device)]
 
     ndim = max(map(len, shapes))
 
@@ -121,36 +100,46 @@ def _cli(args):
         shapes,
         voxel_size=voxel_size,
         vx_unit=vx_unit,
+        layout=options.layout,
         pad=pad,
         pad_unit=pad_unit
     )
     print(shape)
-    print(affine.numpy())
+    print(affine.cpu().numpy())
 
-    dir, base, ext = fileparts(op.abspath(options.input[0]))
+    # name parts of each input (used to format output names)
+    inputs = [op.abspath(path) for path in options.input]
+    parts = [dict(zip(('dir', 'base', 'ext'), fileparts(path)))
+             for path in inputs]
+    ext = parts[0]['ext']
 
     # write mean space image
     write_meanspace = options.output is not False
+    if not write_meanspace and not options.resliced:
+        return
+    tmpdir = None
     if not write_meanspace:
-        tmp = NamedTemporaryFile("wb", delete=False, suffix=ext)
-        options.output = tmp.name
+        # only needed as a reslicing target: write it to a temporary
+        # directory that is removed once all inputs are resliced
+        tmpdir = mkdtemp()
+        options.output = op.join(tmpdir, 'meanspace' + ext)
 
-    options.output = options.output.format(dir=dir, base=base, ext=ext)
+    options.output = options.output.format(**parts[0])
 
-    io.savef(
-        torch.zeros(shape),
-        options.output,
-        affine=affine
-    )
+    try:
+        io.savef(
+            torch.zeros(shape),
+            options.output,
+            affine=affine.cpu()
+        )
 
-    # write resliced images
-    if options.resliced:
-        for input in options.input:
-            input = op.abspath(input)
-            dir, base, ext = fileparts(input)
-            output = options.resliced.format(dir=dir, base=base, ext=ext)
-            print(output)
-            reslice([input, '-o', output, '-t', options.output])
-
-        if not write_meanspace:
-            tmp.close()
+        # write resliced images
+        if options.resliced:
+            for input, input_parts in zip(inputs, parts):
+                output = options.resliced.format(**input_parts)
+                print(output)
+                reslice([input, '-o', output, '-t', options.output,
+                         *_device_args(device)])
+    finally:
+        if tmpdir is not None:
+            shutil.rmtree(tmpdir, ignore_errors=True)

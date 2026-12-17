@@ -11,6 +11,7 @@ class Vexp(Structure):
     bound: str = 'dft'
     inv: bool = False
     nb_steps: int = 8
+    inversion: str = None
     device: str = 'cpu'
     output: list = '{dir}{sep}{base}.vexp{ext}'
 
@@ -23,6 +24,9 @@ usage:
     -t,   --type TYPE       {d[isplacement], t[ransformation]} (default: d)
     -u,   --unit UNIT       {v[oxel], mm} (default: v)
     -inv, --inverse         Generate the inverse transform (default: false)
+    --inversion METHOD      {default, push, newton}: how the inverse is computed
+                            (default: from <vel>.json, as written by
+                            `register @nonlin svf --inversion`, else default)
     -n,   --nb-steps STEPS  Number of scaling and squaring steps (default: 8)
     -b,   --bound BND       {dft, dct1, dct2, dst1, dst2, zero}, default=dft
     -o,   --output *FILES   Output filenames (default: {dir}/{base}.vexp{ext})
@@ -34,10 +38,13 @@ usage:
 def parse(args):
     struct = Vexp()
 
+    # `--` ends option parsing: what follows are input files
+    args, files_after_dd = cli.split_double_dash(args)
     struct.files = []
     while cli.next_isvalue(args):
         val, *args = args
         struct.files.append(val)
+    struct.files += files_after_dd
 
     while args:
         if cli.next_isvalue(args):
@@ -58,16 +65,20 @@ def parse(args):
             struct.nb_steps, *args = args
             struct.nb_steps = int(struct.nb_steps)
         elif tag in ('-inv', '--inverse'):
-            val = False
+            val = True
             if cli.next_isvalue(args):
                 val, *args = args
-                if val[0] == 'f':
-                    val = False
-                elif val[0] == 't':
-                    val = True
-                else:
-                    val = bool(int(val))
+                val = cli.Conversions.bool(val)
+                if not isinstance(val, bool):
+                    raise ParseError(f'Expected a boolean after {tag}, '
+                                     f'got {val}')
             struct.inv = val
+        elif tag == '--inversion':
+            cli.check_next_isvalue(args, tag)
+            struct.inversion, *args = args
+            if struct.inversion not in ('default', 'push', 'newton'):
+                raise ParseError(f'{tag} expects one of default, push, '
+                                 f'newton, got {struct.inversion}')
         elif tag in ('-o', '--output'):
             struct.output = []
             while cli.next_isvalue(args):

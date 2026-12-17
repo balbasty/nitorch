@@ -7,17 +7,17 @@ import torch
 class LBFGS(FirstOrder):
     """Limited memory BFGS"""
 
-    def __init__(self, max_iter=20, history=100, lr=1, wolfe=None, **kwargs):
+    def __init__(self, lr=1, max_iter=20, history=100, wolfe=None, **kwargs):
         """
 
         Parameters
         ----------
+        lr : float, default=1
+            Learning rate
         max_iter : int, default=20
             Maximum number of iterations
         history : int, default=5
             Number of past gradients stored in memory
-        lr : float, default=1
-            Learning rate
         wolfe : dict(c1=1e-4, c2=0.9, max_iter=25, tol=1e-9)
             Options for the Wolfe line search
         """
@@ -65,16 +65,23 @@ class LBFGS(FirstOrder):
                 return closure_ls(param.add(delta, alpha=x), *a, **k)
             step, loss, grad = self.wolfe(
                 0, closure1, delta=delta, loss=loss, grad=grad)
-            closure(param)  # to plot stuff / update loss state
+            # apply the step with the same operation as the trials, so that
+            # the parameters are bitwise those at which `loss` and `grad`
+            # were evaluated
+            param.add_(delta, alpha=step)
             delta.mul_(step)
             self.lr *= step
+            self.update_state(grad, delta)
+            # Line-search trials do not keep their side effects (cached
+            # transforms, loss states, printed and recorded objective):
+            # commit them, at the accepted point.
+            closure(param)
+            return param, loss, grad
 
         # print('up ', delta.tolist())
         self.update_state(grad, delta)
         param = self.update(delta, param)
-
-        if not self.wolfe:
-            loss, grad = closure(param, grad=True)
+        loss, grad = closure(param, grad=True)
 
         return param, loss, grad
 

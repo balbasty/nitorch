@@ -1,5 +1,6 @@
 __all__ = ['preproc_image', 'map_image', 'load_image', 'prepare_pyramid_levels',
-           'rescale_image', 'discretize_image', 'soft_quantize_image']
+           'rescale_image', 'discretize_image', 'soft_quantize_image',
+           'auto_bins']
 
 from nitorch import io
 from nitorch.core.py import make_list, flatten
@@ -89,7 +90,7 @@ def preproc_image(input, mask=None, label=False, missing=0,
     # load user-defined mask
     if mask is not None:
         mask1 = mask0
-        mask0, _, _ = load_image(mask, dim=dim, device=device, missing=None)
+        mask0, _, _ = load_image(mask, dim=dim, device=device, missing=None, rand=False)
         if mask0.shape[-dim:] != dat.shape[-dim:]:
             raise ValueError('Mask should have the same shape as the image. '
                              f'Got {mask0.shape[-dim:]} and {dat.shape[-dim:]}')
@@ -127,7 +128,7 @@ def preproc_image(input, mask=None, label=False, missing=0,
             unit = 'vox'
         pad = make_list(pad, dim)
         if unit == 'mm':
-            voxel_size = spatial.voxel_size(affine)
+            voxel_size = spatial.voxel_size(affine0)
             pad = torch.as_tensor(pad, **utils.backend(voxel_size))
             pad = pad / voxel_size
             pad = pad.floor().int().tolist()
@@ -149,8 +150,11 @@ def preproc_image(input, mask=None, label=False, missing=0,
             *fwhm, unit = fwhm
         else:
             unit = 'vox'
+    # FWHM = 0 (the CLI default) is not a no-op in `spatial.smooth`
+    # (it leaks ~1e-7 into neighbours): skip it
+    if fwhm and any(float(f) for f in fwhm):
         if unit == 'mm':
-            voxel_size = spatial.voxel_size(affine)
+            voxel_size = spatial.voxel_size(affine0)
             fwhm = torch.as_tensor(fwhm, **utils.backend(voxel_size))
             fwhm = fwhm / voxel_size
         dat = spatial.smooth(dat, dim=dim, fwhm=fwhm, bound=bound)
@@ -281,7 +285,7 @@ def map_image(fnames, dim=None, channels=None):
 
 
 def load_image(input, dim=None, device=None, label=False, missing=0,
-               channels=None):
+               channels=None, rand=True):
     """
     Load a N-D image from disk
 
@@ -346,7 +350,7 @@ def load_image(input, dim=None, device=None, label=False, missing=0,
                 mask = utils.isin(dat, make_list(missing))
                 dat = dat.to(torch.float32).masked_fill(mask, float('nan'))
         else:
-            dat = dat.fdata(device=device, rand=True, missing=missing)
+            dat = dat.fdata(device=device, rand=rand, missing=missing)
         mask = torch.isfinite(dat)
         mask = mask.all(dim=0)
         dat.masked_fill_(~mask, 0)
@@ -377,11 +381,41 @@ def rescale_image(dat, quantiles=0.95):
         mx = quantiles[0]
     else:
         mn, mx = quantiles
-    mx = mx / 100
+    mn, mx = mn / 100, mx / 100
     mn, mx = utils.quantile(dat, (mn, mx), dim=range(-dim, 0),
                             keepdim=True, bins=1024).unbind(-1)
     dat = dat.sub_(mn).div_(mx - mn)
     return dat
+
+
+def auto_bins(nvox, nclasses=16, max_bins=256, min_count=5):
+    """Number of fixed bins J for a joint histogram with K classes
+
+    The joint histogram has J*K cells and is estimated from N voxels.
+    We keep the expected count per cell, N / (J*K), at least `min_count`
+    (the usual rule of thumb for a chi-square/multinomial estimate,
+    default 5), so that it does not overfit when N is small (e.g., on
+    coarse pyramid levels):
+
+        J = clip(floor(N / (min_count * K)), 2, max_bins)
+
+    Parameters
+    ----------
+    nvox : int
+        Number of (valid) voxels N
+    nclasses : int, default=16
+        Number of moving classes K
+    max_bins : int, default=256
+        Upper bound (the user value)
+    min_count : float, default=5
+        Minimum expected count per joint-histogram cell
+
+    Returns
+    -------
+    nbins : int
+    """
+    nbins = int(float(nvox) // (min_count * max(int(nclasses), 1)))
+    return max(2, min(int(max_bins), nbins))
 
 
 def discretize_image(dat, nbins=256):

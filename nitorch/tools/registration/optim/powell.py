@@ -2,12 +2,14 @@ from .base import ZerothOrder
 from .brent import Brent
 from .utils import get_closure_ls
 from nitorch.core import utils
+import math
 import torch
 
 
 class Powell(ZerothOrder):
 
-    def __init__(self, lr=0.02, tol=1e-9, max_iter=512, sub_iter=128):
+    def __init__(self, lr=0.02, tol=1e-9, max_iter=512, sub_iter=128,
+                 line_tol=None, **kwargs):
         """
 
         Parameters
@@ -20,10 +22,27 @@ class Powell(ZerothOrder):
             Maximum number of iterations
         sub_iter : int, default=128
             Maximum number of line search iterations
+        line_tol : float, optional
+            Tolerance of the Brent line searches, in units of the
+            current search directions (whose initial length is `lr`).
+            By default, `sqrt(tol)` where `tol` is the tolerance of the
+            outer iterator (`-t/--tolerance` on the command line): near
+            a minimum, the loss changes quadratically with the step, so
+            a step precision of `sqrt(tol)` gives a loss precision of
+            order `tol`.
         """
-        super().__init__(lr, tol=tol, max_iter=max_iter)
+        super().__init__(lr, tol=tol, max_iter=max_iter, **kwargs)
+        self.line_tol = line_tol
         self.brent = Brent(max_iter=sub_iter, tol=tol)
         self.delta = None
+
+    def _get_line_tol(self):
+        if self.line_tol is not None:
+            return self.line_tol
+        tol = getattr(self._iter, 'tol', None)
+        if tol is None:
+            tol = self.brent.tol
+        return math.sqrt(max(tol, 0)) or 1e-9
 
     def reset_state(self):
         self.delta = None
@@ -37,19 +56,33 @@ class Powell(ZerothOrder):
         closure_ls = get_closure_ls(closure)
         x = param
 
-        if self.delta is None:
-            self.delta = torch.eye(len(x), **utils.backend(x)).mul_(self.lr)
+        # `x` may be a tensor or a wrapper that only implements
+        # `len`/`add`/`add_` (e.g., `AffineModel.Parameters`), so the
+        # step is accumulated in `dx` and applied once at the end.
+        if torch.is_tensor(x) and x.dim() > 1:
+            raise ValueError(
+                'Powell is only supported for affine registration '
+                '(its direction set over the flattened parameters of a '
+                f'dense field of shape {tuple(x.shape)} is infeasible). '
+                'Use another optimiser for the nonlinear component.')
+        self.brent.tol = self._get_line_tol()
 
-        f = kwargs.get('loss', closure(x)).item()
-        x0, f0 = x.clone(), f
-        i_largest_step = len(x)
+        n = len(x)
+        if self.delta is None:
+            self.delta = torch.eye(n, **utils.backend(x)).mul_(self.lr)
+
+        f = kwargs.get('loss', None)
+        f = (closure(x) if f is None else f).item()
+        f0 = f
+        dx = torch.zeros(n, **utils.backend(x))
+        i_largest_step = n
         largest_step = 0
-        for i in range(len(x)):
+        for i in range(n):
             fi = f
-            closure_i = lambda a: closure_ls(x.add(self.delta[i], alpha=a)).item()
+            closure_i = lambda a: closure_ls(x.add(dx.add(self.delta[i], alpha=a))).item()
             a, f = self.brent(0, closure_i, loss=f)
             if f < fi:
-                x.add_(self.delta[i], alpha=a)
+                dx.add_(self.delta[i], alpha=a)
                 step = abs(fi - f)
                 if step > largest_step:
                     largest_step = step
@@ -58,14 +91,18 @@ class Powell(ZerothOrder):
                 f = fi
         if f < f0:
             # repeat the same step and see if we improve
-            f1 = closure_ls(2 * x - x0).item()  # x + (x - x0)
+            f1 = closure_ls(x.add(dx, alpha=2)).item()  # x + (x - x0)
             if f1 < f:
-                delta1 = x - x0
-                closure_i = lambda a: closure_ls(x.add(delta1, alpha=a)).item()
+                delta1 = dx.clone()
+                closure_i = lambda a: closure_ls(x.add(dx.add(delta1, alpha=a))).item()
                 a, f = self.brent(0, closure_i, loss=f)
-                x.add_(delta1, alpha=a)
+                dx.add_(delta1, alpha=a)
                 self.delta[i_largest_step].copy_(delta1).mul_(a)
-        # for verbosity only
+        x.add_(dx)
+        # for verbosity only: inner Brent evaluations go through
+        # `closure_ls` (`in_line_search=True`, printed in place), and this
+        # call prints the iteration (in place below verbose 3, with a
+        # newline at verbose >= 3, as for the other optimisers)
         closure(x)
 
         f = torch.as_tensor(f, **utils.backend(x))

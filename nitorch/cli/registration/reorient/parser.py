@@ -4,7 +4,7 @@ from nitorch.core.struct import Structure
 
 
 class Reorient(Structure):
-    """Structure that holds parameters of the `nireorient` command"""
+    """Structure that holds parameters of the `nitorch reorient` command"""
     files: list = []
     layout: str = 'RAS'
     output: list = '{dir}{sep}{base}.{layout}{ext}'
@@ -31,7 +31,8 @@ usage:
 
     -l, --layout LAYOUT    Target orientation (default: RAS)
     -o, --output *FILES    Output filenames (default: {dir}/{base}.{layout}{ext})
-    -t, --transform        Output transformation filename (default: none)
+    -t, --transform        Output transformation filename (default: none,
+                           or {dir}/{base}_2_{layout}.lta if no value)
 """
 
 
@@ -49,10 +50,13 @@ def parse(args):
 
     struct = Reorient()
 
+    # `--` ends option parsing: what follows are input files
+    args, files_after_dd = cli.split_double_dash(args)
     struct.files = []
     while cli.next_isvalue(args):
         val, *args = args
         struct.files.append(val)
+    struct.files += files_after_dd
 
     while args:
         if cli.next_isvalue(args):
@@ -67,9 +71,9 @@ def parse(args):
             while cli.next_isvalue(args):
                 val, *args = args
                 struct.output.append(val)
-        elif tag in ('t', '--transform'):
+        elif tag in ('-t', '--transform'):
             if not cli.next_isvalue(args):
-                struct.transform = ['{dir}{sep}{base}_2_{orientation}.lta']
+                struct.transform = ['{dir}{sep}{base}_2_{layout}.lta']
             else:
                 struct.transform = []
             while cli.next_isvalue(args):

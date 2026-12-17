@@ -23,8 +23,10 @@ def cli(args=None):
     except ParseError as e:
         print(help)
         print(f'[ERROR] {str(e)}', file=sys.stderr)
-    # except Exception as e:
-    #     print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
 
 
 commands['estatics'] = cli
@@ -121,7 +123,7 @@ def _main(options):
             bw = c.bandwidth
             b0, *unit = c.b0
             unit = unit[-1] if unit else 'vx'
-            fb0 = b0.map(b0)
+            fb0 = io.map(b0)
             b0 = fb0.fdata(device=device)
             b0 = spatial.reslice(b0, fb0.affine, contrasts[-1][0].affine,
                                  contrasts[-1][0].shape)

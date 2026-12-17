@@ -1,6 +1,7 @@
 from nitorch import spatial, io
 from nitorch.core import utils
 from nitorch.core.dtypes import dtype as nitype
+from nitorch.core.linalg import sqrtm
 import torch
 import os
 from .parser import FileWithInfo, Linear, Velocity, Displacement
@@ -84,6 +85,8 @@ def read_info(options):
             trf.affine = read_affine(trf.file)
         else:
             trf.affine, trf.shape = read_field(trf.file)
+        if isinstance(trf, Velocity) and not trf.json:
+            trf.json = helpers.find_shoot_json(trf.file)
     if options.target:
         options.target = read_file(options.target)
     else:
@@ -99,6 +102,8 @@ def collapse_transforms(options):
     last_trf = None
     for trf in options.transformations:
         if isinstance(trf, Linear):
+            if trf.square:
+                trf.affine = sqrtm(trf.affine)
             if trf.inv:
                 trf.affine = spatial.affine_inv(trf.affine)
                 trf.inv = False
@@ -128,9 +133,12 @@ def write_data(options):
             trf.shape = squeeze_to_nd(f.shape, 3, 1)
             trf.dat = f.fdata(**backend).reshape(trf.shape)
             trf.shape = trf.shape[:3]
-            trf.dat = spatial.exp(trf.dat[None], displacement=True,
-                                  inverse=trf.inv)[0]
+            trf.dat = helpers.exponentiate_velocity(
+                trf.dat, trf.affine, json=trf.json,
+                square=trf.square, inv=trf.inv, t0=trf.t0, t1=trf.t1)
             trf.inv = False
+            trf.square = False
+            trf.t0, trf.t1 = 0, 1
             trf.order = 1
         elif isinstance(trf, Displacement):
             f = io.volumes.map(trf.file)
@@ -140,8 +148,8 @@ def write_data(options):
             trf.shape = trf.shape[:3]
             if trf.unit == 'mm':
                 # convert mm displacement to vox displacement
-                trf.dat = spatial.affine_lmdiv(trf.affine, trf.dat[..., None])
-                trf.dat = trf.dat[..., 0]
+                lin = trf.affine[:3, :3].to(trf.dat)
+                trf.dat = trf.dat.matmul(lin.inverse().transpose(-1, -2))
                 trf.unit = 'vox'
 
     def build_from_target(target):
@@ -156,15 +164,15 @@ def write_data(options):
                 if trf.inv:
                     vx0 = spatial.voxel_size(mat)
                     vx1 = spatial.voxel_size(target.affine.to(**backend))
-                    factor = vx0 / vx1
+                    factor = (vx0 / vx1).tolist()
                     disp, mat = spatial.resize_grid(trf.dat[None], factor,
                                                     affine=mat,
-                                                    interpolation=trf.spline)
-                    disp = spatial.grid_inv(disp[0], type='disp')
+                                                    interpolation=trf.order)
+                    disp = helpers.invert_displacement(disp[0], trf.file)
                     order = 1
                 else:
                     disp = trf.dat
-                    order = trf.spline
+                    order = trf.order
                 imat = spatial.affine_inv(mat)
                 grid = spatial.affine_matvec(imat, grid)
                 grid += helpers.pull_grid(disp, grid, interpolation=order)

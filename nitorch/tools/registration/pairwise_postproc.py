@@ -31,6 +31,8 @@ def warp_images(fix, mov, affine=None, nonlin=None, dim=None, device=None, odir=
             Boundary conditions for out-of-bound data
         extrapolate : bool, default=False
             Extrapolate out-of-bound data
+        order : int, default=1
+            Interpolation order
 
     affine : objects.AffineModel, optional
         An affine transform (fitted using `PairwiseRegister`)
@@ -56,6 +58,7 @@ def warp_images(fix, mov, affine=None, nonlin=None, dim=None, device=None, odir=
         fix.setdefault('bound', 'dct2')
         fix.setdefault('extrapolate', False)
         fix.setdefault('label', False)
+        fix.setdefault('order', 1)
         fix = Structure(fix)
     if isinstance(mov, dict):
         mov = dict(mov)
@@ -66,6 +69,7 @@ def warp_images(fix, mov, affine=None, nonlin=None, dim=None, device=None, odir=
         mov.setdefault('bound', 'dct2')
         mov.setdefault('extrapolate', False)
         mov.setdefault('label', False)
+        mov.setdefault('order', 1)
         mov = Structure(mov)
 
     if not (mov.output or mov.resliced or fix.output or fix.resliced):
@@ -109,17 +113,19 @@ def warp_images(fix, mov, affine=None, nonlin=None, dim=None, device=None, odir=
         if mov.output:
             target_affine = mov_affine
             target_shape = image.shape
-            if affine and affine.position[0].lower() in 'ms':
-                aff = affine.exp(recompute=False, cache_result=True)
-                if not nonlin and affine.position[0].lower() == 's':
-                    aff = aff.matmul(aff)
-                target_affine = spatial.affine_lmdiv(aff, target_affine)
+            if affine:
+                # Keep the full affine in the output orientation matrix
+                # (whatever its position), so that the residual warp
+                # that is resampled is (close to) the identity.
+                target_affine = spatial.affine_lmdiv(
+                    _full_affine(affine), target_affine)
 
             fname = mov.output.format(dir=odir_mov, base=base, sep=os.path.sep, ext=ext)
             if verbose:
                 print(f'Minimal reslice: {ifname} -> {fname} ...', end=' ')
             warped = warp_one_image(image, target_affine, target_shape,
-                                    affine=affine, nonlin=nonlin)
+                                    affine=affine, nonlin=nonlin,
+                                    order=mov.order, label=bool(mov.label))
             save = io.save if mov.label else io.savef
             save(warped, fname, like=ifname, affine=target_affine)
             if verbose:
@@ -134,7 +140,8 @@ def warp_images(fix, mov, affine=None, nonlin=None, dim=None, device=None, odir=
             if verbose:
                 print(f'Full reslice: {ifname} -> {fname} ...', end=' ')
             warped = warp_one_image(image, target_affine, target_shape,
-                                    affine=affine, nonlin=nonlin, reslice=True)
+                                    affine=affine, nonlin=nonlin, reslice=True,
+                                    order=mov.order, label=bool(mov.label))
             save = io.save if mov.label else io.savef
             save(warped, fname, like=ifname, affine=target_affine)
             if verbose:
@@ -154,17 +161,19 @@ def warp_images(fix, mov, affine=None, nonlin=None, dim=None, device=None, odir=
         if fix.output:
             target_affine = fix_affine
             target_shape = image.shape
-            if affine and affine.position[0].lower() in 'fs':
-                aff = affine.exp(recompute=False, cache_result=True)
-                if not nonlin and affine.position[0].lower() == 's':
-                    aff = aff.matmul(aff)
-                target_affine = spatial.affine_matmul(aff, target_affine)
+            if affine:
+                # Keep the full affine in the output orientation matrix
+                # (whatever its position), so that the residual warp
+                # that is resampled is (close to) the identity.
+                target_affine = spatial.affine_matmul(
+                    _full_affine(affine), target_affine)
 
             fname = fix.output.format(dir=odir_fix, base=base, sep=os.path.sep, ext=ext)
             if verbose:
                 print(f'Minimal reslice: {ifname} -> {fname} ...', end=' ')
             warped = warp_one_image(image, target_affine, target_shape,
-                                    affine=affine, nonlin=nonlin, backward=True)
+                                    affine=affine, nonlin=nonlin, backward=True,
+                                    order=fix.order, label=bool(fix.label))
             save = io.save if fix.label else io.savef
             save(warped, fname, like=ifname, affine=target_affine)
             if verbose:
@@ -180,12 +189,25 @@ def warp_images(fix, mov, affine=None, nonlin=None, dim=None, device=None, odir=
                 print(f'Full reslice: {ifname} -> {fname} ...', end=' ')
             warped = warp_one_image(image, target_affine, target_shape,
                                     affine=affine, nonlin=nonlin,
-                                    backward=True, reslice=True)
+                                    backward=True, reslice=True,
+                                    order=fix.order, label=bool(fix.label))
             save = io.save if fix.label else io.savef
             save(warped, fname, like=ifname, affine=target_affine)
             if verbose:
                 print('done.')
             del warped
+
+
+def _full_affine(affine):
+    """Return the full affine (fixed world -> moving world) of a model.
+
+    With `position='symmetric'`, `AffineModel.exp` returns the square
+    root of the transform, so it is squared here.
+    """
+    aff = affine.exp(recompute=False, cache_result=True)
+    if affine.position[0].lower() == 's':
+        aff = aff.matmul(aff)
+    return aff
 
 
 def _almost_identity(aff):
@@ -194,7 +216,7 @@ def _almost_identity(aff):
 
 
 def warp_one_image(image, target, shape=None, affine=None, nonlin=None,
-                   backward=False, reslice=False):
+                   backward=False, reslice=False, order=1, label=False):
     """Returns the warped image, with channel dimension last
 
     Parameters
@@ -213,6 +235,12 @@ def warp_one_image(image, target, shape=None, affine=None, nonlin=None,
         Whether to apply the transform backward (moving to fixed)
     reslice : bool, default=False
         Whether to reslice to the target grid, or keep the input grid.
+    order : int, default=1
+        Interpolation order.
+    label : bool, default=False
+        Whether the image is a label map. Intensity images are
+        prefiltered (spline interpolation); label maps (or integer
+        data) are not.
 
     Returns
     -------
@@ -251,7 +279,10 @@ def warp_one_image(image, target, shape=None, affine=None, nonlin=None,
     else:
         # no nonlin: single affine even if position == 'symmetric'
         if reslice:
-            if affine.position[0].lower():
+            if aff is None:
+                aff = torch.eye(len(aff_right), **utils.backend(aff_right))
+            elif affine.position[0].lower() == 's':
+                # symmetric: `exp` returns the square root of the transform
                 aff = aff.matmul(aff)
             aff = spatial.affine_matmul(aff, aff_right)
             aff = spatial.affine_matmul(aff_left, aff)
@@ -261,7 +292,11 @@ def warp_one_image(image, target, shape=None, affine=None, nonlin=None,
 
     # warp image
     if phi is not None:
-        warped = image.pull(phi)
+        prefilter = not label and image.dat.dtype.is_floating_point
+        warped = regutils.smart_pull(image.dat, phi, bound=image.bound,
+                                     extrapolate=image.extrapolate,
+                                     interpolation=order,
+                                     prefilter=prefilter)
     else:
         warped = image.dat
 

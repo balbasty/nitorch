@@ -12,10 +12,11 @@ The command line function `nitorch register` calls this model under the hood.
 """
 from threading import Thread, Lock
 from nitorch import spatial
-from nitorch.core import utils, linalg
+from nitorch.core import utils, linalg, py
 import torch
 from . import optim as optm, utils as regutils
-from .objects import SVFModel, ShootModel, MeanSpace, Nonlin2dModel, SumSimilarity
+from .objects import (SVFModel, ShootModel, MeanSpace, Nonlin2dModel,
+                      SumSimilarity, AffineModel)
 
 
 # TODO:
@@ -40,6 +41,21 @@ from .objects import SVFModel, ShootModel, MeanSpace, Nonlin2dModel, SumSimilari
 #      too large, it would allow us to use Gauss-Newton directly.
 
 
+
+def _new_figure():
+    """New matplotlib figure, or None (with a warning) if unavailable"""
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+    try:
+        return plt.figure()
+    except Exception as e:  # e.g. broken interactive backend
+        import warnings
+        warnings.warn(f'Cannot create a figure ({e}): live plotting is '
+                      f'disabled.')
+        return None
+
 class PairwiseRegister:
     """A class that registers pairs of images"""
 
@@ -51,6 +67,7 @@ class PairwiseRegister:
                  verbose=True,           # verbosity level
                  framerate=1,            # plotting framerate
                  figure=None,            # Matplotlib figure
+                 hessian=False,          # nonlin Hessian at the solution
                  ):
         """
 
@@ -75,6 +92,11 @@ class PairwiseRegister:
             - 3: plot stuff (much slower).
         framerate : float, default=1
             Update plot at most `framerate` times per second.
+        hessian : bool, default=False
+            Make sure that `nonlin.hess` holds the Hessian at the final
+            parameters. The optimiser only returns it if its last step
+            evaluated it there (e.g., not after a Wolfe line search);
+            otherwise it is evaluated once at the end of `fit`.
 
         Returns
         -------
@@ -82,6 +104,7 @@ class PairwiseRegister:
             Total loss of the joint problem
         """
         self.losses = SumSimilarity.sum(losses)
+        self.hessian = hessian
         self.verbose = verbose
         self.affine = affine
         self.nonlin = nonlin
@@ -92,9 +115,47 @@ class PairwiseRegister:
     def __call__(self):
         return self.fit()
 
+    def _set_step_sizes(self):
+        """Give each optimiser that stops on the size of its updates
+        (`disp_tol`) the function that measures them.
+
+        Returns
+        -------
+        hooks : dict[{'affine', 'nonlin'} -> callable]
+            The functions attached, by component.
+        """
+        hooks = {}
+        targets = _step_targets(self.losses)
+        affine = self.affine if not getattr(self.affine, 'frozen', False) else None
+        nonlin = self.nonlin if not getattr(self.nonlin, 'frozen', False) else None
+        if affine and nonlin:
+            pairs = [(self.optim[0], 'affine'), (self.optim[1], 'nonlin')]
+        elif affine:
+            pairs = [(self.optim, 'affine')]
+        elif nonlin:
+            pairs = [(self.optim, 'nonlin')]
+        else:
+            pairs = []
+        for opt, kind in pairs:
+            it = getattr(opt, 'iter', None)
+            if not isinstance(it, optm.OptimIterator) or not it.disp_tol:
+                continue
+            if kind == 'affine':
+                it.step_size = _affine_step_size(self.affine, targets)
+            else:
+                it.step_size = _nonlin_step_size(self.nonlin, targets)
+            hooks[kind] = it.step_size
+        return hooks
+
     def fit(self):
-        backend = dict(device=self.losses[0].moving.device,
-                       dtype=self.losses[0].moving.dtype)
+        # Transformation parameters must be floating point, even when
+        # the images are not (e.g., discretized images are integers).
+        dtype = self.losses[0].moving.dtype
+        if not dtype.is_floating_point:
+            dtype = self.losses[0].fixed.dtype
+        if not dtype.is_floating_point:
+            dtype = torch.get_default_dtype()
+        backend = dict(device=self.losses[0].moving.device, dtype=dtype)
         if self.affine and self.affine.parameters() is None:
             self.affine = self.affine.set_dat(dim=self.losses[0].fixed.dim,
                                               **backend)
@@ -116,16 +177,21 @@ class PairwiseRegister:
             print(self.optim)
             print('')
 
+        # size of the accepted updates, printed when used for early stopping
+        disp_hooks = self._set_step_sizes()
         if self.verbose:
+            disp = f' | {"disp (vox)":^12s}' if disp_hooks else ''
+            width = 15 if disp_hooks else 0
             if self.nonlin:
-                print(f'{"step":8s} | {"it":3s} | {"fit":^12s} + {"nonlin":^12s} + {"affine":^12s} = {"obj":^12s} | {"gain":^12s}')
-                print('-' * 89)
+                print(f'{"step":8s} | {"it":3s} | {"fit":^12s} + {"nonlin":^12s} + {"affine":^12s} = {"obj":^12s} | {"gain":^12s}' + disp)
+                print('-' * (89 + width))
             else:
-                print(f'{"step":8s} | {"it":3s} | {"fit":^12s} + {"affine":^12s} = {"obj":^12s} | {"gain":^12s}')
-                print('-' * 74)
+                print(f'{"step":8s} | {"it":3s} | {"fit":^12s} + {"affine":^12s} = {"obj":^12s} | {"gain":^12s}' + disp)
+                print('-' * (74 + width))
 
         step = PairwiseRegisterStep(self.losses, self.affine, self.nonlin,
                                     self.verbose, self.framerate, self.figure)
+        step.disp_hooks = disp_hooks
         self.figure = step.figure
 
         if self.nonlin and isinstance(self.nonlin, ShootModel):
@@ -133,15 +199,26 @@ class PairwiseRegister:
                 self.nonlin.set_kernel()
 
         # initialize loss
-        verbose, self.verbose = self.verbose, False
-        if self.nonlin:
-            step.do_vel(self.nonlin.parameters(), grad=False, hess=False)
-            if self.affine:
-                step.do_affine(self.affine.parameters(), grad=False, hess=False)
-        else:
+        if not self.nonlin:
             self.affine.position, pos = 'm', self.affine.position
-            step.do_affine_only(self.affine.parameters(), grad=False, hess=False)
-        self.verbose = verbose
+        if any(loss.loss.get_state() is not None for loss in self.losses):
+            # Stateful losses (warm-started EM, IRLS weights...): this
+            # evaluation initialises their state before the optimiser's
+            # first evaluation, as it always did.
+            verbose, self.verbose = self.verbose, False
+            if self.nonlin:
+                step.do_vel(self.nonlin.parameters(), grad=False, hess=False)
+                if self.affine:
+                    step.do_affine(self.affine.parameters(), grad=False, hess=False)
+            else:
+                step.do_affine_only(self.affine.parameters(), grad=False, hess=False)
+            self.verbose = verbose
+        else:
+            # Every optimiser evaluates the objective at the initial
+            # parameters itself, so evaluating the data term here would be
+            # a duplicate: only initialise the penalty terms that the
+            # steps of a joint model take from each other.
+            step.init_penalties()
 
         step.framerate = self.framerate
         if self.affine and self.nonlin:
@@ -206,12 +283,265 @@ class PairwiseRegister:
                 if isinstance(hess, (list, tuple)):
                     hess = hess[-1]
                 self.nonlin.hess = hess
+            if (self.hessian and self.nonlin.hess is None
+                    and not getattr(self.nonlin, 'frozen', False)):
+                # not returned by the optimiser (e.g., the last step was a
+                # Wolfe line search, which does not evaluate it): evaluate
+                # it at the final parameters
+                verbose, step.verbose = step.verbose, 0
+                _, _, self.nonlin.hess = step.do_vel(
+                    self.nonlin.parameters(), grad=True, hess=True)
+                step.verbose = verbose
 
         return step.ll
 
 
+# ----------------------------------------------------------------------
+#   Size of an accepted update, for displacement-based early stopping
+#   (#266): RMS of the displacement that the update causes, over the
+#   voxels of the images on which the losses are evaluated, each measured
+#   in the voxel coordinates of its own image (current pyramid level).
+#
+#   The "targets" are the (image, direction) pairs on whose grid a loss is
+#   computed: each loss's `fixed` image, warped by the forward transform,
+#   or by the inverse one if `loss.backward` (the reversed half of a
+#   symmetric loss, whose `fixed` is the original moving image).
+# ----------------------------------------------------------------------
+
+def _image_weights(image):
+    """Weights of an image's voxels: its mask if any, else ones."""
+    dat = image.dat
+    if image.masked:
+        w = image.mask.to(device=dat.device, dtype=torch.double)
+        while w.dim() > image.dim:      # channels: valid in any channel
+            w = w.amax(0)
+        return (w > 0).double()
+    return torch.ones(image.shape, dtype=torch.double, device=dat.device)
+
+
+def _step_targets(losses):
+    """Distinct (image, backward) pairs on whose grid the losses are
+    evaluated."""
+    targets, seen = [], set()
+    for loss in losses:
+        key = (id(loss.fixed), bool(loss.backward))
+        if key not in seen:
+            seen.add(key)
+            targets.append((loss.fixed, bool(loss.backward)))
+    return targets
+
+
+def _affine_step_size(affine, targets):
+    """Exact RMS displacement of an affine update, in closed form.
+
+    For a target image with voxel-to-world matrix `F` (linear part `F3`)
+    and homogeneous world coordinates `x~` of its (masked) voxels, the
+    displacement of a voxel, in that image's voxel coordinates, is
+    `F3^-1 (A1 - A0) x~` (A = forward transform, or its inverse for a
+    backward target), so that its mean square is `tr(R E[x~ x~'] R')`,
+    with `R = F3^-1 (A1 - A0)`. The second moments of each target grid
+    are computed once.
+    """
+    if not isinstance(targets, (list, tuple)):
+        targets = [(targets, False)]
+    stats = []
+    for image, backward in targets:
+        w = _image_weights(image)
+        dim = w.dim()
+        total = w.sum()
+        coords = [torch.arange(n, dtype=torch.double, device=w.device).reshape(
+                  [n if d == i else 1 for i in range(dim)])
+                  for d, n in enumerate(w.shape)]
+        mom = torch.zeros([dim + 1, dim + 1], dtype=torch.double,
+                          device=w.device)
+        mom[-1, -1] = 1
+        for d in range(dim):
+            wd = w * coords[d]
+            mom[d, -1] = mom[-1, d] = wd.sum() / total
+            for e in range(d, dim):
+                mom[d, e] = mom[e, d] = (wd * coords[e]).sum() / total
+            del wd
+        vox2world = image.affine.to(mom)
+        mom = vox2world.matmul(mom).matmul(vox2world.T)       # world moments
+        world2vox = torch.linalg.inv(vox2world[:dim, :dim])
+        stats.append((backward, total, mom, world2vox))
+    total = sum(t for _, t, _, _ in stats)
+
+    def step_size(prev, new):
+        q0 = getattr(prev, 'dat', prev)
+        q1 = getattr(new, 'dat', new)
+        rms2 = 0
+        for backward, count, mom, world2vox in stats:
+            exp = affine.dat.iexp if backward else affine.dat.exp
+            delta = exp(q1).to(mom) - exp(q0).to(mom)
+            delta = world2vox.matmul(delta[..., :dim, :])
+            ms = delta.matmul(mom).matmul(delta.transpose(-1, -2))
+            rms2 += count * ms.diagonal(0, -1, -2).sum(-1).mean()
+        return (rms2 / total).clamp_min(0).sqrt().item()
+    return step_size
+
+
+def _nonlin_step_size(nonlin, targets):
+    """RMS of the update of the nonlinear parameters, over the target
+    images, in each image's voxel coordinates.
+
+    The parameters live on the nonlinear lattice (voxel-to-world `L`), in
+    lattice voxels: an update `dv` is `L3 dv` in world units and
+    `F3^-1 L3 dv` in the voxels of a target image (voxel-to-world `F`).
+    Each lattice voxel is weighted by the number of (masked) target voxels
+    it covers.
+
+    smalldef: the parameter is the displacement: exact.
+    svf, shoot: the parameter is a velocity; the change of the displacement
+    is `exp(v + dv) - exp(v) ~= dv`, transported and stretched by the flow,
+    to first order (and `-dv` for the inverse, for backward targets). The
+    RMS of `dv` is used.
+    """
+    if not isinstance(targets, (list, tuple)):
+        targets = [(targets, False)]
+    lattice = list(nonlin.shape)
+    lat2world = nonlin.affine.double()
+    dim = len(lattice)
+    stats = []
+    for image, _ in targets:
+        w = _image_weights(image)
+        vox2world = image.affine.double().to(w.device)
+        lat2world = lat2world.to(w.device)
+        if list(w.shape) == lattice and torch.allclose(vox2world, lat2world):
+            weights = w
+        else:
+            # fraction of each lattice voxel that falls in the target image
+            lat2vox = torch.linalg.inv(vox2world).matmul(lat2world)
+            grid = spatial.affine_grid(lat2vox.to(w), lattice)
+            weights = spatial.grid_pull(w[None], grid, bound='zero',
+                                        extrapolate=False, interpolation=1)[0]
+        # number of target voxels per lattice voxel
+        weights = weights * (lat2world[:dim, :dim].det().abs()
+                             / vox2world[:dim, :dim].det().abs())
+        # lattice voxels -> target voxels
+        lat2tgt = torch.linalg.inv(vox2world[:dim, :dim]).matmul(
+            lat2world[:dim, :dim])
+        stats.append((weights, lat2tgt))
+    total = sum(w.sum() for w, _ in stats)
+
+    def step_size(prev, new):
+        delta = (new - prev).reshape([-1, *lattice, dim])
+        rms2 = 0
+        for weights, lat2tgt in stats:
+            d = delta.matmul(lat2tgt.T.to(delta)).square_().sum(-1)
+            rms2 += (d * weights.to(d)).sum() / len(d)
+        return (rms2 / total).clamp_min(0).sqrt().item()
+    return step_size
+
+
 def _almost_identity(aff):
     return torch.allclose(aff, torch.eye(*aff.shape, **utils.backend(aff)))
+
+
+def _backward_position(pos):
+    """Side of the affine in the inverse transform.
+
+    (A o phi)^-1 = phi^-1 o A^-1: an affine applied on the moving side of
+    the forward transform is applied on the fixed side of its inverse
+    (and vice versa). A symmetric affine stays on both sides.
+    """
+    return {'m': 'f', 'f': 'm'}.get(pos, pos)
+
+
+class SampledVoxels:
+    """The voxels of a fixed image on which a loss is evaluated: all of
+    them, or a fixed random subset.
+
+    Either way, it gives the fixed data and mask at these voxels and maps
+    them through an affine, so that the forward pass does not depend on
+    whether it samples.
+
+    A subset is drawn uniformly, without replacement, among the voxels
+    of the image (those in its mask, if it has one), and laid out as an
+    image of shape `(n, 1, ..., 1)`, so that pointwise losses can be
+    evaluated on it as on any image. Each sampled voxel is weighted by
+    the inverse of its probability of being drawn (Horvitz-Thompson), so
+    that sums over the subset are unbiased estimates of sums over the
+    image. If there are fewer candidate voxels than samples, the image
+    is used as is.
+
+    Attributes
+    ----------
+    sampled : bool
+        Whether the voxels are a subset of the image
+    n, ncand : int
+        Number of voxels used, and of candidate voxels (in the mask)
+    grid : (n, 1, ..., 1, dim) tensor or None
+        Voxel coordinates of the samples (None: the image lattice)
+    dat : (C, *spatial) or (C, n, 1, ..., 1) tensor
+        Image values at the voxels
+    mask : (C|1, *spatial) or (C|1, n, 1, ..., 1) tensor or None
+        Weights of the voxels (mask, x inverse sampling probability)
+    """
+
+    def __init__(self, image, samples=None, generator=None):
+        self.image = image
+        self.sampled = False
+        self.grid = None
+        self.dat = image.dat
+        self.mask = image.mask if image.masked else None
+        self.n = self.ncand = py.prod(image.shape)
+        if not samples:
+            return
+
+        dim, shape, dat = image.dim, list(image.shape), image.dat
+        inside = None
+        if image.masked:
+            inside = image.mask
+            while inside.dim() > dim:  # channels: valid in any channel
+                inside = inside.amax(0)
+            inside = (inside > 0).flatten().nonzero().squeeze(-1)
+            self.n = self.ncand = len(inside)
+        if samples >= self.ncand:
+            return
+
+        n, ncand, dtype = int(samples), self.ncand, image._float_dtype
+        idx = torch.randperm(ncand, generator=generator)[:n]
+        idx = idx.sort().values.to(dat.device)  # sorted: local memory access
+        if inside is not None:
+            idx = inside[idx]
+
+        layout = [n] + [1] * (dim - 1)
+        coords, rem = [], idx
+        for size in reversed(shape):
+            coords.append(rem % size)
+            rem = rem // size
+        coords = torch.stack(coords[::-1], -1).to(dtype)
+        self.grid = coords.reshape([*layout, dim])
+        self.dat = dat.reshape([len(dat), -1])[:, idx]
+        self.dat = self.dat.reshape([len(dat), *layout])
+        weight = ncand / n
+        if image.masked:
+            mask = image.mask.to(dtype)
+            mask = mask.reshape([len(mask), -1])[:, idx].mul_(weight)
+        else:
+            mask = torch.full([1, n], weight, dtype=dtype, device=dat.device)
+        self.mask = mask.reshape([len(mask), *layout])
+        self.n, self.sampled = n, True
+
+    def coords(self, like):
+        """Voxel coordinates of the samples (None: the image lattice)"""
+        return None if self.grid is None else self.grid.to(like)
+
+    def affine_grid(self, aff):
+        """Map the voxels through a voxel-to-voxel affine"""
+        if self.grid is None:
+            return spatial.affine_grid(aff, self.image.shape)
+        return spatial.affine_matvec(aff, self.coords(aff))
+
+    def loss_kwargs(self, loss):
+        """Options of a loss evaluated on these voxels: on a subset,
+        histogram losses whose bins are automatic take the bins of the
+        whole image, not those of the subset"""
+        if self.sampled and hasattr(loss, 'resolved_bins') and not loss.bins:
+            return dict(bins=loss.resolved_bins(self.image.dat,
+                                                self.image.dim))
+        return {}
 
 
 class PairwiseRegisterStep:
@@ -242,17 +572,22 @@ class PairwiseRegisterStep:
         self.lla = 0                # last affine penalty
         self.all_ll = []            # all losses (total)
         self.last_step = None
+        self.disp_hooks = {}        # size of an update, by component
+        self._disp_prev = {}        # parameters at the last printed row
+        self._samples = {}          # voxel samples, by fixed image
+        self._sample_rng = None     # their (seeded) random generator
 
         self.framerate = framerate
         self.figure = figure
         self._last_plot = 0
         self._plot_lock = Lock()
+        self._plot_pending = None
         if self.verbose > 2 and not self.figure:
-            import matplotlib.pyplot as plt
-            self.figure = plt.figure()
-            self._plot_pending = None
+            self.figure = _new_figure()
 
     def mov2fix(self, *args, **kwargs):
+        if not self.figure:  # matplotlib unavailable: no live plot
+            return
         thread = Thread(target=(lambda: self._mov2fix(*args, **kwargs)))
         if self._plot_lock.locked():
             self._plot_pending = thread
@@ -290,15 +625,13 @@ class PairwiseRegisterStep:
             if not x.dtype.is_floating_point:
                 x = x.float()
             mask = (x == 0).any(dim=list(range(x.ndim-2)))
-            xmasked = x[~mask]
-            if not xmasked.numel():
-                xmasked = x.flatten()
-            mn, mx = utils.quantile(
-                xmasked, [0.005, 0.995], dim=range(-2, 0), bins=1024
-            ).unbind(-1)
-            mx = mx.max(mn + 1e-8)
-            mn, mx = mn[..., None, None], mx[..., None, None]
-            x = x.sub(mn).div_(mx-mn).clamp_(0, 1)
+            if not mask.all():
+                xmasked = x[~mask]
+                mn, mx = utils.quantile(xmasked, [0.005, 0.995],
+                                        dim=range(-2, 0), bins=1024).unbind(-1)
+                mx = mx.max(mn + 1e-8)
+                mn, mx = mn[..., None, None], mx[..., None, None]
+                x = x.sub(mn).div_(mx-mn).clamp_(0, 1)
             return x
 
         if dim == 3:
@@ -529,7 +862,24 @@ class PairwiseRegisterStep:
         if self._plot_pending:
             self._plot_pending.run()
 
-    def print(self, step, ll, lla=None, llv=None, in_line_search=False):
+    def _disp(self, step, param):
+        """Size of the update since the last printed row of this component
+        (None on its first row), and remember the current parameters."""
+        kind = 'nonlin' if step == 'nonlin' else 'affine'
+        hook = self.disp_hooks.get(kind)
+        if hook is None or param is None:
+            return None
+        prev = self._disp_prev.get(kind)
+        disp = None if prev is None else hook(prev, param)
+        self._disp_prev[kind] = optm.base._clone(param)
+        return disp
+
+    def print(self, step, ll, lla=None, llv=None, in_line_search=False,
+              param=None):
+        # Assembles the total objective (data + llv + lla) and records it:
+        # must be called exactly once per evaluation, whatever `verbose`.
+        # `param`: parameters of the component (for the `disp` column,
+        # printed when the size of the updates is used for early stopping).
 
         if lla is None:
             lla = self.lla
@@ -557,17 +907,35 @@ class PairwiseRegisterStep:
                     line += ' | :D' if gain > 0 else ' | :('
                 else:
                     line += f' | {gain:12.6g}'
+            show_disp = bool(getattr(self, 'disp_hooks', None)) and not in_line_search
+            if show_disp and self.ll_prev is None:
+                line += ' | ' + ' ' * 12
+            if show_disp:
+                disp = self._disp(step if has_vel else 'affine', param)
+                line += f' | {disp:12.6g}' if disp is not None else ' | ' + ' ' * 12
             print(line, end='\r' if in_line_search or self.verbose < 3 else '\n')
 
         if not in_line_search:
             self.ll = ll
             self.llv = llv
+            self.lla = lla
             self.all_ll.append(ll)
             self.ll_prev = self.ll
             self.ll_max = max(self.ll_max, self.ll)
             self.n_iter += 1
 
         return ll
+
+    def init_penalties(self):
+        """Initialise the penalties that each step of a joint model takes
+        from the other component (`do_affine` uses the last velocity
+        penalty `llv`, `do_vel` the last affine penalty `lla`), without
+        evaluating the data term."""
+        if not (self.affine and self.nonlin):
+            return
+        self.llv = self._nonlin_penalty(self.nonlin.parameters())
+        if self.affine.penalty is not None:
+            self.lla = self._affine_penalty(self.affine.parameters())
 
     def do_vel(self, vel, grad=False, hess=False, in_line_search=False):
         """Forward pass for updating the nonlinear component"""
@@ -623,6 +991,7 @@ class PairwiseRegisterStep:
                 phi00, aff00, vel00 = iphi0, iaff0, ivel0
             else:
                 phi00, aff00, vel00 = phi0, aff0, vel0
+            pos = _backward_position(aff_pos) if loss.backward else aff_pos
 
             # ----------------------------------------------------------
             # build left and right affine
@@ -630,36 +999,37 @@ class PairwiseRegisterStep:
             aff_mov = moving.affine.to(aff00)
             aff_nonlin = self.nonlin.affine.to(aff00)
             aff_right = fixed.affine.to(aff00)
-            if aff_pos in 'fs':  # affine position: fixed or symmetric
+            if pos in 'fs':  # affine position: fixed or symmetric
                 aff_right = aff00 @ aff_right
             aff_right = linalg.lmdiv(aff_nonlin, aff_right)
             aff_left = aff_nonlin
-            if aff_pos in 'ms':  # affine position: moving or symmetric
+            if pos in 'ms':  # affine position: moving or symmetric
                 aff_left = aff00 @ aff_left
             aff_left = linalg.lmdiv(aff_mov, aff_left)
 
             # ----------------------------------------------------------
             # build full transform
             # ----------------------------------------------------------
+            right = None
             if _almost_identity(aff_right) and fixed.shape == self.nonlin.shape:
                 aff_right = None
-                phi = spatial.add_identity_grid(phi00)
+                psi = spatial.add_identity_grid(phi00)
                 disp = phi00
             else:
                 right = spatial.affine_grid(aff_right, fixed.shape)
-                phi = regutils.smart_pull_grid(phi00, right, bound='zero')
+                psi = regutils.smart_pull_grid(phi00, right, bound='zero')
                 if do_print:
-                    disp = phi.clone()
-                phi += right
+                    disp = psi.clone()
+                psi += right
             if _almost_identity(aff_left) and moving.shape == self.nonlin.shape:
                 aff_left = None
             else:
-                phi = spatial.affine_matvec(aff_left, phi)
+                psi = spatial.affine_matvec(aff_left, psi)
 
             # ----------------------------------------------------------
             # forward pass
             # ----------------------------------------------------------
-            warped, warped_mask = moving.pull(phi, mask=True)
+            warped, warped_mask = moving.pull(psi, mask=True)
             if fixed.masked:
                 if warped_mask is None:
                     mask = fixed.mask
@@ -670,18 +1040,20 @@ class PairwiseRegisterStep:
 
             if do_print:
                 has_printed = True
-                disp = linalg.matvec(aff_right.inverse()[:-1, :-1], disp)
+                if aff_right is not None:
+                    disp = linalg.matvec(aff_right.inverse()[:-1, :-1], disp)
+                else:   # disp is phi00 itself: do not scale it in place
+                    disp = disp.clone()
                 disp *= spatial.voxel_size(fixed.affine)
                 lam = None
                 if hasattr(loss.loss, 'irls'):
-                    _, _, lam = loss.loss.irls(warped, fixed.dat,
-                                               loss.loss.lam, mask,
-                                               loss.loss.joint,
-                                               warped.dim()-1)
+                    # lam estimated by the last evaluation: no IRLS loop
+                    lam = loss.loss.weighted_lam(warped, fixed.dat, mask,
+                                                 warped.dim()-1)
                     if mask is not None:
                         lam *= mask
                 if moving.previewed:
-                    preview = moving.pull(phi, preview=True, dat=False)
+                    preview = moving.pull(psi, preview=True, dat=False)
                 else:
                     preview = warped
                 init = spatial.affine_lmdiv(moving.affine, fixed.affine)
@@ -715,14 +1087,22 @@ class PairwiseRegisterStep:
                 loss.loss.set_state(state)
 
             # ----------------------------------------------------------
-            # chain rule -> derivatives wrt phi
+            # chain rule -> derivatives wrt the displacement
             # ----------------------------------------------------------
             if grad or hess:
+                # reuse the full warp `psi` and the dense right affine
+                # (`right` is None iff `aff_right` is None)
                 g, h, mugrad = self.nonlin.propagate_grad(
-                    g, h, moving, phi00, aff_left, aff_right,
-                    inv=loss.backward)
-                g = regutils.jg(mugrad, g)
-                h = regutils.jhj(mugrad, h)
+                    g, h, moving, phi00, aff_left, right,
+                    inv=loss.backward, psi=psi)
+                del psi, right
+                if mugrad is not None:
+                    g = regutils.jg(mugrad, g)
+                    h = regutils.jhj(mugrad, h)
+                else:
+                    # already wrt the displacement: channels last
+                    g = utils.fast_movedim(g, 0, -1)
+                    h = utils.fast_movedim(h, 0, -1) if h is not None else h
                 is_svf = isinstance(self.nonlin, SVFModel)
                 is_svf = is_svf or (isinstance(self.nonlin, Nonlin2dModel) and
                                     isinstance(self.nonlin._model, SVFModel))
@@ -742,17 +1122,13 @@ class PairwiseRegisterStep:
         # ==============================================================
         #                       REGULARIZATION
         # ==============================================================
-        vgrad = self.nonlin.regulariser(vel0)
-        llv = 0.5 * vel0.flatten().dot(vgrad.flatten())
-        if grad:
-            sumgrad += vgrad
-        del vgrad
+        llv = self._nonlin_penalty(vel0, sumgrad if grad else None)
 
         # ==============================================================
         #                           VERBOSITY
         # ==============================================================
         sumloss = self.print('nonlin', sumloss, lla=self.lla, llv=llv,
-                             in_line_search=in_line_search)
+                             in_line_search=in_line_search, param=vel)
 
         # ==============================================================
         #                           RETURN
@@ -768,6 +1144,48 @@ class PairwiseRegisterStep:
                 sumhess = self.nonlin.load(sumhess)
             out.append(sumhess)
         return tuple(out) if len(out) > 1 else out[0]
+
+    def _nonlin_penalty(self, vel, grad=None):
+        """Regularisation of the nonlinear parameters: `0.5 * <v, L v>`.
+
+        Its gradient (L v) is added to `grad` in place; its Hessian (L) is
+        not materialised (the nonlinear solvers apply it themselves).
+        Returns the value.
+        """
+        vgrad = self.nonlin.regulariser(vel)
+        if grad is not None:
+            grad += vgrad
+        return 0.5 * vel.flatten().dot(vgrad.flatten())
+
+    def _affine_penalty(self, logaff, grad=None, hess=None):
+        """Gaussian prior N(0, P^-1) on the model-basis log-parameters.
+
+        P is diagonal: a scalar lambda (P = lambda I) or a vector of
+        per-parameter precisions. Value: 1/2 q' P q. Its gradient (P q)
+        and Hessian (P) live in the model basis; they are mapped to the
+        optimised basis (`-g`) with the Gram matrix M of `_optim_grad`:
+        M.T (P q) and M.T P M (lambda M.T q and lambda M.T M for a scalar).
+        `grad` and `hess` are updated in place. Returns the value.
+        """
+        if isinstance(logaff, AffineModel.Parameters):
+            # optimisers pass the model's parameters on their first
+            # evaluation, and (model-basis) tensors afterwards
+            logaff = logaff.dat
+        penalty = self.affine.penalty
+        lla = logaff * penalty
+        if grad is not None or hess is not None:
+            par = self.affine.parameters()
+            gram = None
+            if par.optim not in (None, par.basis):
+                gram = par._gram(lla)
+            if grad is not None:
+                grad += lla if gram is None else gram.T.matmul(lla)
+            if hess is not None:
+                if gram is None:
+                    hess.diagonal(0, -1, -2).add_(penalty)
+                else:
+                    hess += (gram.T * penalty).matmul(gram)
+        return 0.5 * lla.dot(logaff)
 
     def do_affine(self, logaff, grad=False, hess=False, in_line_search=False):
         """Forward pass for updating the affine component (nonlin is not None)"""
@@ -806,6 +1224,7 @@ class PairwiseRegisterStep:
                 phi00, aff00, gaff00 = iphi0, iaff0, igaff0
             else:
                 phi00, aff00, gaff00 = phi0, aff0, gaff0
+            pos = _backward_position(aff_pos) if loss.backward else aff_pos
 
             # ----------------------------------------------------------
             # build left and right affine matrices
@@ -814,13 +1233,13 @@ class PairwiseRegisterStep:
             aff_mov = moving.affine.to(aff00)
             aff_fix = fixed.affine.to(aff00)
             aff_right, gaff_right = aff_fix, None
-            if aff_pos in 'fs':
+            if pos in 'fs':
                 gaff_right = gaff00 @ aff_right
                 gaff_right = linalg.lmdiv(aff_nonlin, gaff_right)
                 aff_right = aff00 @ aff_right
             aff_right = linalg.lmdiv(aff_nonlin, aff_right)
             aff_left, gaff_left = aff_nonlin, None
-            if aff_pos in 'ms':
+            if pos in 'ms':
                 gaff_left = gaff00 @ aff_left
                 gaff_left = linalg.lmdiv(aff_mov, gaff_left)
                 aff_left = aff00 @ aff_left
@@ -831,22 +1250,20 @@ class PairwiseRegisterStep:
             # ----------------------------------------------------------
             if _almost_identity(aff_right) and fixed.shape == self.nonlin.shape:
                 right = None
-                phi = spatial.add_identity_grid(phi00)
+                psi = spatial.add_identity_grid(phi00)
             else:
                 right = spatial.affine_grid(aff_right, fixed.shape)
-                phi = regutils.smart_pull_grid(phi00, right, bound='zero')
-                phi += right
-            phi_right = phi
-            if _almost_identity(aff_left) and moving.shape == self.nonlin.shape:
-                left = None
-            else:
-                left = spatial.affine_grid(aff_left, self.nonlin.shape)
-                phi = spatial.affine_matvec(aff_left, phi)
+                psi = regutils.smart_pull_grid(phi00, right, bound='zero')
+                psi += right
+            phi_right = psi  # fixed lattice -> nonlin voxels
+            if not (_almost_identity(aff_left) and
+                    moving.shape == self.nonlin.shape):
+                psi = spatial.affine_matvec(aff_left, psi)
 
             # ----------------------------------------------------------
             # forward pass
             # ----------------------------------------------------------
-            warped, warped_mask = moving.pull(phi, mask=True)
+            warped, warped_mask = moving.pull(psi, mask=True)
             if fixed.masked:
                 if warped_mask is None:
                     mask = fixed.mask
@@ -859,14 +1276,13 @@ class PairwiseRegisterStep:
                 has_printed = True
                 lam = None
                 if hasattr(loss.loss, 'irls'):
-                    _, _, lam = loss.loss.irls(warped, fixed.dat,
-                                               loss.loss.lam, mask,
-                                               loss.loss.joint,
-                                               warped.dim()-1)
+                    # lam estimated by the last evaluation: no IRLS loop
+                    lam = loss.loss.weighted_lam(warped, fixed.dat, mask,
+                                                 warped.dim()-1)
                     if mask is not None:
                         lam *= mask
                 if moving.previewed:
-                    preview = moving.pull(phi, preview=True, dat=False)
+                    preview = moving.pull(psi, preview=True, dat=False)
                 else:
                     preview = warped
                 init = spatial.affine_lmdiv(moving.affine, fixed.affine)
@@ -903,11 +1319,13 @@ class PairwiseRegisterStep:
             # chain rule -> derivatives wrt Lie parameters
             # ----------------------------------------------------------
 
-            def compose_grad(g, h, g_mu, g_aff):
+            def compose_grad(g, h, g_mu, g_aff, grid=None):
                 """
                 g, h : gradient/Hessian of loss wrt moving image
                 g_mu : spatial gradients of moving image
                 g_aff : gradient of affine matrix wrt Lie parameters
+                grid : coordinates the affine is applied to
+                       (default: the identity grid of the fixed lattice)
                 returns g, h: gradient/Hessian of loss wrt Lie parameters
                 """
                 # Note that `h` can be `None`, but the functions I
@@ -915,7 +1333,7 @@ class PairwiseRegisterStep:
                 dim = g_mu.shape[-1]
                 g = regutils.jg(g_mu, g)
                 h = regutils.jhj(g_mu, h)
-                g, h = regutils.affine_grid_backward(g, h)
+                g, h = regutils.affine_grid_backward(g, h, grid=grid)
                 dim2 = dim * (dim + 1)
                 g = g.reshape([*g.shape[:-2], dim2])
                 g_aff = g_aff[..., :-1, :]
@@ -930,21 +1348,39 @@ class PairwiseRegisterStep:
             if grad or hess:
                 g0, g = g, None
                 h0, h = h, None
-                if aff_pos in 'ms':
-                    g_left = regutils.smart_push(g0, phi_right, shape=self.nonlin.shape)
-                    h_left = regutils.smart_push(h0, phi_right, shape=self.nonlin.shape)
-                    mugrad = moving.pull_grad(left, rotate=False)
-                    g_left, h_left = compose_grad(g_left, h_left, mugrad, gaff_left)
-                    g, h = g_left, h_left
-                if aff_pos in 'fs':
+                # spatial gradients of the moving image, at the warped
+                # fixed voxels (moving voxel space)
+                mugrad = moving.pull_grad(psi, rotate=False)
+                if pos in 'ms':
+                    # warped(x) = mu(L phi_right(x)), so
+                    # dwarped(x)/dL = grad_mu(psi(x)) [phi_right(x); 1]':
+                    # computed on the fixed lattice, at the points
+                    # `phi_right(x)`. (Pushing `g` to the nonlin lattice
+                    # first and taking `grad_mu` and the coordinates at
+                    # its nodes is exact only if `phi_right` is the
+                    # identity -- never the case in the symmetric
+                    # position, whose right affine is the fixed half.)
+                    g, h = compose_grad(g0, h0, mugrad, gaff_left,
+                                        grid=phi_right)
+                del phi_right
+                if pos in 'fs':
                     g_right, h_right = g0, h0
-                    mugrad = moving.pull_grad(phi, rotate=False)
-                    jac = spatial.grid_jacobian(phi0, right, type='disp', extrapolate=False)
+                    jac = spatial.grid_jacobian(phi00, right, type='disp',
+                                              bound='zero', extrapolate=True)
                     jac = torch.matmul(aff_left[:-1, :-1], jac)
                     mugrad = linalg.matvec(jac.transpose(-1, -2), mugrad)
                     g_right, h_right = compose_grad(g_right, h_right, mugrad, gaff_right)
                     g = g_right if g is None else g.add_(g_right)
                     h = h_right if h is None else h.add_(h_right)
+                if pos == 's' and h is not None:
+                    # Both halves of the affine move the same voxels, so
+                    # the Gauss-Newton Hessian has cross terms
+                    # sum(a_mov a_fix'), dropped above. Since
+                    # (a+b)(a+b)' <= 2(aa' + bb'), twice the sum of the
+                    # two halves majorises it. As both halves are nearly
+                    # equal, this is also tight, whereas the plain sum
+                    # is about half the Gauss-Newton Hessian.
+                    h = h.mul_(2)
 
                 if loss.backward:
                     g = g.neg_()
@@ -957,13 +1393,9 @@ class PairwiseRegisterStep:
                        sumloss.add_(llx, alpha=factor))
 
         if self.affine.penalty is not None:
-            lla = logaff * self.affine.penalty
-            if grad:
-                sumgrad += lla
-            if hess:
-                sumhess.diagonal(0, -1, -2).add_(self.affine.penalty)
-            lla = 0.5 * lla.dot(logaff)
-            sumloss += lla
+            lla = self._affine_penalty(logaff, sumgrad if grad else None,
+                                       sumhess if hess else None)
+            # (the value is added to `sumloss` by `self.print`)
         else:
             lla = 0
 
@@ -971,7 +1403,7 @@ class PairwiseRegisterStep:
         #                           VERBOSITY
         # ==============================================================
         sumloss = self.print('affine', sumloss, lla=lla, llv=self.llv,
-                             in_line_search=in_line_search)
+                             in_line_search=in_line_search, param=logaff)
 
         # ==============================================================
         #                           RETURN
@@ -982,6 +1414,41 @@ class PairwiseRegisterStep:
         if hess:
             out.append(sumhess)
         return tuple(out) if len(out) > 1 else out[0]
+
+    def _sampled_voxels(self, loss, all_voxels=False):
+        """Voxels of the fixed image on which a loss of the affine-only
+        fit is evaluated (see `SampledVoxels`).
+
+        A subset is drawn the first time it is needed and kept by this
+        step (i.e., for one pyramid level), so that the objective is the
+        same function across iterations and line searches. The seed is
+        fixed, so that a run is reproducible.
+        """
+        n = None if all_voxels else getattr(self.affine, 'samples', None)
+        if n == 'auto':
+            n = self._auto_samples(loss)
+        if n and getattr(loss.loss, 'spatial', False):
+            if not self._samples.get('warned'):
+                import warnings
+                warnings.warn(f'{type(loss.loss).__name__} depends on the '
+                              f'spatial arrangement of the voxels: it is '
+                              f'evaluated on all voxels (samples ignored).')
+                self._samples['warned'] = True
+            n = None
+        key = (id(loss.fixed), n or None)
+        if key not in self._samples:
+            if n and self._sample_rng is None:
+                self._sample_rng = torch.Generator().manual_seed(0)
+            self._samples[key] = SampledVoxels(loss.fixed, n, self._sample_rng)
+        return self._samples[key]
+
+    def _auto_samples(self, loss):
+        """Number of samples of `samples='auto'` (see `auto_samples`)"""
+        from .objects import auto_samples
+        nb_params = len(self.affine.parameters())
+        cells = loss.loss.histogram_cells(loss.moving.dat, loss.fixed.dat,
+                                          loss.fixed.dim)
+        return auto_samples(nb_params, cells)
 
     def do_affine_only(self, logaff, grad=False, hess=False, in_line_search=False):
         """Forward pass for updating the affine component (nonlin is None)"""
@@ -1022,34 +1489,45 @@ class PairwiseRegisterStep:
             aff = linalg.lmdiv(aff_mov, aff)
             gaff = gaff00 @ aff_fix
             gaff = linalg.lmdiv(aff_mov, gaff)
-            phi = spatial.affine_grid(aff, fixed.shape)
 
             # ----------------------------------------------------------
-            # forward pass
+            # forward pass (on all fixed voxels, or on a subset)
             # ----------------------------------------------------------
-            warped, warped_mask = moving.pull(phi, mask=True)
-            if fixed.masked:
-                if warped_mask is None:
-                    mask = fixed.mask
+            def forward(voxels):
+                psi = voxels.affine_grid(aff)
+                warped, warped_mask = moving.pull(psi, mask=True)
+                if voxels.mask is None:
+                    mask = warped_mask
+                elif warped_mask is None:
+                    mask = voxels.mask
                 else:
-                    mask = warped_mask * fixed.mask
-            else:
-                mask = warped_mask
+                    mask = warped_mask * voxels.mask
+                return psi, warped, warped_mask, mask
+
+            voxels = self._sampled_voxels(loss)
+            psi, warped, warped_mask, mask = forward(voxels)
+            grid = voxels.coords(aff)
 
             if do_print:
                 has_printed = True
+                # the plot shows all voxels
+                if not voxels.sampled:
+                    ppsi, pwarped, pwarped_mask, pmask = \
+                        psi, warped, warped_mask, mask
+                else:
+                    pvoxels = self._sampled_voxels(loss, all_voxels=True)
+                    ppsi, pwarped, pwarped_mask, pmask = forward(pvoxels)
                 lam = None
                 if hasattr(loss.loss, 'irls'):
-                    _, _, lam = loss.loss.irls(warped, fixed.dat,
-                                               loss.loss.lam, mask,
-                                               loss.loss.joint,
-                                               warped.dim()-1)
-                    if mask is not None:
-                        lam *= mask
+                    # lam estimated by the last evaluation: no IRLS loop
+                    lam = loss.loss.weighted_lam(pwarped, fixed.dat, pmask,
+                                                 pwarped.dim()-1)
+                    if pmask is not None:
+                        lam *= pmask
                 if moving.previewed:
-                    preview = moving.pull(phi, preview=True, dat=False)
+                    preview = moving.pull(ppsi, preview=True, dat=False)
                 else:
-                    preview = warped
+                    preview = pwarped
                 init = spatial.affine_lmdiv(moving.affine, fixed.affine)
                 if _almost_identity(init) and moving.shape == fixed.shape:
                     init = moving.dat
@@ -1059,16 +1537,18 @@ class PairwiseRegisterStep:
                     if initmask is not None:
                         init = init * initmask
                 dat = fixed.preview * fixed.mask if fixed.masked else fixed.preview
-                preview = preview * warped_mask if warped_mask is not None else preview
+                preview = preview * pwarped_mask if pwarped_mask is not None else preview
                 self.mov2fix(dat, init, preview, lam=lam,
                              title=f'(affine) {self.n_iter:03d}')
+                del ppsi, pwarped, pwarped_mask, pmask
 
             # ----------------------------------------------------------
             # derivatives wrt moving
             # ----------------------------------------------------------
             g = h = None
-            loss_args = (warped, fixed.dat)
-            loss_kwargs = dict(dim=fixed.dim, mask=mask)
+            loss_args = (warped, voxels.dat)
+            loss_kwargs = dict(dim=fixed.dim, mask=mask,
+                               **voxels.loss_kwargs(loss.loss))
             state = loss.loss.get_state()
             if not grad and not hess:
                 llx = loss.loss.loss(*loss_args, **loss_kwargs)
@@ -1084,11 +1564,13 @@ class PairwiseRegisterStep:
             # chain rule -> derivatives wrt Lie parameters
             # ----------------------------------------------------------
 
-            def compose_grad(g, h, g_mu, g_aff):
+            def compose_grad(g, h, g_mu, g_aff, grid=None):
                 """
                 g, h : gradient/Hessian of loss wrt moving image
                 g_mu : spatial gradients of moving image
                 g_aff : gradient of affine matrix wrt Lie parameters
+                grid : coordinates the affine is applied to
+                       (default: the identity grid of the fixed lattice)
                 returns g, h: gradient/Hessian of loss wrt Lie parameters
                 """
                 # Note that `h` can be `None`, but the functions I
@@ -1096,7 +1578,7 @@ class PairwiseRegisterStep:
                 dim = g_mu.shape[-1]
                 g = regutils.jg(g_mu, g)
                 h = regutils.jhj(g_mu, h)
-                g, h = regutils.affine_grid_backward(g, h)
+                g, h = regutils.affine_grid_backward(g, h, grid=grid)
                 dim2 = dim * (dim + 1)
                 g = g.reshape([*g.shape[:-2], dim2])
                 g_aff = g_aff[..., :-1, :]
@@ -1110,8 +1592,8 @@ class PairwiseRegisterStep:
 
             # compose with spatial gradients
             if grad or hess:
-                mugrad = moving.pull_grad(phi, rotate=False)
-                g, h = compose_grad(g, h, mugrad, gaff)
+                mugrad = moving.pull_grad(psi, rotate=False)
+                g, h = compose_grad(g, h, mugrad, gaff, grid=grid)
 
                 if loss.backward:
                     g = g.neg_()
@@ -1124,13 +1606,9 @@ class PairwiseRegisterStep:
                        sumloss.add_(llx, alpha=factor))
 
         if self.affine.penalty is not None:
-            lla = logaff * self.affine.penalty
-            if grad:
-                sumgrad += lla
-            if hess:
-                sumhess.diagonal(0, -1, -2).add_(self.affine.penalty)
-            lla = 0.5 * lla.dot(logaff)
-            sumloss += lla
+            lla = self._affine_penalty(logaff, sumgrad if grad else None,
+                                       sumhess if hess else None)
+            # (the value is added to `sumloss` by `self.print`)
         else:
             lla = 0
 
@@ -1138,7 +1616,7 @@ class PairwiseRegisterStep:
         #                           VERBOSITY
         # ==============================================================
         sumloss = self.print('affine_only', sumloss, lla=lla,
-                             in_line_search=in_line_search)
+                             in_line_search=in_line_search, param=logaff)
 
         # ==============================================================
         #                           RETURN

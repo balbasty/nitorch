@@ -49,12 +49,24 @@ from ._regularisers import (absolute, membrane, bending,
                             absolute_grid, membrane_grid, bending_grid,
                             lame_shear, lame_div,
                             absolute_diag, membrane_diag, bending_diag,
+                            regulariser_grid_diag,
                             regulariser_grid_kernel, regulariser_kernel)
 from ._spconv import spconv
 if compiled_backend == 'C':
     import nitorch._C.solve as c_solvers
 else:
     c_solvers = None
+
+
+def _c_supports(weights=None, bending=0, lame=0):
+    """Whether the compiled solvers implement this problem: they do not
+    implement per-penalty weight maps (dict), nor weighted (RLS)
+    bending or linear-elastic energies (the TorchScript solvers do)."""
+    if weights is None:
+        return True
+    if isinstance(weights, dict):
+        return False
+    return not (any(py.ensure_list(bending)) or any(py.ensure_list(lame)))
 
 # TODO:
 #   - implement separable prolong/restrict (with torchscript?)
@@ -567,6 +579,7 @@ class _FieldFMG(_FMG):
                        inplace=True)
             if self.optim == 'relax':
                 prm['scheme'] = (3 if bending else 'checkerboard')
+                prm['dim'] = self.dim
             def solve(b, x0=None, it=None):
                 pprm = prm
                 if it is not None:
@@ -656,7 +669,7 @@ class _FieldFMG(_FMG):
                        tolerance=self.tolerance, stop=self.stop,
                        scheme=(3 if self.bending else
                                'checkerboard'),
-                       inplace=True)
+                       inplace=True, dim=self.dim)
 
             def solve(b, x0=None, it=None):
                 pprm = prm
@@ -797,10 +810,18 @@ class _GridFMG(_FMG):
                 wa = w['absolute']
                 wm = w['membrane']
                 wb = w['bending']
-                wl = w['lame']
+                wl = w.get('lame', None)
             else:
                 wa = wb = wm = wl = w
             wl = py.ensure_list(wl, 2)
+
+            # weights are stored with a trailing singleton channel dimension
+            # (for restriction/prolongation), but regularisers expect
+            # (..., *spatial) weight maps
+            def squeeze(w):
+                return w[..., 0] if torch.is_tensor(w) else w
+            wa, wm, wb = squeeze(wa), squeeze(wm), squeeze(wb)
+            wl = [squeeze(w1) for w1 in wl]
             has_weights = (wa is not None or wm is not None or wb is not None
                            or any(w is not None for w in wl))
 
@@ -829,29 +850,12 @@ class _GridFMG(_FMG):
                 return y
 
             # diagonal of the regulariser
-            if has_weights:
-                smo = h.new_zeros([*batch, *spatial, self.dim])
-            else:
-                smo = h.new_zeros(self.dim)
-            if self.absolute:
-                smo.add_(absolute_diag(weights=wa), alpha=self.absolute)
-            if self.membrane:
-                smo.add_(membrane_diag(weights=wm, **opt), alpha=self.membrane)
-            if self.bending:
-                smo.add_(bending_diag(weights=wb, **opt), alpha=self.bending)
-            vx2 = utils.make_vector(vx, **utils.backend(smo)).square()
-            smo *= vx2
-            ivx2 = vx2.reciprocal_()
-            if self.lame[0]:
-                if wl[0] is not None:
-                    smo.add_(wl[0], alpha=2 * self.lame[0] * (1 + ivx2.sum() / ivx2))
-                else:
-                    smo += 2 * self.lame[0] * (1 + ivx2.sum() / ivx2)
-            if self.lame[1]:
-                if wl[1] is not None:
-                    smo.add_(wl[1], alpha=2 * self.lame[1])
-                else:
-                    smo += 2 * self.lame[1]
+            smo = regulariser_grid_diag(
+                self.dim, absolute=self.absolute, membrane=self.membrane,
+                bending=self.bending, lame=self.lame, voxel_size=vx,
+                bound=self.bound, **utils.backend(h),
+                weights=(dict(absolute=wa, membrane=wm, bending=wb, lame=wl)
+                         if has_weights else None))
             smo *= factor
 
             h_smo = h.clone()
@@ -877,6 +881,7 @@ class _GridFMG(_FMG):
                        tolerance=self.tolerance, stop=self.stop, inplace=True)
             if self.optim == 'relax':
                 prm['scheme'] = (3 if self.bending else 'checkerboard')
+                prm['dim'] = self.dim
 
             def solve(b, x0=None):
                 return optim(forward, b, x=x0, precond=precond, **prm)
@@ -928,20 +933,10 @@ class _GridFMG(_FMG):
                 return v
 
             # diagonal of the regulariser
-            smo = h.new_zeros(self.dim)
-            if self.absolute:
-                smo.add_(absolute_diag(), alpha=self.absolute)
-            if self.membrane:
-                smo.add_(membrane_diag(**opt), alpha=self.membrane)
-            if self.bending:
-                smo.add_(bending_diag(**opt), alpha=self.bending)
-            vx2 = utils.make_vector(vx, **utils.backend(smo)).square()
-            smo *= vx2
-            ivx2 = vx2.reciprocal_()
-            if self.lame[0]:
-                smo += 2 * self.lame[0] * (1 + ivx2.sum() / ivx2)
-            if self.lame[1]:
-                smo += 2 * self.lame[1]
+            smo = regulariser_grid_diag(
+                self.dim, absolute=self.absolute, membrane=self.membrane,
+                bending=self.bending, lame=self.lame, voxel_size=vx,
+                bound=self.bound, **utils.backend(h))
             smo *= factor
 
             h_smo = h.clone()
@@ -958,7 +953,7 @@ class _GridFMG(_FMG):
                        scheme=(3 if self.bending else
                                2 if any(self.lame) else
                                'checkerboard'),
-                       inplace=True)
+                       inplace=True, dim=self.dim)
 
             def solve(b, x0=None):
                 return optim(forward, b, x=x0, precond=precond, **prm)
@@ -1020,7 +1015,7 @@ def solve_grid_fmg(hessian, gradient, absolute=0, membrane=0, bending=0,
                                      absolute=absolute, factor=factor,
                                      voxel_size=voxel_size)
 
-    if c_solvers:
+    if c_solvers and _c_supports(weights, bending, lame):
         if optim == 'relaks':  optim = 'relax'
         return c_solvers.c_fmg_grid(
             hessian, gradient, weights,
@@ -1088,11 +1083,11 @@ def solve_field_fmg(hessian, gradient, weights=None, voxel_size=1, bound='dct2',
     else:
         has_bending = bool(bending)
     if not (has_membrane or has_bending):
-        return solve_field_closedform(hessian, gradient, weights=weights,
+        return solve_field_closedform(hessian, gradient, weights=weights, dim=dim,
                                       absolute=absolute, factor=factor)
 
     dim = dim or (gradient.dim() - 1)
-    if c_solvers:
+    if c_solvers and _c_supports(weights, bending):
         if optim == 'relaks':  optim = 'relax'
         return c_solvers.c_fmg(
             hessian, gradient, weights, dim,
@@ -1167,7 +1162,7 @@ def solve_field(hessian, gradient, weights=None, dim=None,
     optim : {'cg', 'relax'}, default='cg'
     max_iter : int, default=16
     tolerance : float, default=1e-5
-    stop : {'e', 'a'}, default='e'
+    stop : {'diff', 'gain', 'max_gain'}, default='max_gain'
     precond : callable, optional
     verbose : int, default=0
 
@@ -1185,11 +1180,11 @@ def solve_field(hessian, gradient, weights=None, dim=None,
     else:
         has_bending = bool(bending)
     if not (has_membrane or has_bending):
-        return solve_field_closedform(hessian, gradient, weights=weights,
+        return solve_field_closedform(hessian, gradient, weights=weights, dim=dim,
                                       absolute=absolute, factor=factor)
 
     dim = dim or (gradient.dim() - 1)
-    if c_solvers:
+    if c_solvers and _c_supports(weights, bending):
         if optim == 'relaks':  optim = 'relax'
         if optim == 'cg':
             return c_solvers.c_pcg(
@@ -1311,7 +1306,38 @@ def solve_field(hessian, gradient, weights=None, dim=None,
         prm = dict(max_iter=max_iter, verbose=verbose, stop=stop,
                    tolerance=tolerance)
         if optim == 'relax':
+            # `optimizers.relax` expects a channel-last layout
+            # (..., *spatial, K) and colours the `dim` dimensions
+            # before the last one. Our tensors are channel-first
+            # (..., K, *spatial), so we move the channel dimension to
+            # the end and wrap the operators accordingly. Without this,
+            # the red-black checkerboard would be defined over
+            # (..., K, *spatial[:-1]) instead of the spatial dimensions.
             prm['scheme'] = (3 if bending else 'checkerboard')
+            prm['dim'] = dim
+            forward_cf, precond_cf = forward, precond
+
+            def to_last(x):
+                return utils.fast_movedim(x, -dim-1, -1)
+
+            def to_first(x):
+                return utils.fast_movedim(x, -1, -dim-1)
+
+            def forward(x):
+                return to_last(forward_cf(to_first(x)))
+
+            def precond(x, s=Ellipsis):
+                if s is not Ellipsis:
+                    s = tuple(s)
+                    if s and s[0] is Ellipsis:
+                        s = s[1:]
+                    # channel-last slicer (*spatial, K) -> channel-first
+                    s = (Ellipsis, s[-1], *s[-dim-1:-1])
+                return to_last(precond_cf(to_first(x), s))
+
+            result = optimizers.relax(forward, to_last(gradient),
+                                      precond=precond, **prm)
+            return to_first(result)
         optim = getattr(optimizers, optim)
         result = optim(forward, gradient, precond=precond, **prm)
     return result
@@ -1319,7 +1345,7 @@ def solve_field(hessian, gradient, weights=None, dim=None,
 
 def solve_grid(hessian, gradient, absolute=0, membrane=0, bending=0,
                lame=0, factor=1, voxel_size=1, bound='dft', weights=None,
-               optim='cg', max_iter=16, tolerance=1e-5, stop='e',
+               optim='cg', max_iter=16, tolerance=1e-5, stop='max_gain',
                verbose=False):
     """Solve a positive-definite linear system of the form (H + L)v = g
 
@@ -1364,7 +1390,7 @@ def solve_grid(hessian, gradient, absolute=0, membrane=0, bending=0,
                                      absolute=absolute, factor=factor,
                                      voxel_size=voxel_size)
 
-    if c_solvers:
+    if c_solvers and _c_supports(weights, bending, lame):
         if optim == 'relaks':  optim = 'relax'
         if optim == 'cg':
             return c_solvers.c_pcg_grid(
@@ -1385,7 +1411,7 @@ def solve_grid(hessian, gradient, absolute=0, membrane=0, bending=0,
     absolute = absolute * factor
     membrane = membrane * factor
     bending = bending * factor
-    lame = [l*factor for l in utils.make_vector(lame, 2).tolist()]
+    lame = [l*factor for l in utils.make_vector(lame, 2, dtype=torch.double).tolist()]
     no_reg = not (membrane or bending or any(lame))
 
     # regulariser
@@ -1416,35 +1442,10 @@ def solve_grid(hessian, gradient, absolute=0, membrane=0, bending=0,
         return y
 
     # diagonal of the regulariser
-    vx2 = voxel_size.square()
-    ivx2 = vx2.reciprocal()
-    smo = torch.zeros_like(gradient) if has_weights else 0
-    if absolute:
-        if wa is not None:
-            smo.add_(wa, alpha=absolute * vx2)
-        else:
-            smo += absolute * vx2
-    if membrane:
-        if wm is not None:
-            smo.add_(wm, alpha=2 * membrane * ivx2.sum() * vx2)
-        else:
-            smo += 2 * membrane * ivx2.sum() * vx2
-    if bending:
-        val = torch.combinations(ivx2, r=2).prod(dim=-1).sum()
-        if wb is not None:
-            smo.add_(wb, alpha=(8 * val + 6 * ivx2.square().sum()) * vx2)
-        else:
-            smo += bending * (8 * val + 6 * ivx2.square().sum()) * vx2
-    if lame[0]:
-        if wl[0] is not None:
-            smo.add_(wl[0], alpha=2 * lame[0] * (1 + ivx2.sum() / ivx2))
-        else:
-            smo += 2 * lame[0] * (1 + ivx2.sum() / ivx2)
-    if lame[1]:
-        if wl[1] is not None:
-            smo.add_(wl[1], alpha=2 * lame[1])
-        else:
-            smo += 2 * lame[1]
+    smo = regulariser_grid_diag(dim, absolute=absolute, membrane=membrane,
+                                bending=bending, lame=lame,
+                                voxel_size=voxel_size, bound=bound,
+                                weights=weights, **backend)
 
     if smo.shape[-1] > hessian.shape[-1]:
         hessian_smo = hessian + smo
@@ -1468,6 +1469,7 @@ def solve_grid(hessian, gradient, absolute=0, membrane=0, bending=0,
             prm['scheme'] = (3 if bending else
                              2 if any(lame) else
                              'checkerboard')
+            prm['dim'] = dim
         optim = getattr(optimizers, optim)
         result = optim(forward, gradient, precond=precond, **prm)
     return result
@@ -1475,7 +1477,7 @@ def solve_grid(hessian, gradient, absolute=0, membrane=0, bending=0,
 
 def solve_grid_kernel(hessian, gradient, absolute=0, membrane=0, bending=0,
                       lame=0, factor=1, voxel_size=1, bound='dft',
-                      optim='relax', max_iter=16, tolerance=1e-5, stop='e',
+                      optim='relax', max_iter=16, tolerance=1e-5, stop='max_gain',
                       verbose=False):
     """Solve a positive-definite linear system of the form (H + L)v = g
 
@@ -1559,20 +1561,9 @@ def solve_grid_kernel(hessian, gradient, absolute=0, membrane=0, bending=0,
         return v
 
     # diagonal of the regulariser
-    vx2 = voxel_size.square()
-    ivx2 = vx2.reciprocal()
-    smo = 0
-    if absolute:
-        smo += absolute * vx2
-    if membrane:
-        smo += 2 * membrane * ivx2.sum() * vx2
-    if bending:
-        val = torch.combinations(ivx2, r=2).prod(dim=-1).sum()
-        smo += bending * (8 * val + 6 * ivx2.square().sum()) * vx2
-    if lame[0]:
-        smo += 2 * lame[0] * (1 + ivx2.sum() / ivx2)
-    if lame[1]:
-        smo += 2 * lame[1]
+    smo = regulariser_grid_diag(dim, absolute=absolute, membrane=membrane,
+                                bending=bending, lame=lame,
+                                voxel_size=voxel_size, bound=bound, **backend)
     hessian_smo = hessian.clone()
     hessian_smo[..., :dim] += smo
 
@@ -1591,6 +1582,7 @@ def solve_grid_kernel(hessian, gradient, absolute=0, membrane=0, bending=0,
             prm['scheme'] = (3 if bending else
                              2 if any(lame) else
                              'checkerboard')
+            prm['dim'] = dim
             prm['mode'] = 2
         optim = getattr(optimizers, optim)
         prm['verbose'] = False
@@ -1601,7 +1593,7 @@ def solve_grid_kernel(hessian, gradient, absolute=0, membrane=0, bending=0,
 def solve_field_kernel(hessian, gradient, dim=None,
                        absolute=0, membrane=0, bending=0, factor=1,
                        voxel_size=1, bound='dct2',
-                       optim='relax', max_iter=16, tolerance=1e-5, stop='e',
+                       optim='relax', max_iter=16, tolerance=1e-5, stop='max_gain',
                        verbose=False):
     """Solve a positive-definite linear system of the form (H + L)v = g
 
@@ -1632,7 +1624,7 @@ def solve_field_kernel(hessian, gradient, dim=None,
     optim : {'cg', 'relax'}, default='cg'
     max_iter : int, default=16
     tolerance : float, default=1e-5
-    stop : {'e', 'a'}, default='e'
+    stop : {'diff', 'gain', 'max_gain'}, default='max_gain'
     verbose : int, default=0
 
     Returns
@@ -1723,6 +1715,7 @@ def solve_field_kernel(hessian, gradient, dim=None,
             prm['scheme'] = (3 if bending else
                              'checkerboard')
             prm['mode'] = 2
+            prm['dim'] = dim
         optim = getattr(optimizers, optim)
         prm['verbose'] = False
         result = optim(forward, gradient, precond=precond, **prm)
@@ -1774,7 +1767,7 @@ def solve_field_closedform(hessian, gradient, weights=None, dim=None,
     """
 
     dim = dim or (gradient.dim() - 1)
-    if c_solvers:
+    if c_solvers and _c_supports(weights):
         return c_solvers.c_precond(
             gradient, weights, hessian, dim, absolute, factor=factor)
 
@@ -1848,7 +1841,7 @@ def solve_grid_closedform(hessian, gradient, weights=None,
     solution : (..., *spatial, D) tensor
 
     """
-    if c_solvers:
+    if c_solvers and _c_supports(weights):
         return c_solvers.c_precond_grid(
             gradient, weights, hessian, absolute, factor=factor,
             voxel_size=voxel_size)

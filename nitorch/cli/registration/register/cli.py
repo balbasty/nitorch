@@ -1,9 +1,13 @@
 from functools import partial
 
 from nitorch.cli.cli import commands
+from nitorch.cli.utils import setup_device as _setup_device
 from nitorch.core.cli import ParseError
-from .parser import parser, help
+from .parser import (
+    parser, help, default_momentum, default_affine_momentum
+)
 from nitorch.tools.registration import objects
+from nitorch.tools.registration.losses import stack_distance
 from nitorch.tools.registration.pairwise_preproc import (
     map_image, load_image, preproc_image
 )
@@ -20,11 +24,12 @@ from nitorch.tools.registration.pairwise_makeobj import (
 )
 from nitorch.tools.registration.pairwise_run import run
 from nitorch import io, spatial
-from nitorch.core import py
+from nitorch.core import py, dtypes
 import torch
 import sys
 import os
 import json
+import copy
 import warnings
 
 
@@ -41,8 +46,10 @@ def cli(args=None):
     except ParseError as e:
         print(help[1])
         print(f'[ERROR] {str(e)}', file=sys.stderr)
-    # except Exception as e:
-    #     print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
 
 
 commands['register'] = cli
@@ -64,12 +71,67 @@ def _cli(args):
         print(options)
         print('')
 
+    check_options(options)
     _main(options)
+
+
+def _check_template(value, what, **keys):
+    """Check that an output path (template) can be formatted, so that
+    a bad value fails before the fit rather than after it."""
+    if value in (None, False, ''):
+        return
+    if not isinstance(value, str):
+        raise ParseError(f'{what}: expected a path or true/false, '
+                         f'got {value!r}')
+    try:
+        value.format(sep=os.path.sep, **keys)
+    except (KeyError, IndexError, ValueError) as e:
+        raise ParseError(f'{what}: invalid path template {value!r} '
+                         f'(available keys: '
+                         f'{", ".join(["sep", *keys])}): {e}')
+
+
+def check_options(options):
+    """Validate options that the parser cannot check by itself."""
+    if options.dim != 3:
+        raise ParseError(f'-d/--dim: only 3 spatial dimensions are '
+                         f'supported (got {options.dim}). 2D images are '
+                         f'registered as single-slice volumes; use -2d in '
+                         f'@affine/@nonlin for in-plane transforms.')
+    filekeys = dict(dir='', base='', ext='')
+    for loss in options.loss:
+        if loss.name == 'sqz' and getattr(loss, 'weight', None) == 'auto':
+            raise ParseError('@loss sqz -w/--weight: `auto` is not '
+                             'supported (the squeezed product has no '
+                             'automatic weighting); give a number.')
+        for side in ('fix', 'mov'):
+            opt = getattr(loss, side)
+            if opt.edt and loss.name != 'edt':
+                raise ParseError(f'@@{side} -e/--edt: only valid with '
+                                 f'`@loss edt` (got `@loss {loss.name}`)')
+            if opt.edt and opt.label is not False:
+                raise ParseError(f'@@{side}: -e/--edt (distance map) and '
+                                 f'-l/--label (label map) are exclusive')
+            _check_template(opt.output, f'@@{side} -o/--output', **filekeys)
+            _check_template(opt.resliced, f'@@{side} -r/--resliced', **filekeys)
+    for group in ('affine', 'nonlin'):
+        opt = getattr(options, group, None)
+        if opt:
+            _check_template(opt.output, f'@{group} -o/--output',
+                            dir='', name='')
+            optim = getattr(opt, 'optim', None)
+            if optim:
+                _check_template(getattr(optim, 'output', None),
+                                f'@{group} @@optim -o/--output',
+                                dir='', name='')
+    if options.nonlin:
+        _check_template(options.nonlin.hessian, '@nonlin -h/--hessian',
+                        dir='', name='')
 
 
 def _main(options):
     device = setup_device(*options.device)
-    dim = 3
+    dim = options.dim or 3  # only 3 is supported (see `check_options`)
 
     if options.odir:
         os.makedirs(options.odir, exist_ok=True)
@@ -117,14 +179,32 @@ def _main(options):
                         fix = getattr(loss.fixed, get_center)()
                         mov = getattr(loss.moving, get_center)()
                         wgt = 0.5 * (
-                            torch.Size(fix.shape[1:]).numel() +
-                            torch.Size(mov.shape[1:]).numel()
+                            torch.Size(loss.fixed.shape).numel() +
+                            torch.Size(loss.moving.shape).numel()
                         )
                         num += (mov - fix) * wgt
                         den += wgt
                 shift = num / den
                 affine_init = torch.eye(4)
                 affine_init[:-1, -1] = shift
+
+        # affine prior precision: as for @nonlin, the precision of each
+        # group is FACTOR (global, 0 = no penalty) x its group factor
+        # (-t/-r/-z/-s, default 1)
+        factor = options.affine.factor
+        if isinstance(factor, (list, tuple)):
+            factor = factor[0] if factor else 0.
+        factor = float(factor)
+        groups = ('translation', 'rotation', 'zoom', 'shear')
+        per_group = {g: getattr(options.affine, g, 1.) for g in groups}
+        per_group = {g: 1. if v is None else float(v)
+                     for g, v in per_group.items()}
+        if not factor:
+            affine_penalty = None
+        elif all(v == 1. for v in per_group.values()):
+            affine_penalty = factor     # lambda * I, as without -t/-r/-z/-s
+        else:
+            affine_penalty = {g: factor * v for g, v in per_group.items()}
 
         # build affine object
         if options.affine.is2d is not False:
@@ -134,10 +214,12 @@ def _main(options):
                 affine0 = losses[0].fixed.affine
             affine = make_affine_2d(options.affine.is2d, affine0,
                                     options.affine.name, options.affine.position,
-                                    init=affine_init)
+                                    penalty=affine_penalty, init=affine_init,
+                                    samples=options.affine.samples)
         else:
             affine = make_affine(options.affine.name, options.affine.position,
-                                 init=affine_init)
+                                 penalty=affine_penalty, init=affine_init,
+                                 samples=options.affine.samples)
 
     if options.save_progress:
         save_now(affine, None)
@@ -154,15 +236,19 @@ def _main(options):
             bending=options.nonlin.bending,
             lame=options.nonlin.lame,
         )
+        nonlin_options = dict(options.nonlin)
+        if 'exact' in nonlin_options:
+            # `@nonlin shoot --exact` -> `ShootModel(fast=False)`
+            nonlin_options['fast'] = not nonlin_options.pop('exact')
         if options.nonlin.is2d is not False:
             if isinstance(losses[0], objects.SumSimilarity):
                 affine0 = losses[0][0].fixed.affine
             else:
                 affine0 = losses[0].fixed.affine
             nonlin = make_nonlin_2d(options.nonlin.is2d, affine0,
-                                    images, options.nonlin.name, **options.nonlin)
+                                    images, options.nonlin.name, **nonlin_options)
         else:
-            nonlin = make_nonlin(images, options.nonlin.name, **options.nonlin)
+            nonlin = make_nonlin(images, options.nonlin.name, **nonlin_options)
 
     if not affine and not nonlin:
         raise ValueError('At least one of @affine or @nonlin must be used.')
@@ -170,15 +256,24 @@ def _main(options):
     # ------------------------------------------------------------------
     #                           BUILD OPTIM
     # ------------------------------------------------------------------
-    order = min(loss.loss.order for loss in losses[0])
+    first_level = losses if options.pyramid.concurrent else losses[0]
+    order = min(loss.order for loss in first_level.losses())
     interleaved = options.optim.name[0] == 'i'
 
     affine_optim = None
+    affine_momentum_output = None
+    momentum_output = None
     if affine and options.affine.optim.name != 'none':
         if not options.affine.optim.max_iter:
             options.affine.optim.max_iter = 50 if interleaved else 100
+        optim_kwargs = dict(options.affine.optim)
+        # The momentum of an affine optimizer is a vector of a few
+        # Lie-algebra coefficients, not a map: written as JSON.
+        affine_momentum_output = optim_kwargs.pop('output', None)
+        if affine_momentum_output == default_momentum:
+            affine_momentum_output = default_affine_momentum
         affine_optim = make_affine_optim(options.affine.optim.name, order,
-                                         **options.affine.optim)
+                                         **optim_kwargs)
     elif affine and options.affine.optim.name == 'none':
         affine_optim = 'none'
 
@@ -186,17 +281,26 @@ def _main(options):
     if nonlin and options.nonlin.optim.name != 'none':
         if not options.nonlin.optim.max_iter:
             options.nonlin.optim.max_iter = 10 if interleaved else 50
+        optim_kwargs = dict(options.nonlin.optim)
+        momentum_output = optim_kwargs.pop('output', None)
         nonlin_optim = make_nonlin_optim(options.nonlin.optim.name, order,
-                                         **options.nonlin.optim, nonlin=nonlin)
+                                         **optim_kwargs, nonlin=nonlin)
     elif nonlin and options.nonlin.optim.name == 'none':
         nonlin_optim = 'none'
 
     # ------------------------------------------------------------------
     #                           BACKEND STUFF
     # ------------------------------------------------------------------
-    if options.verbose > 1:
-        import matplotlib
-        matplotlib.use('TkAgg')
+    # Plotting (-v >= 3) uses matplotlib's default backend selection, which
+    # honours MPLBACKEND / matplotlibrc and falls back to a non-interactive
+    # backend (Agg) when no display is available. Without matplotlib, the
+    # registration runs without live plots.
+    if options.verbose > 2:
+        try:
+            import matplotlib  # noqa: F401
+        except ImportError:
+            warnings.warn('matplotlib is not installed: live plotting is '
+                          'disabled.')
 
     # local losses may benefit from selecting the best conv
     if hasattr(torch.backends, 'cudnn'):
@@ -209,12 +313,14 @@ def _main(options):
     affine, nonlin = run(
         losses, affine, nonlin, affine_optim, nonlin_optim,
         pyramid=not options.pyramid.concurrent,
+        reg_modulation=options.pyramid.reg_modulation,
         interleaved=options.optim.name != 'sequential',
         progressive=getattr(options.affine, 'progressive', False),
         max_iter=options.optim.max_iter,
         tolerance=options.optim.tolerance,
         verbose=options.verbose,
         framerate=options.framerate,
+        hessian=bool(options.nonlin and options.nonlin.hessian),
         save=save_now if options.save_progress else None
     )
 
@@ -240,26 +346,58 @@ def save_results(affine, nonlin=None, options=None, dim=None, device=None):
             aff = aff.matmul(aff)
         io.transforms.savef(aff.cpu(), fname, type=1)  # 1 = RAS_TO_RAS
 
+        # final momentum of nes/ogm (`delta`: last step of the auxiliary
+        # sequence, in the basis of the optimised Lie parameters)
+        delta = getattr(affine_optim, 'delta', None)
+        if affine_momentum_output and torch.is_tensor(delta):
+            fname = affine_momentum_output.format(
+                dir=odir, sep=os.path.sep, name=options.affine.name)
+            basis = affine.optim or affine.basis_name
+            with open(fname, 'w') as f:
+                json.dump({'basis': basis,
+                           'momentum': delta.detach().cpu().tolist()}, f)
+            if options.verbose:
+                print('Affine momentum ->', fname)
+
     if nonlin:
         if options.nonlin.output:
             fname = options.nonlin.output.format(
                 dir=odir, sep=os.path.sep, name=options.nonlin.name)
             io.savef(nonlin.dat.dat, fname, affine=nonlin.affine)
+            nldir, nlbase, _ = py.fileparts(fname)
+            fjson = os.path.join(nldir, nlbase + '.json')
             if isinstance(nonlin, objects.ShootModel):
-                nldir, nlbase, _ = py.fileparts(fname)
-                fname = os.path.join(nldir, nlbase + '.json')
-                with open(fname, 'w') as f:
+                with open(fjson, 'w') as f:
                     prm = dict(nonlin.penalty)
                     prm['factor'] = nonlin.factor / py.prod(nonlin.shape)
+                    # integration parameters actually used, so that
+                    # `reslice` exponentiates the velocity the same way
+                    prm['steps'] = nonlin.steps
+                    prm['fast'] = getattr(nonlin, 'fast', True)
+                    prm['inversion'] = nonlin.inversion
+                    prm['model'] = 'shoot'
                     json.dump(prm, f)
+            elif isinstance(nonlin, (objects.SVFModel, objects.SmallDefModel)):
+                # `reslice`/`compose`/`vexp` invert the warp the same way
+                with open(fjson, 'w') as f:
+                    json.dump(dict(model=nonlin.model,
+                                   inversion=nonlin.inversion), f)
             if options.verbose:
                 print('Nonlin ->', fname)
 
-        if (
-            options.nonlin.hessian and
-            getattr(nonlin, 'hess', None) is not None
-        ):
-            fname = options.nonlin.hessian.format(
+        # final momentum of nes/ogm (`delta`: last step of the auxiliary
+        # sequence, on the lattice of the velocity)
+        delta = getattr(nonlin_optim, 'delta', None)
+        if momentum_output and torch.is_tensor(delta):
+            fname = momentum_output.format(
+                dir=odir, sep=os.path.sep, name=options.nonlin.name)
+            io.savef(delta, fname, affine=nonlin.affine)
+            if options.verbose:
+                print('Momentum ->', fname)
+
+        hessian = options.nonlin.hessian
+        if hessian and getattr(nonlin, 'hess', None) is not None:
+            fname = hessian.format(
                 dir=odir, sep=os.path.sep, name=options.nonlin.name)
             io.savef(nonlin.hess, fname, affine=nonlin.affine)
             if options.verbose:
@@ -272,20 +410,7 @@ def save_results(affine, nonlin=None, options=None, dim=None, device=None):
 
 
 def setup_device(device='cpu', ndevice=0):
-    if device == 'gpu' and not torch.cuda.is_available():
-        warnings.warn('CUDA not available. Switching to CPU.')
-        device, ndevice = 'cpu', None
-    if device == 'cpu':
-        device = torch.device('cpu')
-        if ndevice:
-            torch.set_num_threads(ndevice)
-    else:
-        assert device == 'gpu'
-        if ndevice is not None:
-            device = torch.device(f'cuda:{ndevice}')
-        else:
-            device = torch.device('cuda')
-    return device
+    return _setup_device(device, ndevice)
 
 
 def get_spaces(fnames):
@@ -299,11 +424,38 @@ def get_spaces(fnames):
     return vxs, shapes
 
 
+def _stack_distance(dat, mask, affine, files, label=False, edt=False):
+    """Stack label maps and distance maps, for the edt loss.
+
+    If `edt`, the input is a distance map and the labels are its zeros.
+    Otherwise, the input is a label map (binarized unless loaded
+    with `-l`) and its distance map is computed.
+    """
+    # integer files are loaded with dequantization noise in [x, x+1)
+    integer = not any(dtypes.dtype(io.map(f).dtype).is_floating_point
+                      for f in py.make_list(files))
+    if edt:
+        labels = (dat < 1) if integer else (dat <= 0)
+        if not labels.any():
+            raise ValueError(f'{files}: a distance map (-e/--edt) must be '
+                             f'zero on the structures, but it has no zero')
+        dat = torch.cat([labels.to(dat.dtype), dat], -dat.dim())
+        return dat, mask, affine
+    if label is False:
+        # integer files: thresholding at 1 recovers the nonzero labels.
+        # floating point files are (hard or soft) labels in [0, 1].
+        dat = (dat >= 1 if integer else dat > 0.5).to(dat.dtype)
+    vx = spatial.voxel_size(affine).tolist()
+    dat = stack_distance(dat, dim=dat.dim() - 1, vx=vx)
+    return dat, mask, affine
+
+
 def build_losses(options, pyramids, device):
     dim = 3
 
-    losskeys = ('kernel', 'patch', 'bins', 'norm', 'fwhm',
-                'spline', 'weight', 'weighted', 'max_iter', 'slicewise')
+    losskeys = ('kernel', 'patch', 'bins', 'norm', 'fwhm', 'order',
+                'spline', 'weight', 'weighted', 'max_iter', 'slicewise',
+                'joint', 'stride', 'sigma')
     loadkeys = ('label', 'missing', 'world', 'affine', 'rescale',
                 'pad', 'bound', 'fwhm', 'mask', 'channels')
     imagekeys = ('pyramid', 'pyramid_method', 'discretize',
@@ -311,7 +463,8 @@ def build_losses(options, pyramids, device):
 
     image_dict = {}
     sumloss = 0
-    for loss, pyramid in zip(options.loss, pyramids):
+    owners = []  # index (into options.loss) of each similarity term
+    for n, (loss, pyramid) in enumerate(zip(options.loss, pyramids)):
         lossobj = make_loss(loss.name, **include(loss, losskeys))
         if not lossobj:
             # not a proper loss
@@ -323,19 +476,42 @@ def build_losses(options, pyramids, device):
         if loss.name in ('cat', 'dice'):
             loss.fix.rescale = (0, 0)
             loss.mov.rescale = (0, 0)
+        if loss.name == 'edt':
+            # Label maps: zero is the background, not a missing value,
+            # and intensities must not be rescaled.
+            # Only override the defaults, not explicit user values.
+            # Distance maps must be extrapolated: zero out of the field
+            # of view would be a perfect (and trivial) match.
+            for img in (loss.fix, loss.mov):
+                img.extrapolate = True
+                if tuple(img.rescale) == (0, 95):
+                    img.rescale = (0, 0)
+                if list(img.missing) == [0]:
+                    img.missing = []
         if loss.name == 'emmi':
             loss.mov.rescale = (0, 0)
             loss.fix.discretize = loss.fix.discretize or 256
-            loss.mov.soft_quantize = loss.mov.discretize or 16
+            # moving image: soft-quantized into (default) 16 bins
+            loss.mov.discretize = loss.mov.discretize or 16
+            if isinstance(loss.fix.discretize, tuple):
+                # `-d auto[:MX]`: J chosen per level from N and K
+                loss.fix.discretize = ('auto', loss.fix.discretize[1],
+                                       loss.mov.discretize)
+            loss.mov.soft = True
             loss.mov.missing = []
         loss.fix.pyramid = pyramid['fix']
         loss.mov.pyramid = pyramid['mov']
         loss.fix.pyramid_method = options.pyramid.name
         loss.mov.pyramid_method = options.pyramid.name
-        fix = make_image(*preproc_image(loss.fix.files, **include(loss.fix, loadkeys), dim=dim, device=device),
-                         **include(loss.fix, imagekeys))
-        mov = make_image(*preproc_image(loss.mov.files, **include(loss.mov, loadkeys), dim=dim, device=device),
-                         **include(loss.mov, imagekeys))
+        fix = preproc_image(loss.fix.files, **include(loss.fix, loadkeys), dim=dim, device=device)
+        mov = preproc_image(loss.mov.files, **include(loss.mov, loadkeys), dim=dim, device=device)
+        if loss.name == 'edt':
+            # stack the label maps with their distance maps (in mm)
+            fix, mov = [_stack_distance(*img, opt.files, label=opt.label,
+                                        edt=opt.edt)
+                        for img, opt in ((fix, loss.fix), (mov, loss.mov))]
+        fix = make_image(*fix, **include(loss.fix, imagekeys))
+        mov = make_image(*mov, **include(loss.mov, imagekeys))
         image_dict[loss.fix.name or loss.fix.files[0]] = fix
         image_dict[loss.mov.name or loss.mov.files[0]] = mov
 
@@ -343,18 +519,27 @@ def build_losses(options, pyramids, device):
         loss.factor = py.ensure_list(loss.factor, len(pyramid))[::-1]
         factor = loss.factor[-1] / (2 if loss.symmetric else 1)
         sumloss = sumloss + factor * objects.Similarity(lossobj, mov, fix)
+        owners.append(n)
 
-        # Backward loss
+        # Backward loss: the fixed image is warped to the moving image
+        # with the inverse transform (the images swap roles)
         if loss.symmetric:
             lossobj = make_loss(loss.name, **include(loss, losskeys))
+            bwd_fix, bwd_mov = mov, fix
             if loss.name == 'emmi':
-                loss.fix, loss.mov = loss.mov, loss.fix
-                loss.mov.rescale = (0, 0)
-                loss.fix.discretize = loss.fix.discretize or 256
-                loss.mov.soft_quantize = loss.mov.discretize or 16
-                fix = make_image(*load_image(loss.fix.files, **loss.fix, dim=dim, device=device), **loss.fix)
-                mov = make_image(*load_image(loss.mov.files, **loss.mov, dim=dim, device=device), **loss.mov)
-            sumloss = sumloss + factor * objects.Similarity(lossobj, mov, fix, backward=True)
+                # emmi preprocesses fixed and moving differently:
+                # reload both images with their roles swapped
+                optfix, optmov = copy.deepcopy(loss.mov), copy.deepcopy(loss.fix)
+                for key in ('rescale', 'missing', 'discretize'):
+                    setattr(optfix, key, getattr(loss.fix, key))
+                    setattr(optmov, key, getattr(loss.mov, key))
+                optfix.soft, optmov.soft = False, True
+                bwd_fix = make_image(*preproc_image(optfix.files, **include(optfix, loadkeys), dim=dim, device=device),
+                                     **include(optfix, imagekeys))
+                bwd_mov = make_image(*preproc_image(optmov.files, **include(optmov, loadkeys), dim=dim, device=device),
+                                     **include(optmov, imagekeys))
+            sumloss = sumloss + factor * objects.Similarity(lossobj, bwd_mov, bwd_fix, backward=True)
+            owners.append(n)
 
     pyramid_fn = (concurrent_pyramid if options.pyramid.concurrent else
                   sequential_pyramid)
@@ -365,13 +550,14 @@ def build_losses(options, pyramids, device):
             loss_list = objects.SumSimilarity([loss_list])
         loss_list = list(loss_list)
         new_list = []
-        nb_levels = len(loss_list) // len(options.loss)
-        nb_losses = len(options.loss)
+        nb_levels = len(loss_list) // len(owners)
+        nb_losses = len(owners)
         for i in range(nb_levels):
             for j in range(nb_losses):
+                ii = min(i, len(options.loss[owners[j]].factor) - 1)
                 rel_factor = (
-                    options.loss[j].factor[i] /
-                    options.loss[j].factor[-1]
+                    options.loss[owners[j]].factor[ii] /
+                    options.loss[owners[j]].factor[-1]
                 )
                 new_list.append(loss_list[i*nb_losses+j] * rel_factor)
         loss_list = objects.SumSimilarity.sum(new_list)
@@ -383,11 +569,9 @@ def build_losses(options, pyramids, device):
             level = list(level)
             new_level = []
             for j, loss_elem in enumerate(level):
-                i = min(i, len(options.loss[j].factor) - 1)
-                rel_factor = (
-                    options.loss[j].factor[i] /
-                    options.loss[j].factor[-1]
-                )
+                factors = options.loss[owners[j]].factor
+                k = min(i, len(factors) - 1)
+                rel_factor = factors[k] / factors[-1]
                 new_level.append(loss_elem * rel_factor)
             new_level = objects.SumSimilarity.sum(new_level)
             new_list.append(new_level)

@@ -4,6 +4,7 @@ from nitorch.core import py, utils, linalg
 import torch
 from . import losses, utils as regutils
 import copy
+import functools
 import math
 
 
@@ -106,7 +107,7 @@ class Similarity(BaseSimilarity):
 
     def __truediv__(self, factor: float):
         obj = self.copy()
-        obj.factor = factor / obj.factor
+        obj.factor = obj.factor / factor
         return obj
 
     def __itruediv__(self, factor: float):
@@ -217,7 +218,7 @@ class SumSimilarity(BaseSimilarity):
         return self
 
     def __truediv__(self, factor):
-        return SumSimilarity([factor / loss for loss in self])
+        return SumSimilarity([loss / factor for loss in self])
 
     def __itruediv__(self, factor):
         for loss in self:
@@ -338,13 +339,19 @@ class SpatialTensor:
     dtype = property(lambda self: self.dat.dtype)
     device = property(lambda self: self.dat.device)
 
+    @property
+    def _float_dtype(self):
+        """Floating point dtype to use for computations on this image"""
+        dtype = self.dtype
+        return dtype if dtype.is_floating_point else torch.get_default_dtype()
+
     def _prm_as_str(self):
         s = [f'shape={list(self.shape)}']
         v = [f'{vx:.2g}' for vx in self.voxel_size.tolist()]
         v = ', '.join(v)
         s += [f'voxel_size=[{v}]']
         if self.dtype != torch.float32:
-            s += [f'dtype={str(torch.int32).split(".")[-1]}']
+            s += [f'dtype={str(self.dtype).split(".")[-1]}']
         if self.device.type != 'cpu':
             s += [f'device={self.device.type}']
         return s
@@ -423,21 +430,25 @@ class Image(SpatialTensor):
 
         """
         out = []
+        # Interpolation must happen in floating point, even if the
+        # image is not (e.g., discretized images are integers).
+        dtype = self._float_dtype
         if dat or (preview and not self.previewed):
-            img = regutils.smart_pull(self.dat, grid, bound=self.bound,
+            img = regutils.smart_pull(self.dat.to(dtype), grid,
+                                      bound=self.bound,
                                       extrapolate=self.extrapolate)
             if dat:
                 out += [img]
         if mask:
             msk = None
             if self.masked:
-                msk = self.mask.to(self.dtype)
+                msk = self.mask.to(dtype)
                 msk = regutils.smart_pull(msk, grid, bound=self.bound,
                                           extrapolate=self.extrapolate)
             out += [msk]
         if preview:
             if self.previewed:
-                prv = self.preview.to(self.dtype)
+                prv = self.preview.to(dtype)
                 prv = regutils.smart_pull(prv, grid, bound=self.bound,
                                           extrapolate=self.extrapolate)
             else:
@@ -462,7 +473,8 @@ class Image(SpatialTensor):
         """
         if grid is None:
             return self.grad()
-        grad = spatial.grid_grad(self.dat, grid, bound=self.bound,
+        dat = self.dat.to(self._float_dtype)
+        grad = spatial.grid_grad(dat, grid, bound=self.bound,
                                  extrapolate=self.extrapolate)
         if rotate:
             jac = spatial.grid_jacobian(grid)
@@ -479,32 +491,64 @@ class Image(SpatialTensor):
         grad : (C, *spatial, dim) tensor
 
         """
-        return spatial.diff(self.dat, dim=list(range(-self.dim, 0)),
+        dat = self.dat.to(self._float_dtype)
+        return spatial.diff(dat, dim=list(range(-self.dim, 0)),
                             bound=self.bound)
 
     def get_center(self):
         """Compute the RAS coordinate of the center of the field of view."""
         ndim = self.ndim
-        backend = dict(dtype=self.dtype, device=self.device)
+        dtype = self._float_dtype
+        backend = dict(dtype=dtype, device=self.device)
         affine = self.affine.to(**backend)
         shape = torch.as_tensor(self.shape, **backend)
         center = affine[:ndim, :ndim].matmul((shape[:, None] - 1)*0.5)
         center += affine[:ndim, -1:]
         return center.squeeze(-1)
 
-    def get_center_of_mass(self, masked=True, **backend):
-        """Compute the RAS coordinate of the center of mass."""
-        backend = dict(dtype=self.dtype, device=self.device)
-        grid = spatial.identity_grid(self.shape, **backend)
-        dat = self.dat
+    def get_center_of_mass(self, masked=True):
+        """Compute the RAS coordinate of the center of mass.
+
+        Intensities (of the preview image, i.e., before MIND features
+        or discretization) are made non-negative by subtracting their
+        per-channel minimum (within the mask), and each channel is
+        normalized to unit mass, so that the result does not depend on
+        the intensity offset or scale. Non-finite values are ignored.
+        Falls back to the center of the field of view if the image is
+        constant.
+        """
+        ndim = self.ndim
+        dat = self.preview
+        dtype = dat.dtype if dat.dtype.is_floating_point else torch.float32
+        dat = dat.to(dtype).reshape([-1, *self.shape])
+        valid = torch.isfinite(dat)
+        msk = None
         if masked and self.masked:
-            msk = self.mask.to(**backend)
-            dat = dat * msk
-            den = msk.sum()
-            if len(msk) == 1:
-                den *= len(dat)
-        num = (dat[..., None] * grid).sum(list(range(dat.ndim)))
-        return num / den
+            msk = self.mask.to(dat)
+            valid = valid & (msk > 0)
+        spatial_dims = list(range(1, ndim + 1))
+        mn = dat.masked_fill(~valid, float('inf'))
+        mn = mn.reshape([len(dat), -1]).min(-1).values
+        mn = mn.reshape([-1] + [1] * ndim)
+        wgt = (dat - mn).masked_fill(~valid, 0)
+        if msk is not None:
+            wgt = wgt * msk
+        mass = wgt.sum(spatial_dims, keepdim=True)
+        ok = (mass > 0) & torch.isfinite(mass)
+        if not ok.any():
+            return self.get_center()
+        wgt = (wgt / mass.masked_fill(~ok, 1)) * ok
+        wgt = wgt.sum(0) / ok.sum()
+        com = []
+        for d in range(ndim):
+            others = [i for i in range(ndim) if i != d]
+            marginal = wgt.sum(others) if others else wgt
+            index = torch.arange(len(marginal), dtype=marginal.dtype,
+                                 device=marginal.device)
+            com.append((marginal * index).sum())
+        com = torch.stack(com)
+        affine = self.affine.to(com)
+        return affine[:ndim, :ndim].matmul(com) + affine[:ndim, -1]
 
     def _prm_as_str(self):
         s = []
@@ -578,6 +622,20 @@ class ImageSequence(Image):
 
     def _prm_as_str(self):
         return [f'nb_images={len(self)}'] + super()._prm_as_str()
+
+
+# FWHM (in input voxels) of the Gaussian filter of the gaussian pyramid
+_GAUSS_PYRAMID_FWHM = math.sqrt(3)
+
+
+def _gauss_pyramid_kernel_size():
+    """Size of the (odd) kernel that `spatial.smooth` uses for the
+    gaussian pyramid"""
+    from nitorch.core import kernels
+    kernel = kernels.smooth('gauss', _GAUSS_PYRAMID_FWHM, basis=1)
+    if isinstance(kernel, (list, tuple)):
+        kernel = kernel[0]
+    return kernel.numel()
 
 
 class ImagePyramid(ImageSequence):
@@ -688,11 +746,14 @@ class ImagePyramid(ImageSequence):
             shape = dat.shape[-dim:]
             kernel_size = [min(2, s) for s in shape]
             if method[0] == 'g':  # gaussian pyramid
-                # We assume the original data has a PSF of 1 input voxel.
-                # We smooth by an additional 1-vx FWHM so that the data has a
-                # PSF of 2 input voxels == 1 output voxel, then subsample.
-                smooth = lambda x: spatial.smooth(x, fwhm=1, stride=2,
-                                                  dim=dim, bound=bound)
+                # We assume the original data has a PSF of FWHM 1 input
+                # voxel. FWHMs add in quadrature, so smoothing by a FWHM of
+                # sqrt(3) input voxels gives a PSF of FWHM sqrt(1 + 3) = 2
+                # input voxels == 1 output voxel; after subsampling, the
+                # data again has a PSF of FWHM 1 (output) voxel.
+                smooth = lambda x: spatial.smooth(x, fwhm=_GAUSS_PYRAMID_FWHM,
+                                                  stride=2, dim=dim,
+                                                  bound=bound)
             elif method[0] == 'a':  # average window
                 smooth = lambda x: spatial.pool(dim, x, kernel_size=kernel_size,
                                                 stride=2, reduction='mean')
@@ -734,8 +795,9 @@ class ImagePyramid(ImageSequence):
                 affine, shape = spatial.affine_sub(affine, shape, slicer)
             else:  # conv pyramid
                 if method[0] == 'g':  # gaussian pyramid
+                    # same (odd) kernel and 'same' padding as `smooth`
                     padding = 'auto'
-                    kernel = 3
+                    kernel = _gauss_pyramid_kernel_size()
                 else:  # moving window
                     padding = 0
                     kernel = [min(2, s) for s in shape]
@@ -840,6 +902,116 @@ class Displacement(SpatialTensor, DenseTransform):
         return type(self)(dat, aff, dim=self.dim)
 
 
+# --- Affine Lie bases ------------------------------------------------
+#
+# All the affine bases used by the registration are orthonormal for the
+# Frobenius inner product <A, B> = trace(A^T B) of homogeneous
+# (D+1, D+1) matrices: translations E_{i,D}, rotations
+# (E_ij - E_ji)/sqrt(2), zooms E_ii, shears (E_ij + E_ji)/sqrt(2) and the
+# similitude scale I_D/sqrt(D) (zero in the homogeneous corner).
+# The bases of `LogAffine2d` are the 2D bases embedded in a plane of
+# the 3D space, so they are orthonormal too.
+#
+# Let B_X be the (F_X, (D+1)**2) matrix whose rows are the flattened
+# generators of basis X, so that x in X encodes the log-matrix x^T B_X.
+# Its orthogonal projection onto span(B_Y) has coordinates
+#       y = M x,    with M = B_Y B_X^T    (Gram matrix, [F_Y, F_X]).
+# If span(B_X) is contained in span(B_Y), the log-matrix (hence the
+# matrix) is kept, and M^T M = I.
+# If the model lives in Y but only the parameters of X are optimised,
+# a step d is applied as M d, so the chain rule gives the gradient
+# M^T g, and <M^T g, d> = <g, M d> holds by construction.
+
+_AFFINE_PREFIXES = {'tr': 'T', 'ro': 'SO', 'ri': 'SE', 'si': 'CSO', 'af': 'Aff+'}
+
+
+def _affine_group(name):
+    """Canonical `spatial.affine_basis` group of an affine basis name.
+
+    Accepts the registration names ('rigid', ...) and their prefixes
+    ('rig', ...), as well as the `spatial.affine_basis` groups and aliases.
+    """
+    group = _AFFINE_PREFIXES.get(str(name)[:2].lower(), None)
+    if group is not None:
+        return group
+    if name in spatial.affine_basis_choices:
+        return name
+    for group, aliases in spatial.affine_basis_aliases.items():
+        if name in aliases:
+            return group
+    raise ValueError(f'Unknown affine basis: {name}')
+
+
+def _affine_generators(name, dim=3, plane=None, **backend):
+    """Lie generators of an affine basis, as a (F, dim+1, dim+1) tensor.
+
+    If `plane` is not None, these are the generators of the
+    (dim-1)-dimensional basis, embedded in the hyperplane orthogonal
+    to axis `plane` (as used by `LogAffine2d`).
+    """
+    group = _affine_group(name)
+    if plane is None:
+        return spatial.affine_basis(group, dim, **backend)
+    basis = spatial.affine_basis(group, dim - 1, **backend)
+    axes = [d for d in range(dim) if d != plane] + [dim]
+    axes = torch.as_tensor(axes, device=basis.device)
+    out = basis.new_zeros([len(basis), dim + 1, dim + 1])
+    out[:, axes[:, None], axes[None, :]] = basis
+    return out
+
+
+@functools.lru_cache(maxsize=None)
+def _affine_gram_double(src, dst, dim, plane):
+    """Gram matrix B_dst B_src^T (CPU, double) and whether dst contains src"""
+    bsrc = _affine_generators(src, dim, plane, dtype=torch.double)
+    bdst = _affine_generators(dst, dim, plane, dtype=torch.double)
+    gram = bdst.reshape([len(bdst), -1]).matmul(bsrc.reshape([len(bsrc), -1]).T)
+    # Shared generators give entries that are integers up to rounding
+    # (e.g. 2 * (1/sqrt(2))**2): snap them so that they are copied exactly.
+    rgram = gram.round()
+    gram = torch.where((gram - rgram).abs() < 1e-12, rgram, gram)
+    eye = torch.eye(len(bsrc), dtype=torch.double)
+    contains = torch.allclose(gram.T.matmul(gram), eye, atol=1e-12, rtol=0)
+    return gram, contains
+
+
+@functools.lru_cache(maxsize=None)
+def _affine_gram_cached(src, dst, dim, plane, dtype, device):
+    return _affine_gram_double(src, dst, dim, plane)[0].to(dtype=dtype, device=device)
+
+
+def _affine_gram(src, dst, dim=3, plane=None, dtype=None, device=None):
+    """Map from Lie parameters in basis `src` to Lie parameters in basis `dst`.
+
+    Returns the Gram matrix M = B_dst B_src^T, of shape [F_dst, F_src]
+    (see the comment above). It is cached and shared: do not modify it.
+    """
+    src, dst = _affine_group(src), _affine_group(dst)
+    plane = None if plane is None else int(plane)
+    dtype = dtype or torch.get_default_dtype()
+    device = torch.device(device or 'cpu')
+    return _affine_gram_cached(src, dst, dim, plane, dtype, device)
+
+
+def _affine_contains(dst, src, dim=3, plane=None):
+    """True if span(basis `dst`) contains span(basis `src`)"""
+    plane = None if plane is None else int(plane)
+    src, dst = _affine_group(src), _affine_group(dst)
+    return _affine_gram_double(src, dst, dim, plane)[1]
+
+
+def _affine_switch(dat, src, dst, dim=3, plane=None):
+    """Map Lie parameters `dat` (..., F_src) from basis `src` to basis `dst`.
+
+    Exact if `dst` contains `src`, orthogonal projection of the
+    log-matrix onto `dst` otherwise.
+    """
+    if _affine_group(src) == _affine_group(dst):
+        return dat.clone()
+    gram = _affine_gram(src, dst, dim, plane, dat.dtype, dat.device)
+    return dat.matmul(gram.T)
+
+
 class LogAffine(AffineTransform):
     """Data + Metadata (basis) of a "Lie" affine matrix"""
     def __init__(self, dat=None, basis=None, *, optim=None, dim=3, **backend):
@@ -901,20 +1073,14 @@ class LogAffine(AffineTransform):
     def cpu_(self):
         return self.to_('cpu')
 
+    _plane = None  # `LogAffine2d`: normal axis of the plane of the 2D basis
+
     @property
     def basis(self):
         if self._basis is None:
-            # begin_rot = self.dim
-            # begin_scl = begin_rot + (self.dim*(self.dim-1))//2
-            # if self._basis_name == 'affine':
-            #     end_scl = begin_scl + self.dim
-            # else:
-            #     end_scl = begin_scl + 1
-            self._basis = spatial.affine_basis(self._basis_name, self.dim,
-                                               **utils.backend(self.dat))
-            # self._basis[begin_rot:begin_scl] /= 40  # rotations ~ 1 deg
-            # self._basis[begin_scl:end_scl] /= 40    # scalings  ~ 1 pct
-            # self._basis[end_scl:] /= 40             # shears
+            self._basis = _affine_generators(self._basis_name, self.dim,
+                                             self._plane,
+                                             **utils.backend(self.dat))
         return self._basis
 
     @basis.setter
@@ -926,92 +1092,39 @@ class LogAffine(AffineTransform):
         """
         Transform gradients wrt to all parameters into gradients wrt
         optimized parameters.
+
+        grad : (..., F_basis, D+1, D+1) -> (..., F_optim, D+1, D+1)
         """
-        optim = (self.optim or self._basis_name)[:3].lower()
-        basis = self._basis_name[:3].lower()
-        D = self.dim
-        D2 = (D*(D-1)) // 2
-        if optim == "tra":
-            if basis == "rot":
-                raise ValueError("Cannot optimize translation in a rotation basis")
-            return grad[..., :D, :, :]
-        if optim == "rot":
-            if basis == "tra":
-                raise ValueError("Cannot optimize rotation in a translation basis")
-            return grad[..., D:D+D2, :, :]
-        if optim == "rig":
-            if basis in ("tra", "rot"):
-                raise ValueError("Cannot optimize rigid in a rotation or translation basis")
-            return grad[..., :D+D2, :, :]
-        if optim == "sim":
-            if basis in ("tra", "rot", "rig"):
-                raise ValueError("Cannot optimize similitude in a rigid basis")
-            if basis == "sim":
-                return grad
-            else:
-                grig = grad[..., :D+D2, :, :]
-                gscl = grad[..., D+D2:2*D+D2, :, :]
-                gscl = gscl.sum(-3, keepdim=True)
-                return torch.cat([grig, gscl], dim=-3)
-        if optim == "aff":
-            if basis != "aff":
-                raise ValueError("Cannot optimize affine in a rigid or similitude basis")
+        if self.optim is None:
             return grad
-        assert False, f"Unknown (optim, basis): ({optim}, {basis})"
+        optim, basis = _affine_group(self.optim), _affine_group(self._basis_name)
+        if optim == basis:
+            return grad
+        if not _affine_contains(basis, optim, self.dim, self._plane):
+            raise ValueError(f"Cannot optimize {self.optim} in a "
+                             f"{self._basis_name} basis")
+        # Steps are applied as `M @ step` (`_switch_basis`), so the
+        # gradient wrt the optimised parameters is `M.T @ grad`.
+        gram = _affine_gram(optim, basis, self.dim, self._plane,
+                            grad.dtype, grad.device)
+        return torch.einsum('...kij,kl->...lij', grad, gram)
 
     @classmethod
     def _switch_basis(cls, dat, src, dst, dim=3):
-        src_dat = dat
-        dst_dat = None
-        dst = dst[:2].lower()
-        src = src[:2].lower()
-        if dst[0] == 't':
-            dst_dat = src_dat[:dim].clone()
-        elif dst == 'ro':
-            nb_prm = dim*(dim-1)//2
-            if src == 'ro':
-                dst_dat = src_dat.clone()
-            elif len(src_dat) >= dim + nb_prm:
-                dst_dat = src_dat[dim:dim+nb_prm].clone()
-            else:
-                dst_dat = src_dat.new_zeros([nb_prm])
-                dat1 = src_dat[dim:dim+nb_prm]
-                dst_dat[:len(dat1)] = dat1
-        elif dst[0] == 'r':
-            nb_prm = dim + dim*(dim-1)//2
-            if src == 'ro':
-                dst_dat = src_dat.new_zeros([nb_prm])
-                dst_dat[dim:] = src_dat
-            elif len(src_dat) >= dim + nb_prm:
-                dst_dat = src_dat[:nb_prm].clone()
-            else:
-                dst_dat = src_dat.new_zeros([nb_prm])
-                dst_dat[:len(src_dat)] = src_dat
-        elif dst[0] == 's':
-            nb_prm = dim + dim*(dim-1)//2 + 1
-            dst_dat = src_dat.new_zeros([nb_prm])
-            if src == 'ro':
-                dst_dat[dim:-1] = src_dat
-            elif len(src_dat) >= dim + nb_prm:
-                # old_basis is full affine
-                dst_dat[:nb_prm-1] = src_dat[:nb_prm-1]
-                dst_dat[-1] = src_dat[nb_prm-1:nb_prm+2].mean()
-            else:
-                dst_dat[:len(src_dat)] = src_dat
-        else:
-            nb_prm = dim*(dim+1)
-            dst_dat = src_dat.new_zeros([nb_prm])
-            if src == 'ro':
-                dst_dat[dim:dim+dim*(dim-1)//2] = src_dat
-            elif src[0] == 's':
-                dst_dat[:len(src_dat)-1] = src_dat[:-1]
-                dst_dat[len(src_dat)-1:len(src_dat)+dim-1] = src_dat[-1]
-            else:
-                dst_dat[:len(src_dat)] = src_dat
-        return dst_dat
+        """Map Lie parameters from basis `src` to basis `dst`.
+
+        `dst` = M `src`, with M = B_dst B_src^T the Gram matrix of the
+        (orthonormal) generators. If `dst` contains `src`, the log-matrix
+        (hence the matrix) is kept; otherwise this is its orthogonal
+        projection onto the `dst` generators.
+        """
+        return _affine_switch(dat, src, dst, dim)
 
     def switch_basis(self, basis):
-        """Return a transform with the same log-parameters but a different basis
+        """Return the same transform, encoded in a different basis
+
+        If the new basis cannot represent the transform exactly, its
+        log-matrix is projected (orthogonally) onto the new basis.
 
         Parameters
         ----------
@@ -1125,120 +1238,19 @@ class LogAffine2d(LogAffine):
             plane = (0 if plane in 'RL' else 1 if plane in 'AP' else 2)
         self.plane = plane
 
-    def _make_basis_2d(self):
-        if self._basis is not None:
-            if self._basis_name[0].lower() == 't':
-                if self.plane == 0:
-                    idx = [1, 2]
-                elif self.plane == 1:
-                    idx = [0, 2]
-                else:
-                    idx = [0, 1]
-            elif self._basis_name[0].lower() in 'rs':
-                if self.plane == 0:
-                    idx = [1, 2, 5]
-                elif self.plane == 1:
-                    idx = [0, 2, 4]
-                else:
-                    idx = [0, 1, 3]
-                if self._basis_name[0].lower() == 's':
-                    idx += [6]
-            else:
-                if self.plane == 0:
-                    idx = [1, 2, 5, 7, 8, 11]
-                elif self.plane == 1:
-                    idx = [0, 2, 1, 6, 8, 10]
-                else:
-                    idx = [0, 1, 3, 6, 7, 9]
-
-            self._basis = self._basis[idx]
-            if self._basis_name[0].lower() == 's':
-                if self.plane == 0:
-                    idx = 0
-                elif self.plane == 1:
-                    idx = 1
-                else:
-                    idx = 2
-                self._basis[3][idx, idx] = 0
-
-    @property
-    def basis(self):
-        make_basis_2d = self._basis is None
-        _ = super().basis
-        if make_basis_2d:
-            self._make_basis_2d()
-        return self._basis
-
-    @basis.setter
-    def basis(self, x):
-        self._basis_name = x
-        self._basis = None
-
-    def _optim_grad(self, grad):
-        """
-        Transform gradients wrt to all parameters into gradients wrt
-        optimized parameters.
-        """
-        dim = self.dim
-        self.dim = 2
-        grad = super()._optim_grad(grad)
-        self.dim = dim
-        return grad
+    _plane = property(lambda self: self.plane)
 
     @classmethod
-    def _switch_basis(cls, dat, src, dst):
-        dim = 2
-        src_dat = dat
-        dst_dat = None
-        dst = dst[:2].lower()
-        src = src[:2].lower()
-        if dst[0] == 't':
-            dst_dat = src_dat[:dim].clone()
-        elif dst == 'ro':
-            nb_prm = dim*(dim-1)//2
-            if src == 'ro':
-                dst_dat = src_dat.clone()
-            elif len(src_dat) >= dim + nb_prm:
-                dst_dat = src_dat[dim:dim+nb_prm].clone()
-            else:
-                dst_dat = src_dat.new_zeros([nb_prm])
-                dat1 = src_dat[dim:dim+nb_prm]
-                dst_dat[:len(dat1)] = dat1
-        elif dst[0] == 'r':
-            nb_prm = dim + dim*(dim-1)//2
-            if src == 'ro':
-                dst_dat = src_dat.new_zeros([nb_prm])
-                dst_dat[dim:] = src_dat
-            elif len(src_dat) >= nb_prm:
-                dst_dat = src_dat[:nb_prm].clone()
-            else:
-                dst_dat = src_dat.new_zeros([nb_prm])
-                dst_dat[:len(src_dat)] = src_dat
-        elif dst[0] == 's':
-            nb_prm = dim + dim*(dim-1)//2 + 1
-            dst_dat = src_dat.new_zeros([nb_prm])
-            if src == 'ro':
-                dst_dat[dim:-1] = src_dat
-            elif len(src_dat) >= nb_prm:
-                # old_basis is full affine
-                dst_dat[:nb_prm-1] = src_dat[:nb_prm-1]
-                dst_dat[-1] = src_dat[nb_prm-1:nb_prm+2].mean()
-            else:
-                dst_dat[:len(src_dat)] = src_dat
-        else:
-            nb_prm = dim*(dim+1)
-            dst_dat = src_dat.new_zeros([nb_prm])
-            if src == 'ro':
-                dst_dat[dim:dim+dim*(dim-1)//2] = src_dat
-            elif src[0] == 's':
-                dst_dat[:len(src_dat)-1] = src_dat[:-1]
-                dst_dat[len(src_dat)-1:] = src_dat[-1]
-            else:
-                dst_dat[:len(src_dat)] = src_dat
-        return dst_dat
+    def _switch_basis(cls, dat, src, dst, plane=0, dim=3):
+        """Map Lie parameters from 2D basis `src` to 2D basis `dst`
+        (see `LogAffine._switch_basis`)."""
+        return _affine_switch(dat, src, dst, dim, plane)
 
     def switch_basis(self, basis):
-        """Return a transform with the same log-parameters but a different basis
+        """Return the same transform, encoded in a different basis
+
+        If the new basis cannot represent the transform exactly, its
+        log-matrix is projected (orthogonally) onto the new basis.
 
         Parameters
         ----------
@@ -1253,7 +1265,8 @@ class LogAffine2d(LogAffine):
         """
         dat = None
         if self._basis_name is not None and self.dat is not None:
-            dat = self._switch_basis(self.dat, self._basis_name, basis)
+            dat = self._switch_basis(self.dat, self._basis_name, basis,
+                                     self.plane, self.dim)
         return LogAffine2d(dat, basis, dim=self.dim, optim=self.optim,
                            plane=self.plane, rotation=self.rotation)
 
@@ -1331,6 +1344,68 @@ def _rotate_grad(grad, aff=None, dense=None):
     return grad
 
 
+def _right_grid(right, shape):
+    """Dense right grid, from a (D+1, D+1) affine or a (*shape, D) grid."""
+    if right is None or right.shape[-1] == len(shape):
+        return right
+    return spatial.affine_grid(right, shape)
+
+
+def _push_grad_fixed(g, h, moving, disp, left, right, shape, psi=None):
+    """Chain rule on the fixed lattice, then push to the nonlinear lattice.
+
+    Used when the fixed lattice differs from the nonlinear lattice.
+    The warp of the forward pass is `psi = Left o (Id + D) o Right`, with the
+    displacement D linearly interpolated at `Right` with zero boundary.
+    Its exact gradient wrt the nodes of D is
+        push_Right( g * Left' (∇mu o psi) ),
+    so the image gradients are sampled at the fixed voxels, and the
+    (vector) gradient is pushed afterwards. The per-fixed-voxel
+    Gauss-Newton blocks are pushed with the linear weights, i.e. the
+    block row-sums of P' diag(H) P (P: linear interpolation at `Right`).
+    This majorises the full Gauss-Newton Hessian (inter-node cross terms
+    are dropped) and inflates its diagonal (about 3-4x for a 2x coarser
+    field), so steps are conservative but the fixed point is unchanged.
+    The left-affine rotation is applied to the (*fixed, D) gradient after
+    the chain rule; the Hessian still uses the rotated image gradients.
+
+    g : (K, *fixed) tensor              Gradient wrt warped image
+    h : (K|K*(K+1)//2, *fixed) tensor   Hessian wrt warped image, optional
+    moving : Image                      Moving image
+    disp : (*shape, D) tensor           Displacement (nonlinear lattice)
+    left : (D+1, D+1) tensor            Left affine, optional
+    right : (D+1, D+1) or (*fixed, D)   Right affine, matrix or dense grid
+    shape : list[int]                   Nonlinear lattice
+    psi : (*fixed, D) tensor            Full forward warp, in moving voxels,
+                                        optional (recomputed if None)
+    returns : (D, *shape) tensor        Pushed gradient wrt D
+              (D*(D+1)//2, *shape)      Pushed Hessian wrt D (or None)
+    """
+    dim = disp.shape[-1]
+    right = _right_grid(right, g.shape[-dim:])
+    if psi is None:
+        # same warp as in the forward pass
+        psi = regutils.smart_pull_grid(disp, right, bound='zero')
+        psi += right
+        if left is not None:
+            psi = spatial.affine_matvec(left, psi)
+    mugrad = moving.pull_grad(psi, rotate=False)
+    del psi
+
+    # same boundary as when sampling the displacement in the forward pass
+    kwargs = dict(shape=shape, bound='zero', extrapolate=True)
+    # rotation commutes with the channel sum: rotate the (*fixed, D) result
+    g = _rotate_grad(regutils.jg(mugrad, g), left)
+    if h is not None:
+        mugrad = _rotate_grad(mugrad, left)
+    g = regutils.smart_push(utils.fast_movedim(g, -1, 0), right, **kwargs)
+    h = regutils.jhj(mugrad, h)
+    del mugrad
+    if h is not None:
+        h = regutils.smart_push(utils.fast_movedim(h, -1, 0), right, **kwargs)
+    return g, h
+
+
 class TransformationModel:
     def parameters(self):
         raise NotImplementedError
@@ -1386,7 +1461,7 @@ class NonLinModel(TransformationModel):
             return obj
 
     def __init__(self, dat=None, factor=1, penalty=None,
-                 steps=8, kernel=None, **backend):
+                 steps=8, kernel=None, inversion='default', **backend):
         """
 
         Parameters
@@ -1402,9 +1477,26 @@ class NonLinModel(TransformationModel):
             Number of integration steps.
         kernel : tensor, optional
             Pre-computed Greens kernel.
+        inversion : {'default', 'push', 'newton'}, default='default'
+            How the transform that is not computed directly is
+            obtained, by numerical inversion (`spatial.grid_inv`) of
+            the one that is:
+
+            - smalldef: the inverse, from the displacement
+              ('default' and 'push' are the same push inverse);
+            - svf: the inverse, from the forward exponential
+              (default: exponential of the negated velocity);
+            - shoot: the forward, from the inverse, which geodesic
+              shooting integrates more accurately
+              (default: composition along the geodesic).
+
+            'newton' refines the push inverse with regularised
+            Gauss-Newton steps: it is the most inverse-consistent, and
+            the slowest.
         **backend
         """
         super().__init__()
+        self.inversion = spatial.check_inversion(inversion)
         self.factor = factor
         self.penalty = dict(penalty or regutils.defaults_velocity())
         if factor is not None:
@@ -1502,7 +1594,8 @@ class NonLinModel(TransformationModel):
 
     def downsample(self, factor=2, **kwargs):
         dat = self.dat.downsample(factor, **kwargs)
-        obj = type(self)(dat, self.factor, self.penalty, self.steps)
+        obj = type(self)(dat, self.factor, self.penalty, self.steps,
+                         **self._init_options())
         if self.kernel is not None:
             obj.set_kernel()
         return obj
@@ -1516,10 +1609,16 @@ class NonLinModel(TransformationModel):
 
     def upsample(self, factor=2, **kwargs):
         dat = self.dat.upsample(factor, **kwargs)
-        obj = type(self)(dat, self.factor, self.penalty, self.steps)
+        obj = type(self)(dat, self.factor, self.penalty, self.steps,
+                         **self._init_options())
         if self.kernel is not None:
             obj.set_kernel()
         return obj
+
+    def _init_options(self):
+        """Options (other than data and penalty) that copies of this
+        model (pyramid levels) must keep"""
+        return dict(inversion=self.inversion)
 
     def _prm_as_str(self):
         s = []
@@ -1528,6 +1627,8 @@ class NonLinModel(TransformationModel):
         else:
             s += ['<uninitialized>']
         s += [f'{key}={value}' for key, value in self.penalty.items()]
+        if self.inversion != 'default':
+            s += [f'inversion={self.inversion}']
         return s
 
 
@@ -1535,6 +1636,31 @@ class ShootModel(NonLinModel):
     """Initial velocity exponentiated by geodesic shooting"""
 
     model = 'shoot'
+
+    def __init__(self, *args, fast=True, **kwargs):
+        """
+
+        Parameters
+        ----------
+        fast : bool, default=True
+            Integration scheme of the geodesic (`spatial.shoot(fast=)`).
+            True: chain one-step transports of the momentum (cheaper,
+            but it does not converge to the geodesic as `steps` grows).
+            False: transport the initial momentum along the integrated
+            warp at each step ("exact" scheme, converges).
+        Other parameters: see `NonLinModel`.
+        """
+        self.fast = bool(fast)
+        super().__init__(*args, **kwargs)
+
+    def _init_options(self):
+        return dict(super()._init_options(), fast=self.fast)
+
+    def _prm_as_str(self):
+        s = super()._prm_as_str()
+        if not self.fast:
+            s += ['fast=False']
+        return s
 
     def set_dat(self, dat, affine=None, **backend):
         super().set_dat(dat, affine, **backend)
@@ -1552,7 +1678,8 @@ class ShootModel(NonLinModel):
             grid = spatial.shoot(v, self.kernel, steps=self.steps,
                                  factor=factor / py.prod(self.shape),
                                  voxel_size=self.voxel_size, **penalty,
-                                 displacement=True)
+                                 displacement=True, inversion=self.inversion,
+                                 fast=self.fast)
         else:
             grid = self._cache
         if cache_result:
@@ -1575,10 +1702,12 @@ class ShootModel(NonLinModel):
         if recompute or self._icache is None:
             penalty = dict(self.penalty)
             factor = penalty.pop('factor')
+            # (the inverse is integrated directly, whatever `inversion`)
             _, grid = spatial.shoot(v, self.kernel, steps=self.steps,
                                     factor=factor / py.prod(self.shape),
                                     voxel_size=self.voxel_size, **penalty,
-                                    return_inverse=True, displacement=True)
+                                    return_inverse=True, displacement=True,
+                                    fast=self.fast)
         else:
             grid = self._icache
         if cache_result:
@@ -1604,7 +1733,9 @@ class ShootModel(NonLinModel):
             grid, igrid = spatial.shoot(v, self.kernel, steps=self.steps,
                                         factor=factor / py.prod(self.shape),
                                         voxel_size=self.voxel_size, **penalty,
-                                        return_inverse=True, displacement=True)
+                                        return_inverse=True, displacement=True,
+                                        inversion=self.inversion,
+                                        fast=self.fast)
         if cache_result:
             self._cache = grid
             self._icache = igrid
@@ -1621,17 +1752,23 @@ class ShootModel(NonLinModel):
                 igrid = self.add_identity(igrid)
             return grid, igrid
 
-    def propagate_grad(self, g, h, moving, phi, left=None, right=None, inv=False):
+    def propagate_grad(self, g, h, moving, phi, left=None, right=None, inv=False,
+                       psi=None):
         """Convert derivatives wrt warped image in loss space to
         to derivatives wrt parameters
+        (does not use `_push_grad_fixed`: lattice mismatch is handled
+        as before.)
         parameters:
             g (tensor) : gradient wrt warped image
             h (tensor) : hessian wrt warped image
             moving (Image) : moving image
             phi (tensor) : dense (exponentiated) displacement field
             left (matrix) : left affine
-            right (matrix) : right affine
+            right (matrix or tensor) : right affine, as a (D+1, D+1)
+                matrix or a dense (*fixed, D) grid
             inv (bool) : whether we're in a backward symmetric pass
+            psi (tensor) : full forward warp `Left o (Id + phi) o Right`,
+                on the fixed lattice, optional
         returns:
             g (tensor) : pushed gradient
             h (tensor) : pushed hessian
@@ -1643,8 +1780,7 @@ class ShootModel(NonLinModel):
         moving_shape = moving.shape
         if inv:
             # differentiate wrt δ in: Left o (Id + D) o (Id + δ) o Right
-            if right is not None:
-                right = spatial.affine_grid(right, fixed_shape)
+            right = _right_grid(right, fixed_shape)
             g = regutils.smart_push(g, right, shape=self.shape)
             h = regutils.smart_push(h, right, shape=self.shape)
             del right
@@ -1661,7 +1797,7 @@ class ShootModel(NonLinModel):
         else:
             # differentiate wrt δ in: Left o (Id - δ) o (Id + D) o Right
             if right is not None:
-                right = spatial.affine_grid(right, fixed_shape)
+                right = _right_grid(right, fixed_shape)
                 phi_right = regutils.smart_pull_grid(phi, right)
                 phi_right += right
             else:
@@ -1688,6 +1824,14 @@ class SVFModel(NonLinModel):
     """Stationary velocity field exponentiated by scaling and squaring."""
 
     model = 'svf'
+
+    def _invert(self, grid, jacobian=False):
+        """Inverse displacement (and its Jacobian) by numerical
+        inversion of the forward displacement (`inversion` != 'default')"""
+        igrid = spatial.grid_inv(grid, type='disp', method=self.inversion)
+        if jacobian:
+            return igrid, spatial.grid_jacobian(igrid, type='displacement')
+        return igrid
 
     def exp(self, v=None, jacobian=False, add_identity=False,
             cache_result=False, recompute=True):
@@ -1719,9 +1863,17 @@ class SVFModel(NonLinModel):
         if jacobian:
             recompute = True
         if recompute or self._icache is None:
-            igrid = spatial.exp_forward(v, steps=self.steps,
-                                        jacobian=jacobian, inverse=True,
-                                        displacement=True)
+            if self.inversion == 'default':
+                igrid = spatial.exp_forward(v, steps=self.steps,
+                                            jacobian=jacobian, inverse=True,
+                                            displacement=True)
+            else:
+                if recompute or self._cache is None:
+                    grid = spatial.exp_forward(v, steps=self.steps,
+                                               displacement=True)
+                else:
+                    grid = self._cache
+                igrid = self._invert(grid, jacobian)
         else:
             igrid = self._icache
         if cache_result:
@@ -1742,9 +1894,12 @@ class SVFModel(NonLinModel):
             grid, jac = spatial.exp_forward(v, steps=self.steps,
                                             jacobian=True,
                                             displacement=True)
-            igrid, ijac = spatial.exp_forward(v, steps=self.steps,
-                                              jacobian=True, inverse=True,
-                                              displacement=True)
+            if self.inversion == 'default':
+                igrid, ijac = spatial.exp_forward(v, steps=self.steps,
+                                                  jacobian=True, inverse=True,
+                                                  displacement=True)
+            else:
+                igrid, ijac = self._invert(grid, jacobian=True)
             if cache_result:
                 self._cache = grid
                 self._icache = igrid
@@ -1760,19 +1915,24 @@ class SVFModel(NonLinModel):
             else:
                 grid = self._cache
             if recompute or self._icache is None:
-                igrid = spatial.exp_forward(v, steps=self.steps,
-                                            jacobian=False, inverse=True,
-                                            displacement=True)
+                if self.inversion == 'default':
+                    igrid = spatial.exp_forward(v, steps=self.steps,
+                                                jacobian=False, inverse=True,
+                                                displacement=True)
+                else:
+                    igrid = self._invert(grid)
             else:
                 igrid = self._icache
             if cache_result:
                 self._cache = grid
                 self._icache = igrid
-            grid = self.add_identity(grid)
-            igrid = self.add_identity(igrid)
+            if add_identity:
+                grid = self.add_identity(grid)
+                igrid = self.add_identity(igrid)
             return grid, igrid
 
-    def propagate_grad(self, g, h, moving, phi, left=None, right=None, inv=False):
+    def propagate_grad(self, g, h, moving, phi, left=None, right=None, inv=False,
+                       psi=None):
         """Convert derivatives wrt warped image in loss space to
         to derivatives wrt parameters
         parameters:
@@ -1781,37 +1941,42 @@ class SVFModel(NonLinModel):
             moving (Image) : moving image
             phi (tensor) : dense (exponentiated) displacement field
             left (matrix) : left affine
-            right (matrix) : right affine
+            right (matrix or tensor) : right affine, as a (D+1, D+1)
+                matrix or a dense (*fixed, D) grid
             inv (bool) : whether we're in a backward symmetric pass
+            psi (tensor) : full forward warp `Left o (Id + phi) o Right`,
+                on the fixed lattice, optional
         returns:
             g (tensor) : pushed gradient
             h (tensor) : pushed hessian
             gmu (tensor) : rotated spatial gradients
+                If `right` is used, `g` and `h` are already wrt the
+                displacement and `gmu` is Jac(Phi) as a (D, *spatial, D)
+                tensor, so that the caller's `jg`/`jhj` apply Jac(Phi)'.
         """
         if inv:
             g = g.neg_()
-        kwargs = dict(bound='dft', extrapolate=True)
-
-        # build bits of warp
-        dim = phi.shape[-1]
-        fixed_shape = g.shape[-dim:]
-        moving_shape = moving.shape
 
         # differentiate wrt δ in: Left o Phi o (Id + δ) o Right
         # we'll then propagate them through Phi by scaling and squaring
         if right is not None:
-            right = spatial.affine_grid(right, fixed_shape)
-        g = regutils.smart_push(g, right, shape=self.shape, **kwargs)
-        if h is not None:
-            h = regutils.smart_push(h, right, shape=self.shape, **kwargs)
-        del right
+            # chain rule on the fixed lattice, wrt the displacement D;
+            # Phi o (Id + δ) ~ Phi + Jac(Phi) δ, hence the rotation.
+            g, h = _push_grad_fixed(g, h, moving, phi, left, right, self.shape,
+                                    psi=psi)
+            jac = spatial.grid_jacobian(phi, type='disp')
+            return g, h, utils.fast_movedim(jac, -2, 0)
 
-        phi_left = spatial.identity_grid(self.shape, **utils.backend(phi))
-        phi_left += phi
-        if left is not None:
-            phi_left = spatial.affine_matvec(left, phi_left)
+        if psi is not None:
+            # same warp as in the forward pass
+            phi_left = psi
+        else:
+            phi_left = spatial.identity_grid(self.shape, **utils.backend(phi))
+            phi_left += phi
+            if left is not None:
+                phi_left = spatial.affine_matvec(left, phi_left)
         mugrad = moving.pull_grad(phi_left, rotate=False)
-        del phi_left
+        del phi_left, psi
 
         mugrad = _rotate_grad(mugrad, left, phi)
 
@@ -1822,6 +1987,11 @@ class SmallDefModel(NonLinModel):
     """Dense displacement field."""
 
     model = 'smalldef'
+
+    @property
+    def _inv_options(self):
+        # the inverse is always a push inverse ('default' == 'push')
+        return dict(method='newton') if self.inversion == 'newton' else {}
 
     def exp(self, v=None, jacobian=False, add_identity=False,
             cache_result=False, recompute=True):
@@ -1841,7 +2011,8 @@ class SmallDefModel(NonLinModel):
         if v is None:
             v = self.dat.dat
         if recompute or self._icache is None:
-            grid = spatial.grid_inv(v, type='disp', **self.penalty)
+            grid = spatial.grid_inv(v, type='disp', **self._inv_options,
+                                    **self.penalty)
         else:
             grid = self._icache
         if cache_result:
@@ -1859,7 +2030,8 @@ class SmallDefModel(NonLinModel):
             v = self.dat.dat
         grid = v
         if recompute or self._icache is None:
-            igrid = spatial.grid_inv(v, type='disp', **self.penalty)
+            igrid = spatial.grid_inv(v, type='disp', **self._inv_options,
+                                     **self.penalty)
         else:
             igrid = self._icache
         if cache_result:
@@ -1872,7 +2044,8 @@ class SmallDefModel(NonLinModel):
             igrid = self.add_identity(igrid)
         return (grid, igrid, jac, ijac) if jacobian else (grid, igrid)
 
-    def propagate_grad(self, g, h, moving, phi, left=None, right=None, inv=False):
+    def propagate_grad(self, g, h, moving, phi, left=None, right=None, inv=False,
+                       psi=None):
         """Convert derivatives wrt warped image in loss space to
         to derivatives wrt parameters
         parameters:
@@ -1881,34 +2054,39 @@ class SmallDefModel(NonLinModel):
             moving (Image) : moving image
             phi (tensor) : dense (exponentiated) displacement field
             left (matrix) : left affine
-            right (matrix) : right affine
+            right (matrix or tensor) : right affine, as a (D+1, D+1)
+                matrix or a dense (*fixed, D) grid
             inv (bool) : whether we're in a backward symmetric pass
+            psi (tensor) : full forward warp `Left o (Id + phi) o Right`,
+                on the fixed lattice, optional
         returns:
             g (tensor) : pushed gradient
             h (tensor) : pushed hessian
             gmu (tensor) : rotated spatial gradients
+                If `right` is used, `g` and `h` are already wrt the
+                displacement and `gmu` is None (the identity).
         """
         if inv:
             g = g.neg_()
 
-        # build bits of warp
-        dim = phi.shape[-1]
-        fixed_shape = g.shape[-dim:]
-
         # differentiate wrt δ in: Left o (Id + D + δ) o Right
         # (If `inv`, we assume that inv(Id + D) = Id - D)
         if right is not None:
-            right = spatial.affine_grid(right, fixed_shape)
-        g = regutils.smart_push(g, right, shape=self.shape)
-        h = regutils.smart_push(h, right, shape=self.shape)
-        del right
+            # chain rule on the fixed lattice, wrt the displacement D
+            g, h = _push_grad_fixed(g, h, moving, phi, left, right, self.shape,
+                                    psi=psi)
+            return g, h, None
 
-        phi_left = spatial.identity_grid(self.shape, **utils.backend(phi))
-        phi_left += phi
-        if left is not None:
-            phi_left = spatial.affine_matvec(left, phi_left)
+        if psi is not None:
+            # same warp as in the forward pass
+            phi_left = psi
+        else:
+            phi_left = spatial.identity_grid(self.shape, **utils.backend(phi))
+            phi_left += phi
+            if left is not None:
+                phi_left = spatial.affine_matvec(left, phi_left)
         mugrad = moving.pull_grad(phi_left, rotate=False)
-        del phi_left
+        del phi_left, psi
 
         mugrad = _rotate_grad(mugrad, left)
         return g, h, mugrad
@@ -1940,6 +2118,8 @@ class Nonlin2dModel(NonLinModel):
     factor = property(lambda self: self._model.factor)
     penalty = property(lambda self: self._model.penalty)
     steps = property(lambda self: self._model.steps)
+    inversion = property(lambda self: self._model.inversion)
+    fast = property(lambda self: getattr(self._model, 'fast', True))
     kernel = property(lambda self: self._model.kernel)
     dat = property(lambda self: self._model.dat)
     affine = property(lambda self: self._model.affine)
@@ -2009,20 +2189,113 @@ class Nonlin2dModel(NonLinModel):
         for d in range(dim):
             R = R.unsqueeze(-2)
         R = R.expand([dim, *hess.shape[-dim-1:-1], dim])
-        hess = hess.movedim(-1, -dim-1)
+        hess = utils.movedim(hess, -1, -dim-1)
         hess = regutils.jhj(R.transpose(0, -1), hess)
         hess[..., self.plane] += hess[..., :dim].abs().max(-1).values
-        hess = hess.movedim(-1, -dim-1)
+        hess = utils.movedim(hess, -1, -dim-1)
         hess = regutils.jhj(R, hess)
         return hess
 
-    def propagate_grad(self, g, h, moving, phi, left=None, right=None, inv=False):
+    def propagate_grad(self, g, h, moving, phi, left=None, right=None, inv=False,
+                       psi=None):
         g, h, mugrad = self._model.propagate_grad(
-            g, h, moving, phi, left, right, inv)
+            g, h, moving, phi, left, right, inv, psi=psi)
 
         P = self.projection()
+        if mugrad is None:
+            # identity Jacobian: P * I' = P, laid out as (D, *spatial, D)
+            dim = len(self.shape)
+            P = P.T.to(g).reshape([dim] + [1] * dim + [dim])
+            return g, h, P.expand([dim, *self.shape, dim])
         mugrad = linalg.matvec(P.to(mugrad), mugrad)
         return g, h, mugrad
+
+
+_AFFINE_PENALTY_GROUPS = ('translation', 'rotation', 'zoom', 'shear')
+
+
+def auto_samples(nb_params, histogram_cells=None):
+    """Number of voxel samples for an affine-only fit (`samples='auto'`)
+
+        max(2^16, 2^14 * nb_params, 256 * histogram_cells)
+
+    - at least 2^16 voxels;
+    - 2^14 voxels per affine parameter: the error of the sampled fit
+      decreases as 1/sqrt(N); for MSE, 2^16 voxels give 0.07 voxel and
+      2^18 0.02 voxel on a rigid fit of 0.8 mm brains;
+    - 256 voxels per cell of the joint histogram of the loss, if it
+      estimates one (MI, NMI, entropy, EMMI): with the default 32x32
+      bins, 2^18 voxels, with which NMI fits land in the same basin as
+      on all voxels.
+
+    The constants were calibrated on a few pairs of 0.8 mm brain images
+    and are a heuristic.
+    """
+    n = max(2 ** 16, 2 ** 14 * int(nb_params))
+    if histogram_cells:
+        n = max(n, 256 * int(histogram_cells))
+    return n
+
+
+def _affine_penalty_group(key):
+    """Canonical group name of a dict-penalty key"""
+    k = str(key).lower()
+    if k == 't' or k.startswith('tr'):
+        return 'translation'
+    if k == 'r' or k.startswith('ro'):
+        return 'rotation'
+    if k == 'z' or k.startswith('zo') or k.startswith('sc'):
+        return 'zoom'
+    if k == 's' or k.startswith('sh'):
+        return 'shear'
+    raise ValueError(f'Unknown affine penalty group: {key!r} (expected one '
+                     f'of {_AFFINE_PENALTY_GROUPS})')
+
+
+@functools.lru_cache(maxsize=None)
+def _affine_param_groups(basis, dim):
+    """Group of each parameter of an affine basis, classified from the
+    structure of its Lie generator."""
+    gens = spatial.affine_basis(_affine_group(basis), dim, dtype=torch.double)
+    groups = []
+    for g in gens:
+        lin = g[:-1, :-1]
+        if g[:-1, -1].abs().max() > 0:
+            groups.append('translation')
+        elif (lin + lin.T).abs().max() == 0:
+            groups.append('rotation')
+        elif (lin - lin.diag().diag_embed()).abs().max() == 0:
+            groups.append('zoom')
+        else:
+            groups.append('shear')
+    return tuple(groups)
+
+
+def _affine_penalty_vector(penalty, basis, dim, **backend):
+    """Per-parameter precision vector of an AffineModel penalty"""
+    groups = _affine_param_groups(basis, dim)
+    if isinstance(penalty, dict):
+        return torch.as_tensor([penalty.get(g, 0.) for g in groups], **backend)
+    penalty = torch.as_tensor(penalty, **backend)
+    if len(penalty) == len(groups):
+        return penalty.clone()
+    # given in another basis: identify it from its length
+    for other in ('affine', 'similitude', 'rigid', 'translation', 'rotation'):
+        src = _affine_param_groups(other, dim)
+        if len(src) == len(penalty):
+            break
+    else:
+        raise ValueError(f'Affine penalty of length {len(penalty)} does not '
+                         f'match any {dim}D affine basis')
+    out = torch.zeros(len(groups), **backend)
+    for group in _AFFINE_PENALTY_GROUPS:
+        dst = [i for i, g in enumerate(groups) if g == group]
+        sub = [i for i, g in enumerate(src) if g == group]
+        if not dst or not sub:
+            continue
+        val = penalty[sub]
+        out[dst] = val if len(val) == len(dst) else val.mean()
+    return out
 
 
 class AffineModel(TransformationModel):
@@ -2032,8 +2305,10 @@ class AffineModel(TransformationModel):
 
         def __init__(self, model: "AffineModel"):
             self.model = model
+            self._dat = None  # own storage (set by `clone`)
 
-        dat = property(lambda self: self.model.dat.dat)
+        dat = property(lambda self: (self.model.dat.dat if self._dat is None
+                                     else self._dat))
         shape = property(lambda self: self.dat.shape)
         dtype = property(lambda self: self.dat.dtype)
         device = property(lambda self: self.dat.device)
@@ -2043,10 +2318,37 @@ class AffineModel(TransformationModel):
         optim = property(lambda self: self.model.optim)
         basis = property(lambda self: self.model.basis_name)
 
+        def _gram(self, value):
+            # map from the optimised parameters to the model parameters
+            dat = self.model.dat
+            return _affine_gram(self.optim, self.basis, dat.dim, dat._plane,
+                                value.dtype, value.device)
+
         def _switch(self, value):
             if self.optim not in (None, self.basis):
-                value = LogAffine._switch_basis(value, self.optim, self.basis, self.model.dat.dim)
+                value = torch.as_tensor(value, dtype=self.dtype,
+                                        device=self.device)
+                value = value.matmul(self._gram(value).T)
             return value
+
+        def __len__(self):
+            # number of optimized parameters (= length of a step)
+            if self.optim not in (None, self.basis):
+                return spatial.affine_basis_size(self.optim, self.model._truedim)
+            return len(self.dat)
+
+        def clone(self):
+            """Copy of the parameters, detached from the model's storage"""
+            new = type(self)(self.model)
+            new._dat = self.dat.clone()
+            return new
+
+        def copy_(self, other):
+            """Copy values (Parameters or tensor in the full basis)"""
+            if isinstance(other, AffineModel.Parameters):
+                other = other.dat
+            self.dat.copy_(other)
+            return self
 
         def add_(self, value, **kwargs):
             self.dat.add_(self._switch(value), **kwargs)
@@ -2055,12 +2357,24 @@ class AffineModel(TransformationModel):
         def add(self, value, **kwargs):
             return self.dat.add(self._switch(value), **kwargs)
 
+        def _switch_mul(self, value):
+            # Factor for the optimised parameters; one for the others.
+            # A model parameter takes the factor of the optimised
+            # parameter it is made of (e.g., all zooms take the factor of
+            # the similitude scale), hence the support of the Gram matrix.
+            if self.optim not in (None, self.basis):
+                value = torch.as_tensor(value, dtype=self.dtype,
+                                        device=self.device)
+                value = value.expand([len(self)]) - 1
+                value = value.matmul((self._gram(value) != 0).to(value).T) + 1
+            return value
+
         def mul_(self, value, **kwargs):
-            self.dat.mul_(self._switch(value), **kwargs)
+            self.dat.mul_(self._switch_mul(value), **kwargs)
             return self
 
         def mul(self, value, **kwargs):
-            return self.dat.mul(self._switch(value), **kwargs)
+            return self.dat.mul(self._switch_mul(value), **kwargs)
 
         def __add__(self, other):
             return self.add(other)
@@ -2080,7 +2394,8 @@ class AffineModel(TransformationModel):
         def __imul__(self, other):
             return self.mul_(other)
 
-    def __init__(self, basis, factor=1, penalty=None, optim=None, position='symmetric', dat=None):
+    def __init__(self, basis, factor=1, penalty=None, optim=None,
+                 position='symmetric', dat=None, samples=None):
         """
 
         Parameters
@@ -2089,23 +2404,44 @@ class AffineModel(TransformationModel):
             Affine basis name
         factor : float, default=1
             Regularization factor
-        penalty : float or list[float] or dict(), optional
-            L2 penalty
-            If a list, one value per parameters.
-            If a dict, keys "translation", "rotation", "zoom", "shear"
+        penalty : float or list[float] or dict, optional
+            Precision P of a Gaussian prior N(0, P^-1) on the
+            (orthonormal, model-basis) Lie parameters q, i.e. the
+            penalty 1/2 q' P q. None or 0 means no penalty.
+            - float lambda: P = lambda * I (what `@affine FACTOR` sets).
+            - list: one precision per parameter (diagonal P), in this
+              basis, or in another affine basis (identified by its
+              length) and then mapped group-wise (an isotropic zoom is
+              broadcast; anisotropic zooms are averaged).
+            - dict: one precision per group of parameters, with keys
+              "translation", "rotation", "zoom" and "shear"
+              (or "t", "r", "z", "sh"; "scale" for "zoom").
+              Missing groups have precision 0.
+            The `register` CLI follows the @nonlin convention: the
+            precision of each group is the global FACTOR times the
+            group factor (`-t/-r/-z/-s`, default 1), and is passed here
+            as a float (all group factors 1) or a dict.
         optim : {'translation', 'rotation', 'rigid', 'similitude', 'affine'}
             Parameters to optimize.
         position : {'moving', 'fixed', 'symmetric'}, default='symmetric'
-            Which image should be rotated by this transformation.
-            If 'symmetric', both images are rotated by the transformation and
-            its inverse, towards a mean space; thereby making the model fully
-            symmetric.
+            Where the affine sits in the forward (fixed-to-moving) model.
+            If 'moving', the model is A(phi(x)); if 'fixed', it is
+            phi(A(x)); if 'symmetric', half of the affine is on each side,
+            A^(1/2)(phi(A^(1/2)(x))), which makes the model symmetric.
+            The loss is always computed in fixed space (and also in moving
+            space if the loss is symmetric), whatever the position.
         dat : LogAffine or tensor, optional
             Pre-allocated log-parameters.
+        samples : int or 'auto', optional
+            Fit the affine alone (no nonlinear component) on a fixed
+            random subset of `samples` voxels of each fixed image, drawn
+            once per pyramid level, each weighted by the inverse of its
+            probability of being drawn. 'auto': see `auto_samples`.
+            None: all voxels.
         """
         self.factor = factor
-        self._penalty = penalty or None  # regutils.defaults_affine()
-        self._penalty_list = None
+        self.samples = samples or None
+        self.penalty = penalty
         self._basis = basis
         self._optim = optim
         self.position = position.lower()[0]
@@ -2120,65 +2456,52 @@ class AffineModel(TransformationModel):
 
     @property
     def penalty(self):
-        if not self.dat or self._penalty is None:
+        """Prior precision on the model-basis log-parameters, or None (off).
+
+        A float lambda (precision lambda * I), or a (F,) tensor with one
+        precision per model-basis parameter (diagonal precision), built
+        from a vector or a dict and cached.
+        """
+        if self._penalty is None or isinstance(self._penalty, float):
+            return self._penalty
+        if not self.dat:
             return None
-        if self._penalty_list is None:
-            B = self._basis[0].lower()
-            D = self._truedim
-            nb_t = D
-            nb_r = (D*(D-1))//2
-            nb_z0 = 1
-            nb_z1 = D
-            nb_z = nb_z0 if B == 's' else nb_z1
-            nb_s = (D*(D-1))//2
-            nb_p = nb_t
-            if B != 't':
-                nb_p += nb_r
-            if B not in 'tr':
-                nb_p += nb_z
-            if B not in 'trs':
-                nb_p += nb_s
-            backend = dict(dtype=self.dat.dtype, device=self.dat.device)
-            penalty = torch.zeros([nb_p], **backend)
-            if isinstance(self._penalty_list, dict):
-                for key, val in self._penalty_list.items():
-                    key = key.lower()[0]
-                    if key == 't':
-                        penalty[:nb_t] = val
-                    elif key == 'r':
-                        penalty[nb_t:nb_t+nb_r] = val
-                    elif key == 's':
-                        penalty[nb_t+nb_r:nb_t+nb_r+nb_z] = val
-                    elif key == 'a':
-                        penalty[nb_t+nb_r+nb_z:] = val
-            else:
-                penalty0 = torch.as_tensor(self._penalty, **backend)
-                B0 = ('a' if len(penalty0) == nb_t+nb_r+nb_z1+nb_s else
-                      's' if len(penalty0) == nb_t+nb_r+nb_z0 else
-                      'r' if len(penalty0) == nb_t+nb_r else
-                      't' if len(penalty0) == nb_t else
-                      '')
-                if not B0 or B == B0:
-                    penalty[...] = penalty0
-                elif B in 'tr':
-                    N = min(len(penalty), len(penalty0))
-                    penalty[:N] = penalty0[:N]
-                else:
-                    N = min(len(penalty), len(penalty0), nb_t+nb_r)
-                    penalty[:N] = penalty0[:N]
-                    if B == 's' and B0 == 'a':
-                        penalty[nb_t+nb_r] = penalty[nb_t+nb_r:nb_t+nb_r+nb_z1].mean()
-                    elif B == 'a' and B0 == 's':
-                        penalty[nb_t+nb_r:nb_t+nb_r+nb_z1] = penalty0[nb_t+nb_r]
-            self._penalty_list = penalty
-        return self._penalty_list
+        backend = dict(dtype=self.dat.dtype, device=self.dat.device)
+        key = (self._basis, self._truedim, backend['dtype'], backend['device'])
+        if self._penalty_cache is None or self._penalty_cache[0] != key:
+            vec = _affine_penalty_vector(self._penalty, self._basis,
+                                         self._truedim, **backend)
+            self._penalty_cache = (key, vec)
+        return self._penalty_cache[1]
+
+    @penalty.setter
+    def penalty(self, value):
+        self._penalty_cache = None
+        if value is None:
+            self._penalty = None
+            return
+        if isinstance(value, dict):
+            value = {_affine_penalty_group(k): float(v)
+                     for k, v in value.items()}
+            if any(v < 0 for v in value.values()):
+                raise ValueError('Affine penalty must be non-negative')
+            self._penalty = value if any(value.values()) else None
+            return
+        value = torch.as_tensor(value, dtype=torch.double)
+        if (value < 0).any():
+            raise ValueError('Affine penalty must be non-negative')
+        if value.dim() == 0:
+            self._penalty = float(value) or None
+        else:
+            value = value.flatten()
+            self._penalty = value if value.any() else None
 
     def switch_basis(self, basis):
         obj = copy.deepcopy(self)
         if obj.dat:
             obj.dat = obj.dat.switch_basis(basis)
         obj._basis = basis
-        obj._penalty_list = None
+        obj._penalty_cache = None
         return obj
 
     def set_dat(self, dat=None, dim=None, **backend):
@@ -2228,14 +2551,28 @@ class AffineModel(TransformationModel):
         if self.dat is not None:
             self.dat.clear_cache()
 
+    def _logaffine(self):
+        """Log-affine parameters, or zeros (identity) if not allocated.
+
+        Parameters are only allocated when an optimiser runs (or when an
+        initial transform is provided). A model whose optimiser is
+        disabled therefore has no data, and stands for the identity.
+        """
+        if self.dat is not None:
+            return self.dat
+        return copy.copy(self).set_dat().dat
+
     def exp(self, q=None, grad=False, cache_result=False, recompute=True):
-        return self.dat.exp(q, grad, cache_result, recompute, sqrt=self.position[0] == 's')
+        return self._logaffine().exp(q, grad, cache_result, recompute,
+                                     sqrt=self.position[0] == 's')
 
     def iexp(self, q=None, grad=False, cache_result=False, recompute=True):
-        return self.dat.iexp(q, grad, cache_result, recompute, sqrt=self.position[0] == 's')
+        return self._logaffine().iexp(q, grad, cache_result, recompute,
+                                      sqrt=self.position[0] == 's')
 
     def exp2(self, q=None, grad=False, cache_result=False, recompute=True):
-        return self.dat.exp2(q, grad, cache_result, recompute, sqrt=self.position[0] == 's')
+        return self._logaffine().exp2(q, grad, cache_result, recompute,
+                                      sqrt=self.position[0] == 's')
 
     def __repr__(self):
         s = []
@@ -2249,7 +2586,9 @@ class AffineModel(TransformationModel):
         s += [f'factor={self.factor}']
         s += [f'position={self.position}']
         if self.penalty is not None:
-            s += [f'penalty={self.penalty.tolist()}']
+            s += [f'penalty={self._penalty}']
+        if getattr(self, 'samples', None):
+            s += [f'samples={self.samples}']
         s = ', '.join(s)
         return f'{self.__class__.__name__}({s})'
 
@@ -2257,16 +2596,8 @@ class AffineModel(TransformationModel):
 class Affine2dModel(AffineModel):
     """A 2D affine in a 3D world"""
 
-    class Parameters(AffineModel.Parameters):
-
-        def _switch(self, value):
-            if self.optim not in (None, self.basis):
-                value = LogAffine2d._switch_basis(value, self.optim, self.basis)
-            return value
-
     def __init__(self, basis, plane, ref_affine=None, factor=1, penalty=None,
-                 dat=None, position='symmetric'):
-        super().__init__(basis, factor, penalty, dat, position)
+                 dat=None, position='symmetric', samples=None):
         self._plane = plane
         self.ref_affine = ref_affine
         if ref_affine is None:
@@ -2275,7 +2606,10 @@ class Affine2dModel(AffineModel):
             rot = ref_affine.clone().double()
             rot[:-1, -1] = 0
             rot[:-1, :-1] /= rot[:-1, :-1].square().sum(0, keepdim=True).sqrt()
-        self._rotation = rot.to(ref_affine)
+            rot = rot.to(ref_affine)
+        self._rotation = rot
+        super().__init__(basis, factor=factor, penalty=penalty, dat=dat,
+                         position=position, samples=samples)
 
     rotation = property(lambda self: self.dat.rotation if self.dat is not None else None)
     plane = property(lambda self: self.dat.plane if self.dat is not None else None)

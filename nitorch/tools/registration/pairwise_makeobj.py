@@ -7,7 +7,7 @@ from nitorch import spatial, io
 from nitorch.core.py import make_list
 from nitorch.core import utils
 from . import losses, objects, optim as opt
-from .pairwise_preproc import soft_quantize_image, discretize_image, preproc_image
+from .pairwise_preproc import soft_quantize_image, discretize_image, preproc_image, auto_bins
 from nitorch._models.anatomix import AnatomixFeatureExtractor
 
 
@@ -59,8 +59,12 @@ def make_image(dat, mask=None, affine=None,
         Pyramid level to compute
     pyramid_method : {'gauss', 'average', 'median', 'stride'}, default='gauss'
         Method used to compute the pyramid
-    discretize : int, optional
-        Discretize the image at each level into this many bins
+    discretize : int or 'auto' or ('auto', [max_bins], [nclasses]), optional
+        Discretize the image at each level into this many bins.
+        With 'auto', the number of bins is chosen per pyramid level
+        from the number of valid voxels N at that level (see
+        `auto_bins`): J = clip(N // (5 * nclasses), 2, max_bins),
+        with default max_bins=256 and nclasses=16.
     soft : bool, default=False
         Use soft discretization instead of hard discretization
     mind : pair(float, int), optional
@@ -150,20 +154,43 @@ def make_image(dat, mask=None, affine=None,
             level.dat = feats[0] if len(feats) == 1 else torch.cat(feats, dim=0)
 
     if discretize:
+        auto = None
+        if isinstance(discretize, str) or isinstance(discretize, (list, tuple)):
+            auto = make_list(discretize)
+            if auto[0] != 'auto':
+                raise ValueError(f'Unknown discretize value: {discretize}')
+            auto = auto[1:]
+            max_bins = int(auto[0]) if len(auto) > 0 and auto[0] else 256
+            nclasses = int(auto[1]) if len(auto) > 1 and auto[1] else 16
+            auto = (max_bins, nclasses)
+
+        def nbins_at(level):
+            if auto is None:
+                return discretize
+            valid = torch.isfinite(level.dat).all(0)
+            mask = getattr(level, 'mask', None)
+            if mask is not None:
+                mask = mask > 0
+                if mask.dim() == level.dat.dim():
+                    mask = mask.all(0)
+                valid = valid & mask
+            return auto_bins(int(valid.sum()), auto[1], auto[0])
+
         if soft:
             if len(dat) > 1:
                 raise ValueError('Cannot soft-quantize a multi-channel image')
             for level in image:
                 level.preview = level.dat
-                level.dat = soft_quantize_image(level.dat, discretize)
+                level.dat = soft_quantize_image(level.dat, nbins_at(level))
         elif not is_label:
             for level in image:
                 level.preview = level.dat
-                level.dat = discretize_image(level.dat, discretize)
+                level.dat = discretize_image(level.dat, nbins_at(level))
     return image
 
 
-def make_affine(basis='rigid', position='symmetric', penalty=None, init=None):
+def make_affine(basis='rigid', position='symmetric', penalty=None, init=None,
+                samples=None):
     """Build an AffineModel object
 
     Parameters
@@ -171,14 +198,21 @@ def make_affine(basis='rigid', position='symmetric', penalty=None, init=None):
     basis : {'translation', 'rotation', 'rigid', 'similitude', 'affine'}, default='rigid'
         Affine basis name
     position : {'moving', 'fixed', 'symmetric'}, default='symmetric'
-        Which image should be rotated by this transformation.
-        If 'symmetric', both images are rotated by the transformation and
-        its inverse, towards a mean space; thereby making the model fully
-        symmetric.
-    penalty : None
-        Not implemented
+        Where the affine sits in the forward (fixed-to-moving) model.
+        If 'moving', the model is A(phi(x)); if 'fixed', it is phi(A(x));
+        if 'symmetric', half of the affine is on each side,
+        A^(1/2)(phi(A^(1/2)(x))), which makes the model symmetric.
+        The loss is always computed in fixed space (and also in moving
+        space if the loss is symmetric), whatever the position.
+    penalty : float or list[float] or dict, optional
+        Precision of a Gaussian prior on the Lie parameters
+        (see `objects.AffineModel`). A float lambda gives the penalty
+        1/2 lambda ||q||^2. None or 0: no penalty.
     init : str | MappedAffine | (4, 4) tensor
         Initial affine
+    samples : int, optional
+        Number of fixed voxels on which the data terms of an affine-only
+        fit are evaluated (see `objects.AffineModel`). None: all voxels.
 
     Returns
     -------
@@ -197,11 +231,11 @@ def make_affine(basis='rigid', position='symmetric', penalty=None, init=None):
         if init.dim() > 1:
             init, _ = spatial.affine_parameters(init, basis)
     return objects.AffineModel(basis, position=position, penalty=penalty,
-                               dat=init)
+                               dat=init, samples=samples)
 
 
 def make_affine_2d(plane, affine_ref, basis='rigid', position='symmetric',
-                   penalty=None, init=None):
+                   penalty=None, init=None, samples=None):
     """Build an Affine2dModel object
 
     An Affine2dModel represents an in-plane affine within a 3D space.
@@ -218,10 +252,16 @@ def make_affine_2d(plane, affine_ref, basis='rigid', position='symmetric',
     basis : {'translation', 'rotation', 'rigid', 'similitude', 'affine'}, default='rigid'
         Affine basis name
     position : {'moving', 'fixed', 'symmetric'}, default='symmetric'
-        Which image should be rotated by this transformation.
-        If 'symmetric', both images are rotated by the transformation and
-        its inverse, towards a mean space; thereby making the model fully
-        symmetric.
+        Where the affine sits in the forward (fixed-to-moving) model.
+        If 'moving', the model is A(phi(x)); if 'fixed', it is phi(A(x));
+        if 'symmetric', half of the affine is on each side,
+        A^(1/2)(phi(A^(1/2)(x))), which makes the model symmetric.
+        The loss is always computed in fixed space (and also in moving
+        space if the loss is symmetric), whatever the position.
+
+    samples : int, optional
+        Number of fixed voxels on which the data terms of an affine-only
+        fit are evaluated (see `objects.AffineModel`). None: all voxels.
 
     Returns
     -------
@@ -233,7 +273,8 @@ def make_affine_2d(plane, affine_ref, basis='rigid', position='symmetric',
     if basis is True:
         basis = 'rigid'
     obj = objects.Affine2dModel(basis, plane=plane, ref_affine=affine_ref,
-                                position=position, penalty=penalty)
+                                position=position, penalty=penalty,
+                                samples=samples)
     if init is not None:
         if isinstance(init, str):
             init = io.map(init)
@@ -382,8 +423,19 @@ def make_nonlin_2d(plane, affine_ref, *args, **kwargs):
     return nonlin
 
 
+# Default tolerances on the size of an accepted update (#266): RMS, over the
+# (masked) voxels of the images the losses are evaluated on (the fixed
+# images, and both images of symmetric losses), of the displacement it
+# causes, each in the voxel coordinates of its own image at the current
+# pyramid level. Deliberately conservative: they only stop runs whose
+# updates have become negligible.
+AFFINE_DISP_TOLERANCE = 1e-3
+NONLIN_DISP_TOLERANCE = 1e-2
+
+
 def make_affine_optim(optim=None, order=None, line_search='wolfe', lr=None,
-                      max_iter=50, tolerance=1e-5, crit='diff', **kwargs):
+                      max_iter=50, tolerance=1e-5, crit='diff',
+                      disp_tolerance=None, **kwargs):
     """Build an Optimizer for the affine model
 
     Parameters
@@ -400,13 +452,19 @@ def make_affine_optim(optim=None, order=None, line_search='wolfe', lr=None,
         satisfied.
     lr : float, optional
         Learning rate.
-        By default: 1 for second order methods, 1e-3 for first order methods.
+        By default: 1 for second order methods, 1e-3 for first order
+        methods, and Powell's own default (0.02) for Powell.
     max_iter : int, default=50
         Maximum number of iterations
     tolerance : float, default=1e-5
         Tolerance for early stopping
     crit : {'diff', 'gain'}, default='diff'
         Stopping criterion
+    disp_tolerance : float, default=AFFINE_DISP_TOLERANCE
+        Tolerance for early stopping on the size of the accepted update:
+        RMS of the displacement it causes over the images the losses are
+        evaluated on, in their voxels (current pyramid level). 0 disables
+        it. Iterations stop as soon as either tolerance is met.
 
     Keyword Parameters
     ------------------
@@ -453,19 +511,26 @@ def make_affine_optim(optim=None, order=None, line_search='wolfe', lr=None,
     else:
         raise ValueError(optim)
 
-    lr = lr or (1 if issubclass(affine_optim, opt.SecondOrder) else 1e-3)
-    affine_optim = affine_optim(lr, **kwargs)
+    _rename_optim_kwargs(kwargs)
+    if not lr and issubclass(affine_optim, opt.Powell):
+        affine_optim = affine_optim(**kwargs)  # Powell's own default step
+    else:
+        lr = lr or (1 if issubclass(affine_optim, opt.SecondOrder) else 1e-3)
+        affine_optim = affine_optim(lr, **kwargs)
 
     if line_search and not isinstance(affine_optim, (opt.Powell, opt.LBFGS)):
         affine_optim.search = line_search
 
-    affine_optim.iter = opt.OptimIterator(max_iter=max_iter, tol=tolerance, stop=crit)
+    if disp_tolerance is None:
+        disp_tolerance = AFFINE_DISP_TOLERANCE
+    affine_optim.iter = opt.OptimIterator(max_iter=max_iter, tol=tolerance,
+                                          stop=crit, disp_tol=disp_tolerance)
     return affine_optim
 
 
 def make_nonlin_optim(optim=None, order=None, line_search='wolfe', lr=None,
                       max_iter=50, tolerance=1e-5, crit='diff',
-                      nonlin=None, penalty=None, voxel_size=None,
+                      disp_tolerance=None, nonlin=None, penalty=None, voxel_size=None,
                       preconditioner=None, **kwargs):
     """Build an Optimizer for the affine model
 
@@ -490,6 +555,13 @@ def make_nonlin_optim(optim=None, order=None, line_search='wolfe', lr=None,
         Tolerance for early stopping
     crit : {'diff', 'gain'}, default='diff'
         Stopping criterion
+    disp_tolerance : float, default=NONLIN_DISP_TOLERANCE
+        Tolerance for early stopping on the size of the accepted update:
+        RMS of the update of the displacement (smalldef) or velocity
+        (svf, shoot: first-order estimate of the displacement change),
+        over the images the losses are evaluated on, in their voxels
+        (current pyramid level). 0 disables it. Iterations stop as soon
+        as either tolerance is met.
     nonlin : NonlinModel, optional
         Nonlinear model, from which the penalty, voxel size and
         preconditioner can be guessed.
@@ -544,7 +616,7 @@ def make_nonlin_optim(optim=None, order=None, line_search='wolfe', lr=None,
     elif optim == 'ogm':
         nonlin_optim = opt.OGM
     elif optim == 'gn' or optim.startswith('gauss') or optim.startswith('newt'):
-        fmg = kwargs.pop('fmg', True)
+        fmg = kwargs['fmg'] = kwargs.pop('fmg', 2)
         kwargs['max_iter'] = kwargs.pop('sub_iter', None) or (2 if fmg else 16)
         solver = kwargs.pop('solver', 'cg')
         kwargs['penalty'] = penalty
@@ -559,6 +631,7 @@ def make_nonlin_optim(optim=None, order=None, line_search='wolfe', lr=None,
         raise ValueError(optim)
 
     lr = lr or (1 if issubclass(nonlin_optim, opt.SecondOrder) else 1e-3)
+    _rename_optim_kwargs(kwargs)
     nonlin_optim = nonlin_optim(lr, **kwargs)
 
     if preconditioner and isinstance(nonlin_optim, opt.FirstOrder):
@@ -567,8 +640,20 @@ def make_nonlin_optim(optim=None, order=None, line_search='wolfe', lr=None,
     if line_search and not isinstance(nonlin_optim, (opt.Powell, opt.LBFGS)):
         nonlin_optim.search = line_search
 
-    nonlin_optim.iter = opt.OptimIterator(max_iter=max_iter, tol=tolerance, stop=crit)
+    if disp_tolerance is None:
+        disp_tolerance = NONLIN_DISP_TOLERANCE
+    nonlin_optim.iter = opt.OptimIterator(max_iter=max_iter, tol=tolerance,
+                                          stop=crit, disp_tol=disp_tolerance)
     return nonlin_optim
+
+
+def _rename_optim_kwargs(kwargs):
+    """Map command-line option names to optimizer arguments (in-place)"""
+    if 'restart' in kwargs:
+        kwargs['auto_restart'] = kwargs.pop('restart')
+    if 'relax' in kwargs:
+        kwargs['relaxation'] = kwargs.pop('relax')
+    return kwargs
 
 
 def make_loss(loss, slicewise=False, **kwargs):
@@ -580,33 +665,36 @@ def make_loss(loss, slicewise=False, **kwargs):
         - mi:            Mutual Information
         - nmi:           Normalized Mutual Information
         - emmi:          Mutual Information by Expectation-Maximization
-        - ent[ropy]:     Joint entropy
         - mse or l2:     Mean Squared Error
         - mad or l1:     Median Absolute Deviation
         - tuk[ey]:       Tukey's biweight
         - ncc:           Normalized Cross Correlation
         - lncc:          Local Normalized Cross Correlation
-        - gmm:           Joint Gaussian Mixture
-        - lgmm:          Entropy of a Local Gaussian Mixture
+        - gmmi or gmm:   Gaussian Mixture Mutual Information
+        - lgmmi or lgmm: Local Gaussian Mixture Mutual Information
         - cat[egorical]: Categorical cross-entropy
         - dice:          Dice
         - dot:           Dot product
         - ndot:          Normalized Dot product
         - sqz:           Squeezed Product
+        - edt:           Distance-map loss between sparse labels (stacked [labels, distances])
     slicewise : int, optional
         Make the loss slicewise
 
     Keyword Parameters
     ------------------
-    bins, if 'mi' or 'ent' : int
-    norm, if 'nmi': {'studholme', 'arithmetic'}
-    fwhm, if 'mi', 'ent' or 'emmi' : float
-    spline, if 'mi' or 'ent' : {0..7}
+    bins, if 'mi' : int
+    norm, if 'nmi': {'studholme', 'arithmetic', 'geometric'}
+    fwhm, if 'mi' or 'emmi' : float
+    spline (or order), if 'mi' : {0..7}
     weight, if 'mse', 'mad' or 'tuk' : float or None
-    patch, if 'lcc' or 'lgmm' : [list of] float
-    stride, if 'lcc' or 'lgmm' : [list of] int
-    kernel, if 'lcc' or 'lgmm' : {'gaussian', 'hat'}
-    max_iter, if 'gmm', 'lgmm' : int
+    joint, if 'mad' or 'tuk' : bool
+    patch, if 'lcc' or 'lgmmi' : [list of] float
+    stride, if 'lcc' or 'lgmmi' : [list of] int
+    kernel, if 'lcc' or 'lgmmi' : {'gaussian', 'hat'}
+    max_iter, if 'gmmi', 'lgmmi' : int
+    bins, if 'gmmi', 'lgmmi' : int
+    measure, if 'gmmi', 'lgmmi' : {'mi', 'joint'}, default='mi'
     weighted, if 'dice' : list[float]
 
     Returns
@@ -615,6 +703,9 @@ def make_loss(loss, slicewise=False, **kwargs):
 
     """
     loss = loss.lower()
+    if loss in ('mi', 'nmi') and 'order' in kwargs:
+        # the command line calls the histogram spline order `order`
+        kwargs['spline'] = kwargs.pop('order')
     mi_keys = ('dim', 'bins', 'spline', 'fwhm', 'norm')
     if loss == 'mi':
         kwargs.setdefault('norm', None)
@@ -624,8 +715,6 @@ def make_loss(loss, slicewise=False, **kwargs):
         kwargs.setdefault('norm', 'studholme')
         mi_kwargs = {k: v for k, v in kwargs.items() if k in mi_keys}
         lossobj = losses.MI(**mi_kwargs)
-    elif loss == 'ent':
-        lossobj = losses.Entropy(**kwargs)
     elif loss in ('mse', 'l2'):
         kwargs['lam'] = kwargs.pop('weight', None)
         lossobj = losses.MSE(**kwargs)
@@ -639,21 +728,25 @@ def make_loss(loss, slicewise=False, **kwargs):
         lossobj = losses.CC()
     elif loss in ('lcc', 'lncc'):
         lossobj = losses.LCC(**kwargs)
-    elif loss == 'gmm':
+    elif loss in ('gmmi', 'gmm'):
         lossobj = losses.GMMH(**kwargs)
-    elif loss == 'lgmm':
+    elif loss in ('lgmmi', 'lgmm'):
         lossobj = losses.LGMMH(**kwargs)
     elif loss == 'cat':
         lossobj = losses.Cat(log=False)
     elif loss == 'dice':
         lossobj = losses.Dice(**kwargs)
-    elif loss == 'dot':
+    elif loss in ('dot', 'prod'):
         lossobj = losses.ProdLoss()
     elif loss == 'ndot':
         lossobj = losses.NormProdLoss()
-    elif loss == 'sqz':
-        kwargs['lam'] = kwargs.pop('weight', None)
+    elif loss in ('sqz', 'squeezed'):
+        weight = kwargs.pop('weight', None)
+        if weight is not None:  # None/auto: keep the loss' default (1)
+            kwargs['lam'] = weight
         lossobj = losses.SqueezedProdLoss(**kwargs)
+    elif loss == 'edt':
+        lossobj = losses.EDTLoss(sigma=kwargs.pop('sigma', None))
     elif loss == 'emmi':
         lossobj = losses.EMMI(**kwargs)
     elif loss == 'extra':

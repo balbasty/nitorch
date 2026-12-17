@@ -25,8 +25,25 @@ def cli(args=None):
     except ParseError as e:
         print(help)
         print(f'[ERROR] {str(e)}', file=sys.stderr)
-    # except Exception as e:
-    #     print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f'[ERROR] {str(e)}', file=sys.stderr)
+        return 1
+
+
+# CLI names -> names/orders understood by `nitorch.core.kernels.smooth`
+method_aliases = {'tri': 'triangle'}
+basis_aliases = {'rect': 0, 'tri': 1}
+
+
+def get_device(option):
+    """Convert a `('cpu'|'gpu', N)` option into a torch device string"""
+    device, index = option
+    if device == 'gpu' and torch.cuda.is_available():
+        return f'cuda:{index}'
+    if device == 'cpu' and index:
+        torch.set_num_threads(index)
+    return 'cpu'
 
 
 def _cli(args):
@@ -43,9 +60,9 @@ def _cli(args):
     if isinstance(fwhm[-1], str):
         *fwhm, unit = fwhm
     fwhm = make_list(fwhm, 3)
-    device = 'cpu'
-    if options.gpu[0] == 'gpu' and torch.cuda.is_available():
-        device = f'cuda: {options.gpu[1]}'
+    device = get_device(options.gpu)
+    method = method_aliases.get(options.method, options.method)
+    basis = basis_aliases[options.basis]
 
     options.output = make_list(options.output, len(options.files))
     for fname, ofname in zip(options.files, options.output):
@@ -59,7 +76,7 @@ def _cli(args):
 
         dat = f.fdata(device=device)
         dat = movedim_front2back(dat, dim)
-        dat = smooth(dat, type=options.method, fwhm=fwhm1, basis=options.basis,
+        dat = smooth(dat, type=method, fwhm=fwhm1, basis=basis,
                      bound=options.padding, dim=dim)
         dat = movedim_back2front(dat, dim)
 

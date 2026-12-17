@@ -5,7 +5,33 @@ from .base import HistBasedOptimizationLoss
 pyutils = py
 
 
-def entropy(moving, fixed, dim=None, bins=64, order=1, fwhm=2,
+def _moving_derivatives(hist, g, idx, mn, mx, mask, grad, hess):
+    """Derivatives of `<g, hist(idx)>` with respect to the moving image
+    only (component 0 of the samples): the fixed image does not move, so
+    its derivatives (component 1) are not computed. The gradient and the
+    Hessian share their spline weights when both are requested.
+
+    Returns
+    -------
+    gx : (..., n) tensor or None
+    hx : (..., n) tensor or None
+    """
+    gx = hx = None
+    opt = dict(min=mn, max=mx, w=mask, axes=[0])
+    if grad and hess:
+        gx, hx = hist.backward_grad_hess(g, idx, **opt)
+    elif grad:
+        gx = hist.backward(g, idx, **opt)
+    elif hess:
+        hx = hist.backward_hess(g, idx, **opt)
+    if gx is not None:
+        gx = gx[..., 0]
+    if hx is not None:
+        hx = hx[..., 0]
+    return gx, hx
+
+
+def entropy(moving, fixed, dim=None, bins=64, order=3, fwhm=2,
             grad=True, hess=True, minmax=False, mask=None):
     """(Negative) Entropy
 
@@ -39,7 +65,6 @@ def entropy(moving, fixed, dim=None, bins=64, order=1, fwhm=2,
 
     shape = moving.shape
     dim = dim or fixed.dim() - 1
-    nvox = pyutils.prod(shape[-dim:])
     moving = moving.reshape([*moving.shape[:-dim], -1])
     fixed = fixed.reshape([*fixed.shape[:-dim], -1])
     idx = torch.stack([moving, fixed], -1)
@@ -53,24 +78,29 @@ def entropy(moving, fixed, dim=None, bins=64, order=1, fwhm=2,
     else:
         pxy, mn, mx = hist.forward(idx, w=mask, return_minmax=True)
     pxy = pxy.clamp(1e-8)
-    pxy /= nvox
+    nrm = pxy.sum([-1, -2], keepdim=True)  # histogram mass (see `mi`)
+    pxy = pxy / nrm
     hxy = -(pxy * pxy.log()).sum([-1, -2], keepdim=True)
 
     out = []
     if grad or hess:
-        if grad:
-            g = pxy.log().add_(1).neg_()
-            g = g.div_(nvox)
-            g = hist.backward(g, idx, min=mn, max=mx, w=mask)[..., 0]
-            g = g.reshape(shape)
-            out.append(g)
+        g = pxy.log().add_(1).neg_()
+        g = g.sub_((g * pxy).sum([-1, -2], keepdim=True)).div_(nrm)
 
-        if hess:
-            H = pxy.reciprocal()
-            H = H.div_(nvox*nvox)
-            H = hist.backward2(H, idx, w=mask)[..., 0]
-            H = H.reshape(shape)
-            out.append(H)
+    gx = H = None
+    if grad or hess:
+        gx, H = _moving_derivatives(hist, g, idx, mn, mx, mask, grad, hess)
+    if grad:
+        gx = gx.reshape(shape)
+        out.append(gx)
+
+    if hess:
+        # The joint entropy is concave in the histogram, so the
+        # Gauss-Newton term is negative semi-definite: bound it by zero
+        # and use the absolute value of the (voxel-diagonal) second term.
+        # See `mi`.
+        H = H.abs_().reshape(shape)
+        out.append(H)
 
     out = [hxy, *out]
     if minmax is True:
@@ -78,7 +108,7 @@ def entropy(moving, fixed, dim=None, bins=64, order=1, fwhm=2,
     return tuple(out) if len(out) > 1 else out[0]
 
 
-def mi(moving, fixed, dim=None, bins=64, order=1, fwhm=2, norm='studholme',
+def mi(moving, fixed, dim=None, bins=64, order=3, fwhm=2, norm='studholme',
        grad=True, hess=True, minmax=False, mask=None):
     """(Normalized) Mutual Information
 
@@ -96,12 +126,16 @@ def mi(moving, fixed, dim=None, bins=64, order=1, fwhm=2, norm='studholme',
         Number of spatial dimensions.
     bins : int, default=64
         Number of bins in the joing histogram.
-    order : int, default=1
+    order : int, default=3
         Order of B-splines encoding the histogram.
-    norm : {'studholme', 'arithmetic', None}, default='studholme'
+        The Hessian uses the second derivative of the B-splines: with
+        order 1 (where it is zero almost everywhere), its average over a
+        bin is used instead.
+    norm : {'studholme', 'arithmetic', 'geometric', None}, default='studholme'
         Normalization method:
         None : mi = H[x] + H[y] - H[xy]
-        'arithmetic' : nmi = 0.5 * mi / (H[x] + H[y])
+        'arithmetic' : nmi = mi / (H[x] + H[y])
+        'geometric' : nmi = mi / sqrt(H[x] * H[y])
         'studholme' : nmi = mi / H[xy]
     grad : bool, default=True
         Compute an return gradient
@@ -111,11 +145,14 @@ def mi(moving, fixed, dim=None, bins=64, order=1, fwhm=2, norm='studholme',
     Returns
     -------
     ll : () tensor
-        1 -  NMI
+        1 -  NMI (or -MI if `norm` is None)
     grad : (..., K, *spatial) tensor
     hess : (..., K, *spatial) tensor
+        Non-negative diagonal preconditioner (see notes in the code)
 
     """
+    if norm not in ('studholme', 'arithmetic', 'geometric', None, 'none', 'no'):
+        raise ValueError(f'Unknown normalization: {norm}')
     hist = JointHistCount(bins=bins, order=order, fwhm=fwhm)
 
     shape = moving.shape
@@ -126,9 +163,6 @@ def mi(moving, fixed, dim=None, bins=64, order=1, fwhm=2, norm='studholme',
     if mask is not None:
         mask = mask.to(fixed.device)
         mask = mask.reshape([*mask.shape[:-dim], -1])
-        nvox = mask.sum(-1, keepdim=True)  # shape: [*batch, 1, 1]
-    else:
-        nvox = pyutils.prod(shape[-dim:])
     del moving, fixed
 
     if minmax not in (True, False, None):
@@ -136,8 +170,14 @@ def mi(moving, fixed, dim=None, bins=64, order=1, fwhm=2, norm='studholme',
         h, mn, mx = hist.forward(idx, min=mn, max=mx, w=mask, return_minmax=True)
     else:
         h, mn, mx = hist.forward(idx, w=mask, return_minmax=True)
+    # Normalise by the histogram mass, so that pxy is a distribution even
+    # when there is no information (empty mask: uniform after clamping;
+    # constant image: separable). Mutual information is then exactly zero,
+    # i.e. the worst value of every normalisation.
+    # The derivative of h / S with respect to h is (I - p 1^T) / S.
     h = h.clamp(1e-8)
-    h /= (nvox.unsqueeze(-1) if torch.is_tensor(nvox) else nvox)
+    nrm = h.sum([-1, -2], keepdim=True)
+    h = h / nrm
 
     pxy = h
     px = pxy.sum(-1, keepdim=True)
@@ -153,43 +193,60 @@ def mi(moving, fixed, dim=None, bins=64, order=1, fwhm=2, norm='studholme',
     elif norm == 'arithmetic':
         # arithmetic nmi = mi / (hx + hy) = 1 - hxy / (hx + hy)
         nmi = -hxy / (hx + hy)
+    elif norm == 'geometric':
+        # geometric nmi = mi / sqrt(hx * hy)
+        hxhy = (hx * hy).sqrt()
+        nmi = (hx + hy - hxy) / hxhy
+        # weights of d(hx) and d(hy) in sqrt(hx * hy) * d(nmi)
+        ax = 1 - 0.5 * nmi * (hy / hx).sqrt()
+        ay = 1 - 0.5 * nmi * (hx / hy).sqrt()
     else:
         # unnormalized mutual info
         nmi = hx + hy - hxy
 
     out = []
-    if grad:
+    if grad or hess:
+        # gradient of the loss with respect to the histogram
         if norm == 'studholme':
             g = ((1 + px.log()) + (1 + py.log())) - nmi * (1 + pxy.log())
             g /= hxy
         elif norm == 'arithmetic':
-            g = -nmi * ((1 + px.log()) + (1 + py.log())) + (1 + pxy.log())
+            g = -nmi * ((1 + px.log()) + (1 + py.log())) - (1 + pxy.log())
             g /= (hx + hy)
+        elif norm == 'geometric':
+            g = ax * (1 + px.log()) + ay * (1 + py.log()) - (1 + pxy.log())
+            g /= hxhy
         else:
             # g = ((1 + px.log()) + (1 + py.log())) - (1 + pxy.log())
             g = pxy.log().neg_().add_(px.log()).add_(py.log()).add_(1)
-        g = g.div_(nvox)
-        g = hist.backward(g, idx, min=mn, max=mx, w=mask)[..., 0]
-        g = g.reshape(shape)
-        out.append(g)
+        g = g.sub_((g * pxy).sum([-1, -2], keepdim=True)).div_(nrm)
+
+    gx = H = None
+    if grad or hess:
+        gx, H = _moving_derivatives(hist, g, idx, mn, mx, mask, grad, hess)
+    if grad:
+        gx = gx.reshape(shape)
+        out.append(gx)
 
     if hess:
-        if norm == 'studholme':
-            H = (nmi / pxy - 1 / px + 1 / py) / hxy
-        elif norm == 'arithmetic':
-            H = (1 / pxy + nmi * (1 / px + 1 / py)) / (hx + hy)
-        else:
-            H = 1 / pxy - 1 / px - 1 / py
-        H = H.div_(nvox**2)
-        H = hist.backward2(H, idx, w=mask)[..., 0]
-        H = H.reshape(shape)
+        # The Hessian with respect to the moving voxels is
+        #   J^T F J + diag_n(sum_ab g_ab d2 p_ab / dx_n^2)
+        # Along moving-image directions, every norm is a function of
+        # H(Y|X) and Hx with non-negative coefficients, and both are
+        # concave in the histogram, so the first (Gauss-Newton) term is
+        # negative semi-definite: we bound it by zero. The rank-2 terms
+        # of the normalisation are dropped, which amounts to Newton on
+        # the Dinkelbach surrogate of the ratio. The second term is
+        # voxel-diagonal; we use its absolute value as preconditioner
+        # (Balbastre et al., MedIA 2021, eq. 24).
+        H = H.abs_().reshape(shape)
         out.append(H)
 
     nmi = -nmi
     if norm == 'studholme':
         nmi = (2+nmi)
-    elif norm in (None, 'none'):
-        nmi = nmi/hy
+    elif norm == 'geometric':
+        nmi = (1+nmi)
     nmi = nmi.sum()
 
     out = [nmi, *out]
@@ -203,7 +260,7 @@ class Entropy(HistBasedOptimizationLoss):
 
     order = 2  # Gradient defined
 
-    def __init__(self, dim=None, bins=None, spline=1, fwhm=2):
+    def __init__(self, dim=None, bins=None, spline=3, fwhm=2):
         """
 
         Parameters
@@ -231,7 +288,7 @@ class Entropy(HistBasedOptimizationLoss):
 
         """
         dim = kwargs.pop('dim', self.dim)
-        bins = self.bins or self.autobins(fixed, dim)
+        bins = kwargs.pop('bins', None) or self.bins or self.autobins(fixed, dim)
         if self.minmax is None:
             ll, *minmax = entropy(moving, fixed, grad=False, hess=False,
                                   bins=bins, order=self.spline,
@@ -264,7 +321,7 @@ class Entropy(HistBasedOptimizationLoss):
 
         """
         dim = kwargs.pop('dim', self.dim)
-        bins = self.bins or self.autobins(fixed, dim)
+        bins = kwargs.pop('bins', None) or self.bins or self.autobins(fixed, dim)
         if self.minmax is None:
             ll, g, *minmax = entropy(moving, fixed, grad=True, hess=False,
                                      bins=bins, order=self.spline,
@@ -300,7 +357,7 @@ class Entropy(HistBasedOptimizationLoss):
 
         """
         dim = kwargs.pop('dim', self.dim)
-        bins = self.bins or self.autobins(fixed, dim)
+        bins = kwargs.pop('bins', None) or self.bins or self.autobins(fixed, dim)
         if self.minmax is None:
             ll, g, h, *minmax = entropy(moving, fixed, grad=True, hess=True,
                                         bins=bins, order=self.spline,
@@ -320,7 +377,7 @@ class MI(HistBasedOptimizationLoss):
 
     order = 2  # Gradient defined
 
-    def __init__(self, dim=None, bins=None, spline=1, fwhm=2, norm='studholme'):
+    def __init__(self, dim=None, bins=None, spline=3, fwhm=2, norm='studholme'):
         """
 
         Parameters

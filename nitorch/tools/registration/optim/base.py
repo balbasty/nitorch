@@ -24,6 +24,44 @@ Along with helpers
 - IterateOptim
 - IterateOptimInterleaved
 """
+import math
+import torch
+
+
+def _all_finite(x):
+    """True if a (list of) tensor/number only contains finite values"""
+    if isinstance(x, (list, tuple)):
+        return all(_all_finite(x1) for x1 in x)
+    if torch.is_tensor(x):
+        return bool(torch.isfinite(x).all())
+    return math.isfinite(x)
+
+
+def rms_step(prev, new):
+    """Default size of an update: RMS of the change of the parameters
+    (in their own units), over all of them."""
+    prev = prev if isinstance(prev, (list, tuple)) else [prev]
+    new = new if isinstance(new, (list, tuple)) else [new]
+    ss, n = 0., 0
+    for x0, x1 in zip(prev, new):
+        x0, x1 = getattr(x0, 'dat', x0), getattr(x1, 'dat', x1)
+        ss += (x1 - x0).double().square().sum().item()
+        n += x1.numel()
+    return (ss / max(n, 1)) ** 0.5
+
+
+def _clone(x):
+    if isinstance(x, (list, tuple)):
+        return [x1.clone() for x1 in x]
+    return x.clone()
+
+
+def _copy_(x, y):
+    if isinstance(x, (list, tuple)):
+        for x1, y1 in zip(x, y):
+            x1.copy_(y1)
+        return x
+    return x.copy_(y)
 
 
 def _make_search(search, second_order=False, **opt):
@@ -146,8 +184,17 @@ class Optim:
             closure = self.closure
         loss, *derivatives = self._get_loss(param, closure, **kwargs)
         delta = self.search_direction(*derivatives)
+        if not _all_finite(delta):
+            # reject non-finite steps: keep the current parameters
+            return (param, loss, *derivatives)
+        param0 = _clone(param)
         param = self.update(delta, param)
-        loss = closure(param, **self.requires)
+        new = closure(param, **self.requires)
+        new_loss = new[0] if any(self.requires.values()) else new
+        if _all_finite(loss) and not _all_finite(new_loss):
+            # reject non-finite losses: restore the previous parameters
+            return (_copy_(param, param0), loss, *derivatives)
+        loss = new
         if any(self.requires.values()):
             loss, *derivatives = loss
         return (param, loss, *derivatives)
@@ -245,7 +292,7 @@ class OptimIterator(OptimWrapper):
     """
 
     def __init__(self, optim=None, max_iter=20, tol=1e-9, stop='diff',
-                 keep_state=True, **kwargs):
+                 keep_state=True, disp_tol=0, step_size=None, **kwargs):
         """
 
         Parameters
@@ -255,15 +302,27 @@ class OptimIterator(OptimWrapper):
         max_iter : int, default=20
             Maximum number of iterations
         tol : float, default=1e-9
-            Tolerance for early stopping
+            Tolerance for early stopping (on the loss)
         stop : {'diff', 'gain', 'grad'}, default='diff'
             Stopping criterion. Can be a combination.
+        disp_tol : float, default=0
+            Tolerance for early stopping on the size of the accepted
+            update, as measured by `step_size`. 0 disables it.
+        step_size : callable(param_prev, param_new) -> float, optional
+            Size of an update (e.g., the RMS displacement it causes, in
+            voxels). Set by whoever knows what the parameters mean (e.g.,
+            `PairwiseRegister`). Default: RMS of the change of the
+            parameters (`rms_step`).
 
+        Iterations stop as soon as either criterion is met.
         """
         super().__init__(optim, **kwargs)
         self.max_iter = max_iter
         self.tol = tol
         self.stop = stop
+        self.disp_tol = disp_tol
+        self.step_size = step_size
+        self.last_step_size = None
         self.keep_state = keep_state
         self.loss_max = -float('inf')
         self.loss_prev = float('inf')
@@ -307,15 +366,26 @@ class OptimIterator(OptimWrapper):
         loss, *derivatives = self._get_loss(param, closure, **kwargs)
 
         loss_prev = loss_max = loss
+        track_step = bool(self.disp_tol)
+        step_size = self.step_size if callable(self.step_size) else rms_step
+        self.last_step_size = None
         for n_iter in range(1, self.max_iter+1):
 
             # perform step
+            param_prev = _clone(param) if track_step else None
             step = optim.step if optim.iter is self else optim.iter
             param, loss, *derivatives = step(
                 param, closure,
                 **self.derivatives_to_dict(loss, *derivatives))
 
-            # check convergence
+            # check convergence: size of the update
+            if track_step:
+                self.last_step_size = float(step_size(param_prev, param))
+                del param_prev
+                if self.last_step_size < self.disp_tol:
+                    break
+
+            # check convergence: loss
             stop = abs(loss_prev-loss)
             if self.stop == 'gain':
                 denom = abs(loss_max-loss)
@@ -325,10 +395,26 @@ class OptimIterator(OptimWrapper):
                 break
             loss_prev, loss_max = loss, max(loss, loss_max)
 
+        self.commit_line_search(param, closure, derivatives)
         return (param, loss, *derivatives)
 
+    def commit_line_search(self, param, closure, derivatives):
+        """Evaluate `closure` normally at the final parameters if the last
+        step did not.
+
+        A step returns only the derivatives that it evaluated at the new
+        parameters. When some are missing (e.g. the Hessian after a strong
+        Wolfe line search), the next step evaluates them in a normal
+        evaluation. There is no next step after the last one, so that
+        normal evaluation (loss only) is done here: line-search trials do
+        not keep their side effects (cached transforms, loss states,
+        printed and recorded objective).
+        """
+        if len(derivatives) < len(self.requires):
+            closure(param)
+
     def repr_keys(self):
-        return ['max_iter', 'tol', 'stop']
+        return ['max_iter', 'tol', 'stop', 'disp_tol']
 
 
 class InterleavedOptimIterator(OptimIterator):
@@ -375,7 +461,10 @@ class InterleavedOptimIterator(OptimIterator):
             outputs0, outputs = outputs, []
             for opt, cls, out in zip(optim, closure, outputs0):
                 step = opt.step if opt.iter is self else opt.iter
-                out = step(out[0], cls, **self.derivatives_to_dict(*out[1:]))
+                # Only pass the parameters: the loss and derivatives of
+                # this block's previous turn were evaluated before the
+                # other blocks moved.
+                out = step(out[0], cls)
                 outputs.append(out)
 
             # check convergence
