@@ -288,6 +288,11 @@ def _main(options):
     elif nonlin and options.nonlin.optim.name == 'none':
         nonlin_optim = 'none'
 
+    save_now = partial(save_now, affine_optim=affine_optim,
+                       nonlin_optim=nonlin_optim,
+                       affine_momentum_output=affine_momentum_output,
+                       momentum_output=momentum_output)
+
     # ------------------------------------------------------------------
     #                           BACKEND STUFF
     # ------------------------------------------------------------------
@@ -331,7 +336,9 @@ def _main(options):
 
 
 
-def save_results(affine, nonlin=None, options=None, dim=None, device=None):
+def save_results(affine, nonlin=None, options=None, dim=None, device=None,
+                 affine_optim=None, nonlin_optim=None,
+                 affine_momentum_output=None, momentum_output=None):
     odir = options.odir or py.fileparts(options.loss[0].fix.files[0])[0] or '.'
     device = device or setup_device(*options.device)
     dim = dim or 3
