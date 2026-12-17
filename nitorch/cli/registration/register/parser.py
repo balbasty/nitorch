@@ -81,6 +81,7 @@ General options:
                                     2D images are registered as single-slice volumes
                                     (use -2d in @affine/@nonlin for in-plane transforms)
     -o, --output-dir                Output directory [same as input files]
+    -s, --save-progress             Save results after each pyramid level [false]
     -h, --help [LEVEL]              Display this help: [1=minimal], 2=normal, 3=more details
     -v, --verbose [LVL]             Level of verbosity [1=print], 2=plot
     -r, --framerate                 Framerate of plotting function, in Hz [1]
@@ -178,6 +179,11 @@ usage:
     -x, --missing *VAL              Values that should be considered missing [0]
         --no-missing                No value should be considered missing
         --mind  [FWHM=1 [RADIUS=2]] Compute MIND features
+        --anatomix [PATH|URL]       Compute anatomix features (path to local weights;
+                                    bare flag opts into automatic download of the
+                                    default checkpoint; a http(s):// URL opts into
+                                    automatic download of that checkpoint instead,
+                                    e.g. another published variant) [False]
     -c, --channels *C               Channels to load. Can be a range start:stop:step [:]
 
 @affine options:
@@ -316,6 +322,7 @@ General options:
                                     2D images are registered as single-slice volumes
                                     (use -2d in @affine/@nonlin for in-plane transforms)
     -o, --output-dir                Output directory [same as input files]
+    -s, --save-progress             Save results after each pyramid level [false]
     -h, --help [LEVEL]              Display this help: [1=minimal], 2=normal, 3=more details
     -v, --verbose [LVL]             Level of verbosity [0], 1=print, 2=plot
     -r, --framerate                 Framerate of plotting function, in Hz [1]
@@ -428,6 +435,9 @@ parser.add_option('dim', ('-d', '--dim'), nargs=1, convert=int, default=3,
                   help='Number of spatial dimensions (only 3 is supported)')
 parser.add_option('odir', ('-o', '--output-dir'), nargs=1,
                   help='Output directory')
+parser.add_option('save_progress', ('-s', '--save-progress'), nargs=0,
+                  default=False, action=cli.Actions.store_true,
+                  help='Save results after each pyramid level')
 parser.add_option('framerate', ('-r', '--framerate'), nargs=1, convert=float,
                   default=1., help='Framerate of plotting function, in Hz')
 
@@ -616,6 +626,12 @@ file.add_option('missing', '--no-missing', nargs=0,
                 action=cli.Actions.store_value([]), help='No missing values')
 file.add_option('mind', '--mind', nargs='*2', default=[], convert=float,
                 action=cli.Actions.store_value([1, 2]))
+file.add_option('anatomix', '--anatomix', nargs='?', default=None, convert=str,
+                action=cli.Actions.store_value(True),
+                help='Compute anatomix features (path to local weights; '
+                     'bare flag opts into automatic download of the default '
+                     'checkpoint; a http(s):// URL opts into automatic '
+                     'download of that checkpoint instead)')
 file.add_option('channels', ('-c', '--channels'), nargs='1*', convert=parse_range, default=[slice(None)])
 fix = cli.Group('fix', '@@fix', n=1)
 fix.copy_from(file)
