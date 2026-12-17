@@ -1,4 +1,5 @@
-"""MIND features recomputed after warping (`--mind`, `@loss mind`).
+"""MIND features recomputed after warping (`--mind`), and precomputed
+rotation-invariant MIND (`--rmind`).
 
 The features of the moving image are computed on the warped image (in
 the fixed space) and treated as an image that moves with the transform:
@@ -14,8 +15,7 @@ from nitorch.tools.registration.losses import MSE
 from nitorch.tools.registration.pairwise_impl import PairwiseRegisterStep
 from nitorch.tools.registration.pairwise_makeobj import make_image
 from nitorch.cli.registration.register.parser import parser
-from nitorch.cli.registration.register.cli import (
-    check_options, expand_mind_loss)
+from nitorch.cli.registration.register.cli import check_options
 from nitorch.core.cli import ParseError
 
 dt = torch.double
@@ -163,26 +163,10 @@ def test_register_parse_mind_image_option():
     assert list(opt.loss[0].mov.mind) == [2, 1, 1]
 
 
-def test_mind_loss_is_a_shortcut():
-    opt = parser.parse(['@loss', 'mind', '-f', '2', '-g', '1'] + IMAGES)
-    check_options(opt)
-    expand_mind_loss(opt)
-    loss = opt.loss[0]
-    assert loss.name == 'mse'
-    assert list(loss.fix.mind) == list(loss.mov.mind) == [2, 0, 1]
-    opt = parser.parse(['@loss', 'mind', '--base', 'lcc', '-p', '5'] + IMAGES)
-    expand_mind_loss(opt)
-    assert opt.loss[0].name == 'lcc' and opt.loss[0].patch == [5.]
-    opt = parser.parse(['@loss', 'mse'] + IMAGES)
-    expand_mind_loss(opt)
-    assert opt.loss[0].name == 'mse' and not opt.loss[0].fix.mind
-
-
-def test_mind_loss_rejects_image_mind():
-    opt = parser.parse(['@loss', 'mind', '@@fix', 'fix.nii', '--mind',
-                        '@@mov', 'mov.nii'])
-    with pytest.raises(ParseError):
-        check_options(opt)
+def test_no_mind_loss():
+    # `@loss mind` was a shortcut for `--mind` on both images: removed
+    with pytest.raises(Exception):
+        parser.parse(['@loss', 'mind'] + IMAGES)
 
 
 def test_make_image_rmind():
@@ -207,10 +191,6 @@ def test_register_parse_rmind():
     assert list(opt.loss[0].mov.rmind) == [2, 1]
     check_options(opt)
     opt = parser.parse(['@loss', 'mse', '@@fix', 'f.nii', '--rmind', '--mind',
-                        '@@mov', 'm.nii'])
-    with pytest.raises(ParseError):
-        check_options(opt)
-    opt = parser.parse(['@loss', 'mind', '@@fix', 'f.nii', '--rmind',
                         '@@mov', 'm.nii'])
     with pytest.raises(ParseError):
         check_options(opt)

@@ -70,7 +70,6 @@ def _cli(args):
         print('')
 
     check_options(options)
-    expand_mind_loss(options)
     _main(options)
 
 
@@ -90,20 +89,6 @@ def _check_template(value, what, **keys):
                          f'{", ".join(["sep", *keys])}): {e}')
 
 
-def expand_mind_loss(options):
-    """`@loss mind` is a shortcut for its base loss (mse or lcc) with
-    `--mind` (MIND features recomputed after warping) on both images."""
-    for loss in options.loss:
-        if loss.name != 'mind':
-            continue
-        mind = [float(loss.fwhm), float(loss.radius), float(loss.presmooth)]
-        loss.fix.mind = list(mind)
-        loss.mov.mind = list(mind)
-        loss.name = loss.base or 'mse'
-        for key in ('fwhm', 'radius', 'presmooth', 'base'):
-            loss.pop(key, None)
-
-
 def check_options(options):
     """Validate options that the parser cannot check by itself."""
     if options.dim != 3:
@@ -121,12 +106,6 @@ def check_options(options):
             opt = getattr(loss, side)
             if opt.mind and opt.rmind:
                 raise ParseError(f'@@{side}: --mind and --rmind are exclusive')
-            if loss.name == 'mind' and opt.rmind:
-                raise ParseError(f'@@{side} --rmind: not valid with `@loss mind` '
-                                 f'(which uses --mind)')
-            if loss.name == 'mind' and opt.mind:
-                raise ParseError(f'@@{side} --mind: not valid with `@loss mind` '
-                                 f'(which computes MIND features itself)')
             if opt.edt and loss.name != 'edt':
                 raise ParseError(f'@@{side} -e/--edt: only valid with '
                                  f'`@loss edt` (got `@loss {loss.name}`)')

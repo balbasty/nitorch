@@ -46,7 +46,6 @@ usage:
         ndot                            Normalized dot product
         sqz, squeezed                   Squeezed product (can be weighted)
         edt                             Distance-map loss between sparse labels (e.g., vessels)
-        mind                            MIND features (= --mind on both images, with mse)
 
 @affine options:
     NAME can take values:
@@ -142,17 +141,6 @@ usage:
         sqz, squeezed                   Squeezed product (can be weighted)
             -w, --weight VAL                Weight [1]
         edt                             Distance-map loss between sparse labels (e.g., vessels)
-        mind                            Shortcut for --mind on both images, compared with mse
-                                        (or lcc): MIND features recomputed after warping
-            -f, --fwhm VAL                  MIND patch size (Gaussian FWHM, voxels) [1]
-            -r, --radius VAL                MIND search region: 0 = six-neighbourhood,
-                                            R > 0 = dense (2R+1)^3-1 neighbours [0]
-            -g, --presmooth VAL             Smooth both images before computing MIND
-                                            (FWHM, voxels of the finest level; constant
-                                            in mm across pyramid levels) [1.5]
-                --base NAME                 Loss between features: [mse], lcc
-            -w, --weight VAL|auto           Weight of the mse base loss [auto]
-            -p, --patch *VAL [UNIT]         Patch size of the lcc base loss [10]
                                         Inputs are label maps (binarized at 0.5, or one
                                         channel per label with -l); their distance maps
                                         (in mm) are computed internally, unless the input
@@ -458,7 +446,7 @@ loss_aliases = {'nmi': 'mi', 'l1': 'mad', 'l2': 'mse', 'tukey': 'tuk',
                 'ncc': 'cc', 'lncc': 'lcc', 'cce': 'cat', 'f1': 'dice',
                 'squeezed': 'sqz', 'prod': 'dot',
                 'gmm': 'gmmi', 'lgmm': 'lgmmi'}
-loss_choices = list(loss_aliases.values()) + ['emmi', 'ndot', 'edt', 'mind', 'extra']
+loss_choices = list(loss_aliases.values()) + ['emmi', 'ndot', 'edt', 'extra']
 loss_choices = cli.Positional('name', nargs='?', default='mi',
                               validation=cli.Validations.choice(loss_choices),
                               convert=lambda x: loss_aliases.get(x, x),
@@ -579,19 +567,6 @@ loss.add_suboption('lgmmi', patch_option)
 loss.add_suboption('lgmmi', stride_option)
 loss.add_suboption('lgmmi', kernel_option)
 loss.add_suboption('lgmmi', iter_option)
-loss.add_suboption('mind', 'fwhm', ('-f', '--fwhm'), nargs=1, default=1,
-                   convert=float, help='MIND patch size (FWHM, in voxels)')
-loss.add_suboption('mind', 'radius', ('-r', '--radius'), nargs=1, default=0,
-                   convert=int, help='MIND search region (0 = six-neighbourhood)')
-loss.add_suboption('mind', 'presmooth', ('-g', '--presmooth'), nargs=1, default=1.5,
-                   convert=float, help='Smoothing of both images before MIND (FWHM, voxels)')
-loss.add_suboption('mind', 'base', ('--base',), nargs=1, default='mse',
-                   validation=cli.Validations.choice(['mse', 'lcc']),
-                   help='Loss between MIND features')
-loss.add_suboption('mind', weight_option)
-loss.add_suboption('mind', patch_option)
-loss.add_suboption('mind', stride_option)
-loss.add_suboption('mind', kernel_option)
 # fix/mov subgroups
 file = cli.Group('file', n=1, help='Volume to register')
 file.add_positional('files', nargs='1*', help='File names')
