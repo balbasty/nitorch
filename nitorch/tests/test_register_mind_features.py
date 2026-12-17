@@ -183,3 +183,34 @@ def test_mind_loss_rejects_image_mind():
                         '@@mov', 'mov.nii'])
     with pytest.raises(ParseError):
         check_options(opt)
+
+
+def test_make_image_rmind():
+    from nitorch.core import utils
+    x = torch.rand(1, 16, 16, 16)
+    img = make_image(x, affine=spatial.affine_default([16] * 3),
+                     pyramid=[0, 1], rmind=True)
+    assert not any(isinstance(level, objects.FeatureImage) for level in img)
+    ref = spatial.rmind(img[0].preview, dim=3, radius=2, fwhm=1,
+                        bound=img[0].bound)
+    ref = utils.movedim(ref, -1, 0).reshape([-1, 16, 16, 16])
+    assert torch.allclose(img[0].dat, ref)
+    assert torch.equal(img[0].preview, x)            # display: intensities
+    with pytest.raises(ValueError):
+        make_image(x, mind=True, rmind=True)
+
+
+def test_register_parse_rmind():
+    opt = parser.parse(['@loss', 'mse', '@@fix', 'f.nii', '--rmind',
+                        '@@mov', 'm.nii', '--rmind', '2', '1'])
+    assert list(opt.loss[0].fix.rmind) == [1, 2]
+    assert list(opt.loss[0].mov.rmind) == [2, 1]
+    check_options(opt)
+    opt = parser.parse(['@loss', 'mse', '@@fix', 'f.nii', '--rmind', '--mind',
+                        '@@mov', 'm.nii'])
+    with pytest.raises(ParseError):
+        check_options(opt)
+    opt = parser.parse(['@loss', 'mind', '@@fix', 'f.nii', '--rmind',
+                        '@@mov', 'm.nii'])
+    with pytest.raises(ParseError):
+        check_options(opt)

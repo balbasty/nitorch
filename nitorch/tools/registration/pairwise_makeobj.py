@@ -12,11 +12,13 @@ from .features import MINDFeatures
 
 #: Default MIND parameters: patch FWHM, search radius, pre-smoothing FWHM
 MIND_DEFAULTS = (1., 0, 1.5)
+#: Default rotation-invariant MIND parameters: patch FWHM, search radius
+RMIND_DEFAULTS = (1., 2)
 
 
 def make_image(dat, mask=None, affine=None,
                pyramid=0, pyramid_method='gaussian',
-               discretize=False, soft=False, mind=None,
+               discretize=False, soft=False, mind=None, rmind=None,
                bound='zero', extrapolate=False, **kwargs):
     """Create an image pyramid (eventually with a single level)
 
@@ -47,6 +49,11 @@ def make_image(dat, mask=None, affine=None,
         Parameters: patch FWHM (default = 1), search radius
         (default = 0 = six-neighbourhood), pre-smoothing FWHM in voxels
         of the finest level (default = 1.5, constant in mm across levels).
+    rmind : (float, int) or bool, optional
+        Register rotation-invariant MIND features (ring averages,
+        `spatial.rmind`), precomputed on each pyramid level (they are
+        warped, not recomputed). Parameters: patch FWHM (default = 1),
+        search radius (default = 2).
     bound : [sequence of] str
         Boundary conditions
     extrapolate : bool, default=True
@@ -97,6 +104,20 @@ def make_image(dat, mask=None, affine=None,
             extractor = MINDFeatures(fwhm, int(radius), presmooth,
                                      scale=scale)
             image._dat[n] = objects.FeatureImage(level, extractor)
+
+    rmind = [] if rmind is False else RMIND_DEFAULTS if rmind is True else rmind
+    rmind = make_list(rmind or [])
+    if rmind:
+        if mind:
+            raise ValueError('`mind` and `rmind` are exclusive')
+        rmind = rmind + list(RMIND_DEFAULTS[len(rmind):])
+        fwhm, radius = rmind[:2]
+        for level in image:
+            level.preview = level.dat
+            level.dat = spatial.rmind(level.dat, dim=dim, radius=int(radius),
+                                      fwhm=fwhm, bound=level.bound)
+            level.dat = utils.movedim(level.dat, -1, 0)
+            level.dat = level.dat.reshape([-1, *level.shape])
 
     if discretize:
         auto = None

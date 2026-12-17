@@ -197,6 +197,9 @@ usage:
                                     size; RADIUS: search region (0 = six-neighbourhood);
                                     SMOOTH: pre-smoothing FWHM (voxels of the finest level,
                                     constant in mm across pyramid levels)
+        --rmind [FWHM=1 [RADIUS=2]] Register precomputed rotation-invariant MIND features
+                                    (ring averages, computed once per pyramid level and
+                                    warped). Exclusive with --mind
     -c, --channels *C               Channels to load. Can be a range start:stop:step [:]
 
 @affine options:
@@ -646,6 +649,10 @@ file.add_option('missing', ('-x', '--missing'), nargs='+', convert=float,
                 default=[0], help='Missing values')
 file.add_option('missing', '--no-missing', nargs=0,
                 action=cli.Actions.store_value([]), help='No missing values')
+file.add_option('rmind', '--rmind', nargs='*2', default=[], convert=float,
+                action=cli.Actions.store_value([1, 2]),
+                help='Precomputed rotation-invariant MIND: '
+                     '[FWHM=1 [RADIUS=2]]')
 file.add_option('mind', '--mind', nargs='*3', default=[], convert=float,
                 action=cli.Actions.store_value([1, 0, 1.5]),
                 help='MIND features recomputed after warping: '
