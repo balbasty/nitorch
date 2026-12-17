@@ -53,6 +53,33 @@ def test_features_shapes_and_scale():
     assert (e[..., 0, :, :] == 1).all()      # image border is not masked
 
 
+@pytest.mark.parametrize('radius', [0, 1])
+@pytest.mark.parametrize('presmooth', [0, 1.5])
+def test_features_match_spatial_mind_and_analytic_jvp(radius, presmooth):
+    torch.manual_seed(0)
+    f = MINDFeatures(radius=radius, presmooth=presmooth)
+    x = torch.rand(2, 12, 13, 14, dtype=dt)
+    x[:, 3:6] = 0.3                     # flat: clamped local variance
+    t = torch.randn(2, 12, 13, 14, 3, dtype=dt)
+    assert torch.allclose(f(x), f.reference(x), rtol=0, atol=1e-14)
+    a, b = f.jvp(x, t), f.jvp_autograd(x, t)
+    assert a.shape == (f.nb_features() * 2, 12, 13, 14, 3)
+    assert torch.allclose(a, b, rtol=0, atol=1e-12 * b.abs().max())
+
+
+def test_features_cache_follows_input():
+    f = MINDFeatures()
+    x = torch.rand(1, 10, 10, 10, dtype=dt)
+    t = torch.randn(1, 10, 10, 10, 3, dtype=dt)
+    f(x)
+    x.mul_(2).add_(torch.rand_like(x))  # in place: the cache is stale
+    assert torch.allclose(f.jvp(x, t), f.jvp_autograd(x, t), atol=1e-10)
+    y = x.clone()                       # other tensor
+    assert torch.allclose(f(y), f.reference(y), atol=1e-14)
+    import copy
+    assert '_cache' not in copy.deepcopy(f).__dict__
+
+
 def test_feature_image_pull_and_gradient_exact_for_translations():
     fix, mov = _images()
     img = objects.FeatureImage(objects.Image(mov, bound='dct2',
