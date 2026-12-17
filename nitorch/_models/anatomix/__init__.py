@@ -9,9 +9,14 @@ public `extract_features` function used both standalone (see
 `nitorch.tools.registration.pairwise_makeobj.make_image`'s `anatomix=`
 feature-transform option (User Story 1).
 
-No new hard dependency is introduced: only `torch` (already required by
-nitorch) is needed for inference; the optional weight download path uses
-the standard library's `urllib`.
+No new hard dependency is introduced for the U-Net: only `torch` (already
+required by nitorch) is needed for inference; the optional weight download
+path uses the standard library's `urllib`.
+
+`AnatomixViTFeatureExtractor` wraps anatomix's `anatomix-dev-vit` 3D
+Vision Transformer (`vit.py`), which requires the optional
+`dynamic_network_architectures` package (``pip install
+nitorch[anatomix-vit]``).
 """
 
 from math import ceil
@@ -24,11 +29,19 @@ from .unet import AnatomixUNet
 from .preprocessing import (
     DEFAULT_CLIP, minmax_normalize, normalize_features, run_isotropic,
 )
+from .vit import AnatomixViT
+from .vit import ARCHITECTURE_DEFAULTS as VIT_ARCHITECTURE_DEFAULTS
+from .sliding_window import SlidingWindowRunner
 from .weights import (
-    AnatomixWeightsError, resolve_weights_path, load_state_dict_into,
+    AnatomixWeightsError, VIT_URL, resolve_weights_path, load_state_dict_into,
+    load_vit_state_dict_into,
 )
 
-__all__ = ['AnatomixFeatureExtractor', 'extract_features', 'AnatomixWeightsError']
+__all__ = [
+    'AnatomixFeatureExtractor', 'extract_features',
+    'AnatomixViTFeatureExtractor', 'VIT_ARCHITECTURE_DEFAULTS',
+    'AnatomixWeightsError',
+]
 
 #: Architecture defaults matching the published `anatomix` checkpoint.
 ARCHITECTURE_DEFAULTS = dict(
@@ -162,6 +175,121 @@ class AnatomixFeatureExtractor:
         volume = self._model(volume)
         crop = [slice(0, s) for s in inpshape]
         return volume[(..., *crop)]
+
+
+class AnatomixViTFeatureExtractor:
+    """Frozen anatomix-dev-vit (3D ViT) feature extractor.
+
+    Lazily builds and loads `AnatomixViT` on first use. Follows the reference
+    anatomix feature pipeline: percentile min-max scaling to [0, 1],
+    extraction on an isotropic grid, MONAI-style gaussian sliding-window
+    inference over the ViT's fixed 128^3 window, and per-voxel L2
+    normalization.
+
+    Requires the optional `dynamic_network_architectures` dependency
+    (``pip install nitorch[anatomix-vit]``).
+
+    Parameters
+    ----------
+    weights_path : str, optional
+        Local path to a pretrained `anatomix-dev-vit` `.pth` checkpoint.
+        Required unless `auto_download=True`.
+    auto_download : bool, default=False
+        Opt in to downloading the checkpoint and caching it locally.
+    url : str, optional
+        Explicit URL to download a checkpoint from. Defaults to the
+        official `anatomix-dev-vit` checkpoint. Implies `auto_download`.
+    cache_dir : str, optional
+        Directory to cache downloaded weights in.
+    clip : (float, float) or None, default=(0.05, 99.5)
+        Intensity percentiles clipped at before min-max scaling to [0, 1].
+    isotropic : bool, default=True
+        Extract on an isotropic grid when a `voxel_size` is given.
+    feature_normalization : {'l2', 'none'}, default='l2'
+        Per-voxel normalization of the output feature vectors.
+    overlap : float, default=0.8
+        Overlap between adjacent sliding windows.
+    sw_batch : int, default=4
+        Number of windows run per forward pass.
+    sigma : float, default=0.25
+        Standard deviation of the gaussian blending weights, as a fraction
+        of the window size.
+    **architecture
+        Overrides of `VIT_ARCHITECTURE_DEFAULTS`, which match the published
+        checkpoint.
+
+    Raises
+    ------
+    AnatomixWeightsError
+        If no usable weight source resolves.
+
+    """
+
+    def __init__(self, weights_path=None, auto_download=False, url=None,
+                 cache_dir=None, clip=DEFAULT_CLIP, isotropic=True,
+                 feature_normalization='l2', overlap=0.8, sw_batch=4,
+                 sigma=0.25, **architecture):
+        if auto_download and not url:
+            url = VIT_URL
+        self.weights_path = resolve_weights_path(
+            weights_path=weights_path, auto_download=auto_download,
+            url=url, cache_dir=cache_dir)
+        self.clip = clip
+        self.isotropic = isotropic
+        self.feature_normalization = feature_normalization
+        self.sliding_window = dict(overlap=overlap, sw_batch=sw_batch,
+                                   sigma=sigma)
+        config = dict(VIT_ARCHITECTURE_DEFAULTS)
+        config.update(architecture)
+        self.architecture = config
+        self._model = None
+        self._runner = None
+        self._device = None
+
+    def _build(self, device):
+        model = AnatomixViT(**self.architecture)
+        load_vit_state_dict_into(model, self.weights_path)
+        model.eval()
+        for p in model.parameters():
+            p.requires_grad_(False)
+        model.to(device)
+        self._model = model
+        self._runner = SlidingWindowRunner(model, window=model.input_size,
+                                           **self.sliding_window)
+        self._device = device
+
+    def __call__(self, volume, voxel_size=None):
+        """Extract anatomix-dev-vit features from a volume.
+
+        Parameters
+        ----------
+        volume : (1, 1, *spatial) or (*spatial,) tensor
+            Single-channel 3D image volume, any shape and intensity range.
+        voxel_size : sequence of float, optional
+            Voxel size of `volume`, used for isotropic extraction.
+
+        Returns
+        -------
+        (1, output_nc, *spatial) tensor
+            Feature map on the same grid and device as `volume`.
+
+        """
+        if volume.dim() < 4:
+            volume = volume.reshape(1, 1, *volume.shape)
+        if volume.shape[1] != 1:
+            raise ValueError(
+                f"anatomix_vit expects a single-channel image, got "
+                f"{volume.shape[1]} channels"
+            )
+        device = volume.device
+        if self._model is None or self._device != device:
+            self._build(device)
+        volume = minmax_normalize(volume, self.clip)
+        if not self.isotropic:
+            voxel_size = None
+        with torch.no_grad():
+            feats = run_isotropic(self._runner, volume, voxel_size)
+        return normalize_features(feats, self.feature_normalization)
 
 
 def extract_features(volume, weights_path=None, auto_download=False,
