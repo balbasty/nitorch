@@ -1120,6 +1120,13 @@ def pad(inp, padsize, mode='constant', value=0, side=None):
 
 
 def _pad_constant(inp, padpre, padpost, value):
+    # negative padding = cropping: crop first, then pad
+    if any(p < 0 for p in padpre) or any(p < 0 for p in padpost):
+        cropper = [slice(max(-pre, 0), s - max(-post, 0))
+                   for s, pre, post in zip(inp.shape, padpre, padpost)]
+        inp = inp[tuple(cropper)]
+        padpre = [max(p, 0) for p in padpre]
+        padpost = [max(p, 0) for p in padpost]
     new_shape = [s + pre + post
                  for s, pre, post in zip(inp.shape, padpre, padpost)]
     out = inp.new_full(new_shape, value)
