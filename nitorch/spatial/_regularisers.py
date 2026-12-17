@@ -196,6 +196,11 @@ def _membrane_l2(field, voxel_size=1, bound='dct2', dim=None):
     dim = dim or field.dim()
     if torch.is_tensor(voxel_size):
         voxel_size = make_vector(voxel_size, dim, **backend)
+    else:
+        # `diff` turns a plain list into float32, which rounds a voxel size
+        # such as 1.3 and loses float64 precision. A host tensor in the
+        # field's dtype keeps the value (and needs no read-back from a GPU).
+        voxel_size = make_vector(voxel_size, dim, dtype=field.dtype)
 
     dims = list(range(field.dim()-dim, field.dim()))
     fieldf = diff(field, dim=dims, voxel_size=voxel_size, side='f', bound=bound)
@@ -222,13 +227,20 @@ def membrane_grid(grid, voxel_size=1, bound='dft', weights=None):
     """
     backend = dict(dtype=grid.dtype, device=grid.device)
     dim = grid.shape[-1]
-    voxel_size = make_vector(voxel_size, dim, **backend)
+    # Keep the voxel size as a list on the host: a tensor on a GPU would be
+    # copied back (and the GPU waited for) at every finite-difference call.
+    if torch.is_tensor(voxel_size):
+        voxel_size = voxel_size.tolist()
+    # New list, so the caller's list is never changed. Pad with the last
+    # value, then crop to `dim` entries.
+    voxel_size = list(core.py.ensure_list(voxel_size))
+    voxel_size = (voxel_size + voxel_size[-1:] * dim)[:dim]
     grid = fast_movedim(grid, -1, -(dim + 1))
     grid = membrane(grid, weights=weights, voxel_size=voxel_size,
                     bound=bound, dim=dim)
     grid = fast_movedim(grid, -(dim + 1), -1)
-    if (voxel_size != 1).any():
-        grid.mul_(voxel_size.square())
+    if any(v != 1 for v in voxel_size):
+        grid.mul_(torch.as_tensor([v * v for v in voxel_size], **backend))
     return grid
 
 

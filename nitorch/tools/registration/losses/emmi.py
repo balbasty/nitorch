@@ -174,16 +174,26 @@ def emmi_prepare(moving, fixed, weights, prior, dim):
     return moving, fixed, weights, prior, shape
 
 
+def _double_unless_mps(x):
+    """Cast a scalar loss to float64, except on a device that has no
+    float64 (it stays single there, like all other tensors of the loss)."""
+    return x.double() if utils.device_supports_dtype(x.device, torch.double) else x
+
+
 def em_converged(ll, ll_prev, tolerance, nvox):
     """EM stopping test.
 
     With a smoothed histogram, EM is not monotonic, so a decrease of the
     log-likelihood does not mean that it has converged: stop only when
     the absolute change is small (or the value is not finite).
+
+    `ll`, `ll_prev` and `nvox` may be plain numbers or (any-device)
+    tensors; the test itself always runs on the host.
     """
-    if not torch.isfinite(ll).all():
+    ll, ll_prev, nvox = float(ll), float(ll_prev), float(nvox)
+    if ll != ll or abs(ll) == float('inf'):
         return True
-    return bool(((ll - ll_prev).abs() <= tolerance * nvox).all())
+    return abs(ll - ll_prev) <= tolerance * nvox
 
 
 def emmi_hard(moving, fixed, dim=None, prior=None, fwhm=None, max_iter=32,
@@ -205,7 +215,7 @@ def emmi_hard(moving, fixed, dim=None, prior=None, fwhm=None, max_iter=32,
     # ------------------------------------------------------------------
     #           EM LOOP
     # ------------------------------------------------------------------
-    ll = torch.as_tensor(-float('inf'), dtype=torch.double)
+    ll = float('-inf')
     # buffers reused across EM iterations and by the final objective
     z = moving.new_empty([*batch, K, N])
     norm = moving.new_empty([*batch, 1, N])
@@ -234,7 +244,8 @@ def emmi_hard(moving, fixed, dim=None, prior=None, fwhm=None, max_iter=32,
         # --------------------------------------------------------------
         norm = add_tiny_(torch.sum(z, -2, keepdim=True, out=norm), Nb)
         z /= norm
-        ll = norm.log_().mul_(weights).sum().double()
+        # only feeds the python `if` below: convert to a plain number now
+        ll = norm.log_().mul_(weights).sum().item()
 
         z *= weights
 
@@ -306,7 +317,7 @@ def emmi_hard(moving, fixed, dim=None, prior=None, fwhm=None, max_iter=32,
             g = g.reshape([*g.shape[:-1], *shape])
 
     # norm is not needed anymore: take its log in place
-    ll = -norm.log_().mul_(weights).sum().double() / Nm
+    ll = -_double_unless_mps(norm.log_().mul_(weights).sum()) / Nm
     out = [ll]
     if grad:
         out.append(g)
@@ -353,7 +364,7 @@ def emmi_soft(moving, fixed, dim=None, prior=None, fwhm=None, max_iter=32,
     # ------------------------------------------------------------------
     #           EM LOOP
     # ------------------------------------------------------------------
-    ll = torch.as_tensor(-float('inf'), dtype=torch.double)
+    ll = float('-inf')
     for n_iter in range(max_iter):
         ll_prev = ll
         # E-step: responsibilities q(𝑦ₙ = 𝑘 | 𝑥ₙ = 𝑗) ∝ 𝐻ⱼₖ (𝜇 ∘ 𝜙)ₙₖ
@@ -361,8 +372,9 @@ def emmi_soft(moving, fixed, dim=None, prior=None, fwhm=None, max_iter=32,
         norm = marginal(prior, out=norm)
         # q(𝑥ₙ = 𝑗) / (𝑯(𝜇 ∘ 𝜙))ₙⱼ
         resp = torch.div(fixed, norm, out=resp)
-        # norm is recomputed at the next iteration: take its log in place
-        ll = norm.log_().mul_(fixed).sum().double()
+        # norm is recomputed at the next iteration: take its log in place.
+        # only feeds the python `if` below: convert to a plain number now
+        ll = norm.log_().mul_(fixed).sum().item()
         # M-step: N p(𝑥 = 𝑗, 𝑦 = 𝑘) = ∑ₙ q(𝑥ₙ = 𝑗) q(𝑦ₙ = 𝑘 | 𝑥ₙ = 𝑗)
         prior0 = prior * torch.matmul(resp, moving.transpose(-1, -2))
         prior = prior0.add_(tiny)
@@ -407,7 +419,7 @@ def emmi_soft(moving, fixed, dim=None, prior=None, fwhm=None, max_iter=32,
             h = h.reshape([*h.shape[:-1], *shape])
 
     # norm is not needed anymore: take its log in place
-    ll = -norm.log_().mul_(fixed).sum().double() / Nm
+    ll = -_double_unless_mps(norm.log_().mul_(fixed).sum()) / Nm
     out = [ll]
     if grad:
         out.append(g)

@@ -106,7 +106,7 @@ def warp_images(fix, mov, affine=None, nonlin=None, dim=None, device=None, odir=
         idir, base, ext = fileparts(ifname)
         odir_mov = odir or idir or '.'
 
-        dat = dat_mov.data(device=device) if mov.label else dat_mov.fdata(rand=True, device=device)
+        dat = dat_mov.data(device=device, rand=False) if mov.label else dat_mov.fdata(rand=True, device=device)
         image = objects.Image(dat, affine=mov_affine, bound=mov.bound,
                               extrapolate=mov.extrapolate)
 
@@ -154,7 +154,7 @@ def warp_images(fix, mov, affine=None, nonlin=None, dim=None, device=None, odir=
         idir, base, ext = fileparts(ifname)
         odir_fix = odir or idir or '.'
 
-        dat = dat_fix.data(device=device) if fix.label else dat_fix.fdata(rand=True, device=device)
+        dat = dat_fix.data(device=device, rand=False) if fix.label else dat_fix.fdata(rand=True, device=device)
         image = objects.Image(dat, affine=fix_affine, bound=fix.bound,
                               extrapolate=fix.extrapolate)
 
