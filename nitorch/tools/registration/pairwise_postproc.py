@@ -33,6 +33,11 @@ def warp_images(fix, mov, affine=None, nonlin=None, dim=None, device=None, odir=
             Extrapolate out-of-bound data
         order : int, default=1
             Interpolation order
+        level : int, optional
+            Native level of a multiscale input to read and write.
+            The orientation matrix of the target spaces is that of this
+            level (if `world` is given, it describes the finest level and
+            is propagated to this level).
 
     affine : objects.AffineModel, optional
         An affine transform (fitted using `PairwiseRegister`)
@@ -59,6 +64,7 @@ def warp_images(fix, mov, affine=None, nonlin=None, dim=None, device=None, odir=
         fix.setdefault('extrapolate', False)
         fix.setdefault('label', False)
         fix.setdefault('order', 1)
+        fix.setdefault('level', None)
         fix = Structure(fix)
     if isinstance(mov, dict):
         mov = dict(mov)
@@ -70,13 +76,16 @@ def warp_images(fix, mov, affine=None, nonlin=None, dim=None, device=None, odir=
         mov.setdefault('extrapolate', False)
         mov.setdefault('label', False)
         mov.setdefault('order', 1)
+        mov.setdefault('level', None)
         mov = Structure(mov)
 
     if not (mov.output or mov.resliced or fix.output or fix.resliced):
         return
 
-    dat_fix, fix_affine = preproc.map_image(fix.files, dim=dim)
-    dat_mov, mov_affine = preproc.map_image(mov.files, dim=dim)
+    fix_level = getattr(fix, 'level', None)
+    mov_level = getattr(mov, 'level', None)
+    dat_fix, fix_affine = preproc.map_image(fix.files, dim=dim, level=fix_level)
+    dat_mov, mov_affine = preproc.map_image(mov.files, dim=dim, level=mov_level)
     fix_affine = fix_affine.float()
     mov_affine = mov_affine.float()
     dim = dim or (fix.dim - 1)
@@ -89,13 +98,13 @@ def warp_images(fix, mov, affine=None, nonlin=None, dim=None, device=None, odir=
         nonlin.clear_cache()
 
     if fix.world:  # overwrite orientation matrix
-        fix_affine = io.transforms.map(fix.world).fdata().squeeze()
+        fix_affine = preproc.level_affine(fix.files, fix_level, fix.world).float()
     for transform in (fix.affine or []):
         transform = io.transforms.map(transform).fdata().squeeze()
         fix_affine = spatial.affine_lmdiv(transform, fix_affine)
 
     if mov.world:  # overwrite orientation matrix
-        mov_affine = io.transforms.map(mov.world).fdata().squeeze()
+        mov_affine = preproc.level_affine(mov.files, mov_level, mov.world).float()
     for transform in (mov.affine or []):
         transform = io.transforms.map(transform).fdata().squeeze()
         mov_affine = spatial.affine_lmdiv(transform, mov_affine)
@@ -103,7 +112,7 @@ def warp_images(fix, mov, affine=None, nonlin=None, dim=None, device=None, odir=
     # moving
     if mov.output or mov.resliced:
         ifname = make_list(mov.files)[0]
-        idir, base, ext = fileparts(ifname)
+        idir, base, ext, like = _output_parts(ifname)
         odir_mov = odir or idir or '.'
 
         dat = dat_mov.data(device=device) if mov.label else dat_mov.fdata(rand=True, device=device)
@@ -127,7 +136,7 @@ def warp_images(fix, mov, affine=None, nonlin=None, dim=None, device=None, odir=
                                     affine=affine, nonlin=nonlin,
                                     order=mov.order, label=bool(mov.label))
             save = io.save if mov.label else io.savef
-            save(warped, fname, like=ifname, affine=target_affine)
+            save(warped, fname, like=like, affine=target_affine)
             if verbose:
                 print('done.')
             del warped
@@ -143,7 +152,7 @@ def warp_images(fix, mov, affine=None, nonlin=None, dim=None, device=None, odir=
                                     affine=affine, nonlin=nonlin, reslice=True,
                                     order=mov.order, label=bool(mov.label))
             save = io.save if mov.label else io.savef
-            save(warped, fname, like=ifname, affine=target_affine)
+            save(warped, fname, like=like, affine=target_affine)
             if verbose:
                 print('done.')
             del warped
@@ -151,7 +160,7 @@ def warp_images(fix, mov, affine=None, nonlin=None, dim=None, device=None, odir=
     # fixed
     if fix.output or fix.resliced:
         ifname = make_list(fix.files)[0]
-        idir, base, ext = fileparts(ifname)
+        idir, base, ext, like = _output_parts(ifname)
         odir_fix = odir or idir or '.'
 
         dat = dat_fix.data(device=device) if fix.label else dat_fix.fdata(rand=True, device=device)
@@ -175,7 +184,7 @@ def warp_images(fix, mov, affine=None, nonlin=None, dim=None, device=None, odir=
                                     affine=affine, nonlin=nonlin, backward=True,
                                     order=fix.order, label=bool(fix.label))
             save = io.save if fix.label else io.savef
-            save(warped, fname, like=ifname, affine=target_affine)
+            save(warped, fname, like=like, affine=target_affine)
             if verbose:
                 print('done.')
             del warped
@@ -192,7 +201,7 @@ def warp_images(fix, mov, affine=None, nonlin=None, dim=None, device=None, odir=
                                     backward=True, reslice=True,
                                     order=fix.order, label=bool(fix.label))
             save = io.save if fix.label else io.savef
-            save(warped, fname, like=ifname, affine=target_affine)
+            save(warped, fname, like=like, affine=target_affine)
             if verbose:
                 print('done.')
             del warped
@@ -208,6 +217,24 @@ def _full_affine(affine):
     if affine.position[0].lower() == 's':
         aff = aff.matmul(aff)
     return aff
+
+
+def _output_parts(ifname):
+    """Directory, base name and extension of the outputs of an input file,
+    and the file whose header outputs should be modelled on.
+
+    Writing Zarr stores is not supported: outputs of a (nifti-/OME-)Zarr
+    input are written as NIfTI files (`<base>.nii.gz`, where `.nii`/`.ome`
+    are stripped from the input's base name).
+    """
+    idir, base, ext = fileparts(ifname)
+    like = ifname
+    if ext.lower() == '.zarr':
+        for sub in ('.nii', '.ome'):
+            if base.lower().endswith(sub):
+                base = base[:-len(sub)]
+        ext, like = '.nii.gz', None
+    return idir, base, ext, like
 
 
 def _almost_identity(aff):

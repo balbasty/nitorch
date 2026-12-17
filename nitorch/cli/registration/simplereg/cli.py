@@ -148,7 +148,7 @@ def build_register_args(options):
     if options.outer_iter is not None:
         args += ['-n', str(options.outer_iter)]
 
-    args += ['@pyramid', '--levels']
+    args += ['@pyramid']
     levels = options.pyramid or [0]
     for level in levels:
         if isinstance(level, range):

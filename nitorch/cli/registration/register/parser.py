@@ -27,7 +27,7 @@ usage:
                      @affine  [NAME] [FACTOR] @@optim [NAME] ...
                      @nonlin  [NAME] [FACTOR] @@optim [NAME] ...
                      @optim   [NAME] ...
-                     @pyramid [NAME] ...
+                     @pyramid [*LVL] ...
 
 @loss options:
     NAME can take values (with specific sub-options):
@@ -99,7 +99,7 @@ usage:
                     @nonlin [NAME] [FACTOR] [-i *FILE] ...
                         @@optim [NAME] ...
                     @optim [NAME] ...
-                    @pyramid [NAME] ...
+                    @pyramid [*LVL] ...
 
 @loss options:
     NAME can take values (with specific sub-options):
@@ -179,6 +179,12 @@ usage:
         --no-missing                No value should be considered missing
         --mind  [FWHM=1 [RADIUS=2]] Compute MIND features
     -c, --channels *C               Channels to load. Can be a range start:stop:step [:]
+        --level L                   Multiscale inputs (e.g. OME-Zarr) only. By default,
+                                    the native (on-disk) pyramid levels are used, each
+                                    with its own orientation matrix, and outputs are
+                                    written at the finest level used. With --level, the
+                                    native level L is read and the pyramid is built
+                                    from it by binning; outputs are written at level L.
 
 @affine options:
     NAME can take values:
@@ -295,17 +301,17 @@ usage:
                                          sequential:  affine=100, nonlin=50]
 
 @pyramid options:
-    NAME can take values:
-       [g, gaussian]                    Gaussian pyramid
-        a, average                      Average pooling
-        m, median                       Median pooling
-        s, stride                       Strides
-    Common options:
+    LVL are the pyramid levels. Each can be a range start:stop:step [:3]
+    Options:
+            --mode NAME                 Pyramid strategy:
+                                         [g, gaussian]  Gaussian pyramid
+                                          a, average    Average pooling
+                                          m, median     Median pooling
+                                          s, stride     Strides
             --max-size                  Maximum size along a dimension
             --min-size                  Minimum size along a dimension
             --max-vx                    Maximum voxel size along a dimension
             --min-vx                    Minimum voxel size along a dimension
-        -l, --levels *LVL               Pyramid levels. Can be a range start:stop:step [:3]
         -c, --concurrent                Register pyramid levels concurrently [false]
         -m, --reg-modulation MOD        Multiply the nonlin regularisation by MOD each time
                                         the voxel size doubles [1] (1 = same at all levels)
@@ -406,7 +412,17 @@ def convert_device(device):
     return _convert
 
 
-parser = cli.CommandParser('register', help=help1, add_help=False)
+class RegisterParser(cli.CommandParser):
+    """Command parser that merges legacy and documented pyramid options"""
+
+    def parse(self, args):
+        options = super().parse(args)
+        if options and isinstance(options.get('pyramid'), dict):
+            finalize_pyramid(options.pyramid)
+        return options
+
+
+parser = RegisterParser('register', help=help1, add_help=False)
 parser.add_option('verbose', ('-v', '--verbose'),
                   nargs='?', default=0, convert=int,
                   action=cli.Actions.store_value(1),
@@ -617,6 +633,10 @@ file.add_option('missing', '--no-missing', nargs=0,
 file.add_option('mind', '--mind', nargs='*2', default=[], convert=float,
                 action=cli.Actions.store_value([1, 2]))
 file.add_option('channels', ('-c', '--channels'), nargs='1*', convert=parse_range, default=[slice(None)])
+file.add_option('level', '--level', nargs=1, convert=int, default=None,
+                help='Multiscale inputs: read this native level and build '
+                     'the pyramid from it by binning, instead of using '
+                     'the native (on-disk) pyramid')
 fix = cli.Group('fix', '@@fix', n=1)
 fix.copy_from(file)
 mov = cli.Group('mov', '@@mov', n=1)
@@ -873,21 +893,51 @@ pyr_aliases = {'g': 'gaussian',
                's': 'stride',
                'n': 'none'}
 pyr_choices = list(pyr_aliases.values()) + ['unset']
-pyr_choices = cli.Positional('name', nargs='?', default='gaussian',
-                             validation=cli.Validations.choice(pyr_choices),
-                             convert=lambda x: pyr_aliases.get(x, x),
-                             help='Pyramid strategy ')
-pyr = cli.NamedGroup('pyramid', pyr_choices, '@pyramid', n='?')
+pyr_default_levels = [range(3)]
+# Levels are positional and the strategy is set with --mode. The strategy
+# may still be passed as a leading positional, and --levels is still
+# accepted; neither is documented (kept so that existing commands run).
+pyr_legacy_name = cli.Positional('legacy_name', nargs='?', default=None,
+                                 validation=cli.Validations.choice(pyr_choices),
+                                 convert=lambda x: pyr_aliases.get(x, x))
+pyr = cli.NamedGroup('pyramid', pyr_legacy_name, '@pyramid', n='?')
+pyr.add_positional('levels', nargs='*', convert=parse_range, default=None,
+                   help='Pyramid levels')
+pyr.add_option('mode', '--mode', nargs=1, default=None,
+               validation=cli.Validations.choice(pyr_choices),
+               convert=lambda x: pyr_aliases.get(x, x),
+               help='Pyramid strategy')
 pyr.add_option('min_size', '--min-size', nargs=1, convert=int)
 pyr.add_option('max_size', '--max-size', nargs=1, convert=int)
 pyr.add_option('min_vx', '--min-vx', nargs=1, convert=float)
 pyr.add_option('max_vx', '--max-vx', nargs=1, convert=float)
-pyr.add_option('levels', ('-l', '--levels'), nargs='1*', convert=parse_range, default=[range(3)])
+pyr.add_option('legacy_levels', ('-l', '--levels'), nargs='1*', convert=parse_range, default=None)
 pyr.add_option('concurrent', ('-c', '--concurrent'), nargs='?', convert=bool_or_str,
                default=False, action=cli.Actions.store_true)
 pyr.add_option('reg_modulation', ('-m', '--reg-modulation'), nargs=1, convert=float, default=1.,
                help='Multiply the nonlinear regularisation by MOD each time '
                     'the voxel size doubles across pyramid levels')
+
+
+def finalize_pyramid(pyramid):
+    """Merge the documented and legacy pyramid options in place.
+
+    After this, `pyramid.name` holds the strategy and `pyramid.levels`
+    the levels, as before the levels became positional.
+    """
+    legacy_name = pyramid.pop('name', None)
+    mode = pyramid.pop('mode', None)
+    if legacy_name and mode and legacy_name != mode:
+        raise cli.ParseError(f'Conflicting pyramid strategies: '
+                             f'{legacy_name} and --mode {mode}')
+    pyramid.name = mode or legacy_name or 'gaussian'
+    levels = pyramid.get('levels', None)
+    legacy_levels = pyramid.pop('legacy_levels', None)
+    if levels and legacy_levels:
+        raise cli.ParseError('Pyramid levels given both as positional '
+                             'arguments and with --levels')
+    pyramid.levels = levels or legacy_levels or pyr_default_levels
+    return pyramid
 
 # register groups
 parser.add_group(loss)

@@ -677,18 +677,36 @@ class ImagePyramid(ImageSequence):
             dat = dat.dat
         if isinstance(dat, str):
             dat = io.map(dat)
+        native_source = None
         if isinstance(dat, io.MappedArray):
             if affine is None:
                 affine = dat.affine
-            dat = dat.fdata(rand=True, **backend)[None]
+            # if `dat` exposes native multiscale levels (e.g. a multiscale
+            # nifti-zarr store), reuse its own per-level data directly
+            # instead of downsampling from the finest level (FR-008,
+            # research.md §6): a capability check, not an isinstance check,
+            # so any future format with native levels is supported the
+            # same way, without this class needing to know about it by name
+            if getattr(dat, 'nb_levels', 1) > 1 and hasattr(dat, 'level'):
+                # keep the store mapped: `_build_pyramid` reads only the
+                # levels that are requested (and, if levels beyond the
+                # native ones are requested, the coarsest native level to
+                # downsample from) -- never the whole finest level unless
+                # level 0 itself is requested
+                native_source = dat
+                dim = dim or len(dat.shape)
+            else:
+                dat = dat.fdata(rand=True, **backend)[None]
 
         if isinstance(levels, int):
             levels = range(levels)
         if isinstance(levels, range):
             levels = list(levels)
 
+        base_shape = None  # spatial shape of level 0
         if not isinstance(dat, (list, tuple)):
             dim = dim or dat.dim() - 1
+            base_shape = tuple(dat.shape[-dim:])
             if not levels:
                 raise ValueError('levels required to compute pyramid')
             if isinstance(levels, int):
@@ -697,7 +715,11 @@ class ImagePyramid(ImageSequence):
                 shape = dat.shape[-dim:]
                 affine = spatial.affine_default(shape, **utils.backend(dat[0]))
             dat, mask, preview = self._build_pyramid(
-                dat, levels, method, dim, bound, mask, preview)
+                dat, levels, method, dim, bound, mask, preview,
+                native_source=native_source, backend=backend)
+            if native_source is not None:
+                affine = self._native_affine_pyramid(
+                    native_source, affine, levels, method, dim)
         dat = list(dat)
         if not mask:
             mask = [None] * len(dat)
@@ -715,7 +737,9 @@ class ImagePyramid(ImageSequence):
         if not isinstance(affine, (list, tuple)):
             if not levels:
                 raise ValueError('levels required to compute affine pyramid')
-            shape = dat[0].shape[-dim:]
+            # the affine pyramid is built from the level-0 shape, which is
+            # not `dat[0]` when level 0 is not the first requested level
+            shape = base_shape or dat[0].shape[-dim:]
             affine = self._build_affine_pyramid(affine, shape, levels, method)
         self._dat = [Image(d, aff, mask=m, preview=p,
                            bound=bound, extrapolate=extrapolate)
@@ -728,22 +752,42 @@ class ImagePyramid(ImageSequence):
         return [f'nb_levels={len(self)}'] + super()._prm_as_str() + s
 
     def _build_pyramid(self, dat, levels, method, dim, bound,
-                       mask=None, preview=None):
+                       mask=None, preview=None, native_source=None,
+                       backend=None):
         levels = list(levels)
         indexed_levels = list(enumerate(levels))
         indexed_levels.sort(key=lambda x: x[1])
         nb_levels = max(levels)
+        backend = dict(backend or {})
+        if native_source is not None:
+            # lazy path: `dat` is still the mapped multiscale store, and a
+            # native level is only read from disk when it is requested, or
+            # when it is the coarsest native level and coarser (computed)
+            # levels are requested
+            nb_native = native_source.nb_levels
+
+            def load(level):
+                return native_source.level(level).fdata(
+                    rand=True, **backend)[None]
+
+            device = backend.get('device', None)
+            dtype = backend.get('dtype', None) or torch.get_default_dtype()
+            shape = tuple(native_source.shape[-dim:])
+            dat = load(0) if 0 in levels else None
+        else:
+            nb_native = 1
+            device, dtype = dat.device, dat.dtype
+            shape = tuple(dat.shape[-dim:])
         if mask is not None:
-            mask = mask.to(dat.device)
+            mask = mask.to(device)
         dats = [dat] * levels.count(0)
         masks = [mask] * levels.count(0)
         previews = [preview] * levels.count(0)
         if mask is not None:
-            mask = mask.to(dat.dtype)
+            mask = mask.to(dtype)
         if preview is not None:
-            preview = preview.to(dat.dtype)
+            preview = preview.to(dtype)
         for level in range(1, nb_levels+1):
-            shape = dat.shape[-dim:]
             kernel_size = [min(2, s) for s in shape]
             if method[0] == 'g':  # gaussian pyramid
                 # We assume the original data has a PSF of FWHM 1 input
@@ -765,11 +809,24 @@ class ImagePyramid(ImageSequence):
                 smooth = lambda x: x[(Ellipsis, *slicer)]
             else:
                 raise ValueError(method)
-            dat = smooth(dat)
+            if level < nb_native:
+                # reuse the store's own native data for this level (FR-008)
+                # instead of downsampling `dat` -- mask/preview (not part of
+                # the store's native multiscale content) are still derived
+                # by downsampling alongside, exactly as before
+                needed = (level in levels or
+                          (level == nb_native - 1 and nb_levels > level))
+                dat = load(level) if needed else None
+            else:
+                dat = smooth(dat)
             if mask is not None:
                 mask = smooth(mask)
             if preview is not None:
                 preview = smooth(preview)
+            if dat is not None:
+                shape = tuple(dat.shape[-dim:])
+            else:
+                shape = tuple(native_source.level(level).shape[-dim:])
             dats += [dat] * levels.count(level)
             masks += [mask] * levels.count(level)
             previews += [preview] * levels.count(level)
@@ -782,6 +839,40 @@ class ImagePyramid(ImageSequence):
             reordered_masks[i] = mask
             reordered_previews[i] = preview
         return reordered_dats, reordered_masks, reordered_previews
+
+    def _native_affine_pyramid(self, source, affine, levels, method, dim):
+        """Voxel-to-world matrices of a pyramid read from a multiscale store.
+
+        Native levels use their own matrix (which encodes however they
+        were actually downsampled -- any factor, any offset), rather than
+        the standard-binning matrices of `_build_affine_pyramid`. Levels
+        beyond the coarsest native one are computed by binning from it,
+        so their matrices are derived from the coarsest native matrix.
+        If `affine` differs from the store's level-0 matrix (e.g., it was
+        overridden by the user), it is propagated to all levels.
+        """
+        nb_native = source.nb_levels
+        affine0 = source.affine
+        affine = affine.to(affine0) if torch.is_tensor(affine) else affine0
+        override = None
+        if not torch.allclose(affine, affine0):
+            override = affine.matmul(affine0.inverse())
+        last = source.level(nb_native - 1)
+        computed = sorted(set(l - nb_native + 1 for l in levels
+                              if l >= nb_native))
+        computed = dict(zip(computed, self._build_affine_pyramid(
+            last.affine, last.shape[-dim:], computed, method)
+            if computed else []))
+        affines = []
+        for level in levels:
+            if level < nb_native:
+                aff = source.level(level).affine
+            else:
+                aff = computed[level - nb_native + 1]
+            if override is not None:
+                aff = override.matmul(aff)
+            affines.append(aff)
+        return affines
 
     def _build_affine_pyramid(self, affine, shape, levels, method):
         levels = list(levels)
