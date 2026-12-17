@@ -224,9 +224,12 @@ def meanm(mats, max_iter=1024, tol=1e-20):
     dim = mats.shape[-1] - 1
     dtype = mats.dtype
     device = mats.device
-    mats = mats.double()
+    # some devices (e.g. mps) have no float64: do the (tiny) computation on the CPU
+    compute_device = device if utils.device_supports_dtype(device, torch.double) else torch.device('cpu')
+    # (move first, then convert: the conversion itself cannot run on mps)
+    mats = mats.to(compute_device).double()
 
-    mean_mat = torch.eye(dim+1, dtype=torch.double, device=device)
+    mean_mat = torch.eye(dim+1, dtype=torch.double, device=compute_device)
     for n_iter in range(max_iter):
         # Project all matrices to the tangent space about the current mean_mat
         log_mats = lmdiv(mean_mat, mats)
@@ -244,7 +247,7 @@ def meanm(mats, max_iter=1024, tol=1e-20):
         if sos <= tol:
             break
 
-    return mean_mat.to(dtype)
+    return mean_mat.to(dtype=dtype, device=device)
 
 
 def kron2(x, y):

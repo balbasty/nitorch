@@ -5,8 +5,23 @@ module (?).
 
 from nitorch.core import py, utils, linalg
 from nitorch import spatial
+from nitorch.spatial import _metal_affine, _metal_affine_grad, _metal_jac, _metal_grid
+from nitorch.spatial._affine import affine_del_homogeneous
 import torch
 from . import optim as optm
+
+
+def wide_dtype(device):
+    """Widest float type the device can hold: double, but single on a
+    device that has no 64-bit floats (e.g. the Apple GPU, mps)."""
+    return torch.double if utils.device_supports_dtype(device, torch.double) else torch.float32
+
+
+def wide(x):
+    """Cast a tensor to `wide_dtype` of its own device (replaces `.double()`)."""
+    if not isinstance(x, torch.Tensor):     # a registration `Parameters`
+        x = x.dat
+    return x.to(wide_dtype(x.device))
 
 
 def defaults_velocity(prm=None):
@@ -113,6 +128,42 @@ def smart_pull_grid(vel, grid, type='disp', *args, **kwargs):
         id = spatial.identity_grid(vel.shape[-dim-1:-1], **utils.backend(vel))
         vel += id
     return vel
+
+
+def smart_pull_grid_composed(vel, grid, affine=None, **kwargs):
+    """`smart_pull_grid(vel, grid) + grid`, followed by `affine_matvec(affine)`
+    if an affine is given, in one Metal kernel on mps.
+
+    This is the full warp of the registration: the displacement pulled at
+    the right grid, plus that grid, then the left affine. The kernel reads
+    and writes channels last and takes the same steps in the same order as
+    the three calls, so the result is bit-identical; two copies of the field
+    are saved.
+
+    Returns None when the kernel does not apply (not mps, not float32, batch
+    axes, not contiguous, not linear interpolation, ...): the caller then
+    does the three calls itself.
+    """
+    if vel is None or grid is None:
+        return None
+    kwargs.setdefault('bound', 'dft')
+    kwargs.setdefault('extrapolate', True)
+    kwargs.setdefault('interpolation', 1)
+    if set(kwargs) - {'bound', 'extrapolate', 'interpolation'}:
+        return None
+    if not _metal_grid.can_use_field_composed(
+            vel, grid, kwargs['interpolation'], kwargs['bound'],
+            kwargs['extrapolate']):
+        return None
+    rows = None
+    if affine is not None:
+        rows = affine_del_homogeneous(affine).to(
+            dtype=vel.dtype, device=vel.device)
+        if (tuple(rows.shape) != (3, 4) or rows.dtype != torch.float32
+                or (torch.is_grad_enabled() and rows.requires_grad)):
+            return None
+    return _metal_grid.pull_field_composed(
+        vel, grid, kwargs['bound'], kwargs['extrapolate'], rows)
 
 
 def smart_pull_jac(jac, grid, *args, **kwargs):
@@ -316,6 +367,38 @@ def _identity_chunk(shape, start, stop, **backend):
     return torch.stack(coords[::-1], -1).to(**backend)
 
 
+def _affine_grid_backward_chunked(grad, hess, grid, dim, shape, nvox, pairs):
+    """The sums of `affine_grid_backward` by chunks of voxels, with torch ops:
+    (g, hblocks) with g (B, dim, dim+1) and hblocks (B, len(pairs), dim+1,
+    dim+1), None without `hess`."""
+    backend = utils.backend(grad)
+    grad = grad.reshape([-1, nvox, dim])
+    if grid is not None:
+        grid = grid.reshape([nvox, dim]).to(**backend)
+    hblocks = None
+    if hess is not None:
+        hess = hess.reshape([-1, nvox, dim*(dim+1)//2])
+        hblocks = grad.new_zeros([hess.shape[0], len(pairs), dim+1, dim+1])
+
+    g = grad.new_zeros([grad.shape[0], dim, dim+1])
+    chunk = _affine_grid_backward_chunk(grad.device)
+    for start in range(0, nvox, chunk):
+        stop = min(start + chunk, nvox)
+        if grid is None:
+            x = _identity_chunk(shape, start, stop, **backend)
+        else:
+            x = grid[start:stop]
+        x = torch.cat([x, x.new_ones([len(x), 1])], -1)     # (n, dim+1)
+        # (B, dim, n) @ (n, dim+1)
+        g += grad[:, start:stop].transpose(-1, -2).matmul(x)
+        if hess is not None:
+            # (B, C, n, dim+1)^T @ (n, dim+1) -> (B, C, dim+1, dim+1)
+            hx = hess[:, start:stop].transpose(-1, -2).unsqueeze(-1) * x
+            hblocks += hx.transpose(-1, -2).matmul(x)
+            del hx
+    return g, hblocks
+
+
 def affine_grid_backward(*grad_hess, grid=None):
     """Converts ∇ wrt dense displacement into ∇ wrt affine matrix
 
@@ -356,34 +439,15 @@ def affine_grid_backward(*grad_hess, grid=None):
     shape = list(grad.shape[-dim-1:-1])
     batch = grad.shape[:-dim-1]
     nvox = py.prod(shape)
-    backend = utils.backend(grad)
-    grad = grad.reshape([-1, nvox, dim])
-    if grid is not None:
-        grid = grid.reshape([nvox, dim]).to(**backend)
-    if hess is not None:
-        hess = hess.reshape([-1, nvox, dim*(dim+1)//2])
-        # unique components of the symmetric Hessian, in storage order:
-        # diagonal first, then the upper triangle, row by row
-        pairs = [(i, i) for i in range(dim)]
-        pairs += [(i, k) for i in range(dim) for k in range(i+1, dim)]
-        hblocks = grad.new_zeros([hess.shape[0], len(pairs), dim+1, dim+1])
-
-    g = grad.new_zeros([grad.shape[0], dim, dim+1])
-    chunk = _affine_grid_backward_chunk(grad.device)
-    for start in range(0, nvox, chunk):
-        stop = min(start + chunk, nvox)
-        if grid is None:
-            x = _identity_chunk(shape, start, stop, **backend)
-        else:
-            x = grid[start:stop]
-        x = torch.cat([x, x.new_ones([len(x), 1])], -1)     # (n, dim+1)
-        # (B, dim, n) @ (n, dim+1)
-        g += grad[:, start:stop].transpose(-1, -2).matmul(x)
-        if hess is not None:
-            # (B, C, n, dim+1)^T @ (n, dim+1) -> (B, C, dim+1, dim+1)
-            hx = hess[:, start:stop].transpose(-1, -2).unsqueeze(-1) * x
-            hblocks += hx.transpose(-1, -2).matmul(x)
-            del hx
+    # unique components of the symmetric Hessian, in storage order:
+    # diagonal first, then the upper triangle, row by row
+    pairs = [(i, i) for i in range(dim)]
+    pairs += [(i, k) for i in range(dim) for k in range(i+1, dim)]
+    if _metal_affine_grad.can_use(grad, hess, grid, dim):
+        g, hblocks = _metal_affine_grad.apply(grad, hess, grid)
+    else:
+        g, hblocks = _affine_grid_backward_chunked(
+            grad, hess, grid, dim, shape, nvox, pairs)
 
     g = g.reshape([*batch, dim, dim+1])
     if hess is None:
@@ -394,6 +458,25 @@ def affine_grid_backward(*grad_hess, grid=None):
         h[:, k, :, i, :] = hblocks[:, c].transpose(-1, -2)
     h = h.reshape([*batch, dim, dim+1, dim, dim+1])
     return g, h
+
+
+def jacobian_chain(matrix, jac, vector):
+    """`linalg.matvec(torch.matmul(matrix, jac).transpose(-1, -2), vector)`.
+
+    matrix : (D, D) tensor, jac : (..., D, D) tensor, vector : (..., D)
+    tensor. On mps (3D, float32) one kernel does it without the
+    (..., D, D) intermediate.
+    """
+    # the gradient may carry leading axes of size 1 that `jac` lacks
+    extra = vector.dim() - (jac.dim() - 1)
+    if extra > 0 and all(size == 1 for size in vector.shape[:extra]):
+        flat = vector.reshape(vector.shape[extra:])
+        if _metal_affine.can_use_jacobian_chain(matrix, jac, flat):
+            out = _metal_affine.jacobian_chain_metal(matrix, jac, flat)
+            return out.reshape(vector.shape)
+    if _metal_affine.can_use_jacobian_chain(matrix, jac, vector):
+        return _metal_affine.jacobian_chain_metal(matrix, jac, vector)
+    return linalg.matvec(torch.matmul(matrix, jac).transpose(-1, -2), vector)
 
 
 def jg(jac, grad, dim=None):
@@ -412,10 +495,39 @@ def jg(jac, grad, dim=None):
     if grad is None:
         return None
     dim = dim or (grad.dim() - 1)
+    if _metal_jac.can_use(jac, grad, None, dim):
+        return _metal_jac.apply(jac, grad, None, dim)[0]
     grad = utils.movedim(grad, -dim-1, -1)
     jac = utils.movedim(jac, -dim-2, -1)
     grad = linalg.matvec(jac, grad)
     return grad
+
+
+def jg_jhj(jac, grad, hess, dim=None):
+    """Both J*g and J*H*J' (see `jg` and `jhj`), in one pass on mps.
+
+    Parameters
+    ----------
+    jac : (..., K, *spatial, D) tensor, or a `_metal_jac.DispJacobian`
+        (the Jacobian of a displacement, computed inside the kernel on mps)
+    grad : (..., K, *spatial) tensor or None
+    hess : (..., 1|K|K*(K+1)//2, *spatial) tensor or None
+
+    Returns
+    -------
+    new_grad : (..., *spatial, D) tensor or None
+    new_hess : (..., *spatial, D*(D+1)//2) tensor or None
+
+    """
+    if grad is None and hess is None:
+        return None, None
+    if dim is None:
+        dim = (grad if grad is not None else hess).dim() - 1
+    if _metal_jac.can_use(jac, grad, hess, dim):
+        return _metal_jac.apply(jac, grad, hess, dim)
+    if isinstance(jac, _metal_jac.DispJacobian):
+        jac = jac.dense()
+    return jg(jac, grad, dim), jhj(jac, hess, dim)
 
 
 def jhj(jac, hess, dim=0):
@@ -437,6 +549,8 @@ def jhj(jac, hess, dim=0):
     if hess is None:
         return None
     dim = dim or (hess.dim() - 1)
+    if _metal_jac.can_use(jac, None, hess, dim):
+        return _metal_jac.apply(jac, None, hess, dim)[1]
     hess = utils.fast_movedim(hess, -dim-1, -1)
     jac = utils.fast_movedim(jac, -dim-2, -1)
 

@@ -111,6 +111,7 @@ def test_setup_device(monkeypatch):
     assert meanspace_cli.setup_device('gpu', None) == torch.device('cuda')
     assert meanspace_cli.setup_device('gpu', 1) == torch.device('cuda:1')
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    monkeypatch.setattr(torch.backends.mps, 'is_available', lambda: False)
     with pytest.warns(UserWarning):
         assert meanspace_cli.setup_device('gpu', 1) == torch.device('cpu')
 

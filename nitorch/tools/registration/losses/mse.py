@@ -1,6 +1,9 @@
 from nitorch.core import utils, py
+from nitorch.core.optim import mps_dot
+from nitorch.spatial import _metal_mse
 from .base import OptimizationLoss
 import torch
+import weakref
 
 
 def preproc_lam(lam, dim):
@@ -245,13 +248,8 @@ class MSE(OptimizationLoss):
             Gradient
 
         """
-        lam = kwargs.pop('lam', self.lam)
-        dim = kwargs.pop('dim', self.dim)
-        mask = kwargs.pop('mask', None)
-        lam, lll = self.compute_lam(lam, moving, fixed, mask, dim)
-        llx = mse(moving, fixed, dim=dim, lam=lam, mask=mask,
-                  grad=False, hess=False)
-        return llx + lll
+        ll, = self._evaluate(moving, fixed, kwargs, grad=False, hess=False)
+        return ll
 
     def loss_grad(self, moving, fixed, **kwargs):
         """Compute the [weighted] mse (* 0.5)
@@ -271,13 +269,7 @@ class MSE(OptimizationLoss):
             Gradient
 
         """
-        lam = kwargs.pop('lam', self.lam)
-        dim = kwargs.pop('dim', self.dim)
-        mask = kwargs.pop('mask', None)
-        lam, lll = self.compute_lam(lam, moving, fixed, mask, dim)
-        llx, g = mse(moving, fixed, dim=dim, lam=lam, mask=mask,
-                     hess=False)
-        return llx + lll, g
+        return self._evaluate(moving, fixed, kwargs, grad=True, hess=False)
 
     def loss_grad_hess(self, moving, fixed, **kwargs):
         """Compute the [weighted] mse (* 0.5)
@@ -299,9 +291,166 @@ class MSE(OptimizationLoss):
             Diagonal Hessian
 
         """
+        return self._evaluate(moving, fixed, kwargs, grad=True, hess=True)
+
+    def _evaluate(self, moving, fixed, kwargs, grad, hess):
+        """Loss, and optionally gradient and Hessian, as a tuple."""
         lam = kwargs.pop('lam', self.lam)
         dim = kwargs.pop('dim', self.dim)
         mask = kwargs.pop('mask', None)
+        fast = self._evaluate_mps(moving, fixed, lam, dim, mask, grad, hess)
+        if fast is not None:
+            return fast
         lam, lll = self.compute_lam(lam, moving, fixed, mask, dim)
-        llx, g, h = mse(moving, fixed, dim=dim, lam=lam, mask=mask)
-        return llx + lll, g, h
+        out = mse(moving, fixed, dim=dim, lam=lam, mask=mask,
+                  grad=grad, hess=hess)
+        out = out if isinstance(out, tuple) else (out,)
+        return (out[0] + lll, *out[1:])
+
+    def _prior_variance_cached(self, fixed, dim):
+        """`_prior_variance` of an unmasked fixed image, kept from the last
+        call for the same tensor (the fixed image does not change during a
+        registration, and its variance takes four passes over it)."""
+        if fixed.is_inference():
+            # inference tensors have no version counter to detect changes
+            return _prior_variance(fixed, None, dim, self.prior_fraction)
+        cache = self.__dict__.get('_prior_cache')
+        key = (self.prior_fraction, dim)
+        if (cache is not None and cache[0]() is fixed and cache[1] == key
+                and cache[2] == fixed._version):
+            return cache[3]
+        s0 = _prior_variance(fixed, None, dim, self.prior_fraction)
+        self._prior_cache = (weakref.ref(fixed), key, fixed._version, s0)
+        return s0
+
+    def _evaluate_masked(self, moving, fixed, lam, dim, mask, grad, hess):
+        """`_evaluate_mps` with a mask of the shape of the images: three Metal
+        kernels (nitorch/spatial/_metal_mse.py) instead of about 30 passes;
+        None for anything else."""
+        if not _metal_mse.can_use(moving, fixed, mask):
+            return None
+        dim = dim or (fixed.dim() - 1)
+        lead = fixed.shape[:-dim]
+        rows = py.prod(lead)
+        if len(lead) not in (1, 2) or rows > 64:
+            return None
+        if lam is not None:
+            if not torch.is_tensor(lam) or lam.device.type != 'mps' \
+                    or lam.dtype != torch.float32 or lam.dim() > 2 \
+                    or (torch.is_grad_enabled() and lam.requires_grad):
+                return None
+        nvox = py.prod(fixed.shape[-dim:])
+        ones = (1,) * dim
+        total = mask.sum(list(range(-dim, 0)), keepdim=True)
+        lll = 0
+        if lam is None:
+            needs_prior = bool(self.prior_dof) and self.prior_variance is None
+            if needs_prior:
+                moments = _metal_mse.moments(fixed, mask, rows, nvox)
+                wsum = total.reshape(rows)
+                mean = moments[:, 0] / wsum
+            else:
+                mean = torch.zeros(rows, dtype=torch.float32, device=fixed.device)
+            sums = _metal_mse.residual_sums(moving, fixed, mask, mean, rows, nvox)
+            ssq = sums[:, 1].reshape(*lead, *ones)
+            if self.prior_dof:
+                if self.prior_variance is None:
+                    var = (sums[:, 0] / wsum).reshape(*lead, *ones)
+                    if not self.prior_fraction:
+                        s0 = var.mul_(0)
+                    else:
+                        eps = torch.finfo(var.dtype).eps
+                        msq = (moments[:, 1] / wsum).reshape(*lead, *ones)
+                        var = torch.where(var > eps * msq, var, msq)
+                        s0 = var.mul_(self.prior_fraction).clamp_min_(eps)
+                else:
+                    s0 = utils.unsqueeze(torch.as_tensor(
+                        self.prior_variance, dtype=ssq.dtype, device=ssq.device),
+                        -1, dim)
+                lam = (self.prior_dof + total) / (ssq + self.prior_dof * s0)
+            else:
+                lam = total / ssq
+            lll = -0.5 * lam.log().mul(total).sum().div(total.sum())
+        else:
+            lam = preproc_lam(lam, dim)
+            zeros = torch.zeros(rows, dtype=torch.float32, device=fixed.device)
+            sums = _metal_mse.residual_sums(moving, fixed, mask, zeros, rows, nvox)
+            ssq = sums[:, 1].reshape(*lead, *ones)
+            if torch.broadcast_shapes(ssq.shape, lam.shape) != ssq.shape:
+                return None
+        ll = 0.5 * (ssq * lam).div_(total).sum()
+        out = [ll + lll]
+        if grad or hess:
+            lam_rows = torch.broadcast_to(lam, ssq.shape).reshape(rows)
+            g, h = _metal_mse.grad_hess(moving, fixed, mask, lam_rows,
+                                        total.reshape(rows), nvox, grad, hess)
+            if grad:
+                out.append(g)
+            if hess:
+                out.append(h)
+        return tuple(out)
+
+    def _evaluate_mps(self, moving, fixed, lam, dim, mask, grad, hess):
+        """The same as `compute_lam` and `mse`, in fewer passes over the
+        images, for unmasked float32 images on mps; None for anything else.
+
+        The residual is computed once, its sum of squares (per channel) by
+        `mps_dot`, and the loss follows from that sum instead of a second
+        pass over the images. The gradient is the residual scaled in place,
+        bit for bit what `mse` returns. The loss and the precision differ
+        from the other path in the last bits (another order of summation),
+        and are the same from call to call.
+        """
+        if mask is not None:
+            return self._evaluate_masked(moving, fixed, lam, dim, mask, grad, hess)
+        if not (torch.is_tensor(moving) and torch.is_tensor(fixed)):
+            return None
+        if moving.device.type != 'mps' or fixed.device.type != 'mps':
+            return None
+        if moving.dtype != torch.float32 or fixed.dtype != torch.float32:
+            return None
+        if moving.shape != fixed.shape:
+            return None
+        if torch.is_grad_enabled() and (moving.requires_grad or fixed.requires_grad):
+            return None
+        dim = dim or (fixed.dim() - 1)
+        lead = fixed.shape[:-dim]
+        if len(lead) not in (1, 2) or py.prod(lead) > 16:
+            return None
+        if lam is not None:
+            if not torch.is_tensor(lam) or lam.device.type != 'mps' \
+                    or lam.dtype != torch.float32 or lam.dim() > 2 \
+                    or (torch.is_grad_enabled() and lam.requires_grad):
+                return None
+        nvox = py.prod(fixed.shape[-dim:])
+        residual = moving - fixed
+        if not residual.is_contiguous():
+            return None
+        rows = residual.reshape(-1, nvox)
+        ssq = torch.stack([mps_dot(row, row) for row in rows])
+        ssq = ssq.reshape(*lead, *([1] * dim))
+        lll = 0
+        if lam is None:
+            if self.prior_dof:
+                if self.prior_variance is None:
+                    s0 = self._prior_variance_cached(fixed, dim)
+                else:
+                    s0 = utils.unsqueeze(torch.as_tensor(
+                        self.prior_variance, dtype=ssq.dtype, device=ssq.device),
+                        -1, dim)
+                lam = (self.prior_dof + nvox) / (ssq + self.prior_dof * s0)
+            else:
+                lam = nvox / ssq
+            lll = -0.5 * lam.log().mul(nvox).sum().div(nvox)
+        else:
+            lam = preproc_lam(lam, dim)
+            if torch.broadcast_shapes(ssq.shape, lam.shape) != ssq.shape:
+                return None
+        ll = 0.5 * (ssq * lam).div_(nvox).sum()
+        out = [ll + lll]
+        if grad:
+            out.append(residual.mul_(lam).div_(nvox))
+        del residual, rows
+        if hess:
+            out.append(lam * 1 / nvox)
+        return tuple(out)

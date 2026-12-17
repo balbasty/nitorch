@@ -336,7 +336,9 @@ def load_image(input, dim=None, device=None, label=False, missing=0,
         if torch.is_tensor(dat):
             dat0 = dat[0]
         else:
-            dat0 = dat.data(device=device, dtype=dtype)[0]  # assume single channel
+            # rand=False: labels get no dithering, and dithering needs
+            # float64, which mps does not have
+            dat0 = dat.data(device=device, dtype=dtype, rand=False)[0]  # assume single channel
         if label is True:
             label = dat0.unique(sorted=True)
             label = label[label != 0].tolist()

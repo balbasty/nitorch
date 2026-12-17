@@ -3,6 +3,14 @@ import math
 from .base import FirstOrder, _wrapped_prop
 from .linesearch import LineSearch
 import torch
+from nitorch.core.optim import mps_dot
+
+
+def _dot(x, y):
+    """Sum of x * y as a 0-dim tensor (`torch.dot` is wrong on long mps vectors)."""
+    x = x.flatten()
+    y = y.flatten()
+    return mps_dot(x, y) if x.device.type == 'mps' else x.dot(y)
 
 
 #: Default relative tolerance on the loss below which the zoom phase of the
@@ -88,7 +96,7 @@ class StrongWolfe(FirstOrder):
         # initialization
         ls_iter = 0
         a1, f1, g1 = a0, f0, g0
-        dg0 = dg1 = delta.flatten().dot(g0.flatten())
+        dg0 = dg1 = _dot(delta, g0)
 
         def update_bracket_init(a_new, f_new, dg_new, f_old):
             # Here, we're just looking for an upper bound on `a`:
@@ -173,14 +181,14 @@ class StrongWolfe(FirstOrder):
             # to be finite) while the loss or its derivative is non-finite
             nonlocal ls_iter
             f, g = closure(a, grad=True)
-            dg = delta.flatten().dot(g.flatten())
+            dg = _dot(delta, g)
             while not finite(f, dg):
                 if ls_iter >= self.max_iter:
                     return None
                 ls_iter += 1
                 a = 0.5 * (a + a_low)
                 f, g = closure(a, grad=True)
-                dg = delta.flatten().dot(g.flatten())
+                dg = _dot(delta, g)
             return a, f, g, dg
 
         if not finite(f0, dg0):
@@ -255,7 +263,7 @@ class StrongWolfe(FirstOrder):
             ls_iter += 1
             new_a, progress = self.check_progress(new_a, (a, a1), progress)
             new_f, new_g = closure(new_a, grad=True)
-            new_dg = delta.flatten().dot(new_g.flatten())
+            new_dg = _dot(delta, new_g)
             if not finite(new_f, new_dg):
                 # non-finite inside the bracket: stop and keep the best point
                 break
@@ -427,12 +435,15 @@ class StrongWolfe(FirstOrder):
 
 class StrongWolfeLineSearch(LineSearch):
 
+    speculative_hessian = True
+
     def repr_keys(self):
         keys = super().repr_keys() + ['c1', 'c2', 'max_iter', 'ftol']
         return keys
 
     def __init__(self, optim=None, lr=1, c1=0, c2=0.9, tol=1e-9, max_iter=25,
-                 ftol=FTOL, store_value=False, **kwargs):
+                 ftol=FTOL, store_value=False, speculative_hessian=None,
+                 **kwargs):
         """
 
         Parameters
@@ -457,11 +468,19 @@ class StrongWolfeLineSearch(LineSearch):
             If False, the original value is restored at the end of the
             line search. If a float, the successful parameter is modulated
             by that value before being stored.
+        speculative_hessian : bool, default=True (`StrongWolfeLineSearch.speculative_hessian`)
+            In a second-order optimiser, let the first trial also compute
+            the Hessian and return it when that trial is accepted, instead
+            of the next step evaluating everything again at that point.
+            The results are the same; the Hessian of a rejected first trial
+            is wasted work.
         """
         self.wolfe = StrongWolfe(lr=lr, c1=c1, c2=c2, tol=tol,
                                  max_iter=max_iter, ftol=ftol)
         super().__init__(optim, **kwargs)
         self.store_value = store_value
+        if speculative_hessian is not None:
+            self.speculative_hessian = speculative_hessian
 
     c1 = _wrapped_prop('c1', 'wolfe')
     c2 = _wrapped_prop('c2', 'wolfe')
@@ -488,7 +507,21 @@ class StrongWolfeLineSearch(LineSearch):
         loss, grad, *derivatives = self._get_loss(param, closure, **kwargs)
         delta = optim.search_direction(grad, *derivatives)
 
+        # Second order: the first trial is almost always the one accepted, and
+        # the next step would then evaluate everything again at that very
+        # point. So the first trial also computes the Hessian, and keeps it.
+        speculative = [] if (derivatives and self.speculative_hessian
+                             and 'hess' in inspect.signature(closure).parameters) else None
+
         def closure1d(a, **kwargs):
+            if speculative is not None and not speculative and kwargs.get('grad'):
+                out = closure_line_search(param.add(delta, alpha=a), hess=True,
+                                          **kwargs)
+                speculative.extend([a, *out])
+                return out[:2]
+            if speculative and speculative[0] is not None:
+                # a second trial: the first was rejected, free its Hessian
+                speculative[:] = [None]
             return closure_line_search(param.add(delta, alpha=a), **kwargs)
 
         step_size, loss, grad = self.wolfe.step(0, closure1d, delta,
@@ -499,6 +532,15 @@ class StrongWolfeLineSearch(LineSearch):
 
         if self.store_value:
             self.wolfe.lr = step_size
+
+        if speculative and speculative[0] == step_size:
+            # The first trial was accepted: its Hessian is the one at the new
+            # parameters. A normal evaluation (loss only) commits the side
+            # effects that the trials do not keep, as the next step would.
+            hess = speculative[3]
+            del speculative[:]
+            closure(param)
+            return (param, loss, grad, hess)
 
         if derivatives:
             # Only return derivatives evaluated at the new parameters: the

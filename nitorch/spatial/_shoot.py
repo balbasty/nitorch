@@ -62,6 +62,12 @@ def greens(shape, absolute=_default_absolute, membrane=_default_membrane,
     # and was distributed as part of [SPM](https://www.fil.ion.ucl.ac.uk/spm)
     # under the GNU General Public Licence (version >= 2).
 
+    # mps: build the kernel on the CPU (the inverse below is ill-conditioned
+    # in float32, so the CPU's finite differences and the GPU's stencil
+    # give visibly different kernels); moved to the device at the end
+    out_device = device
+    if device is not None and torch.device(device).type == 'mps':
+        device = 'cpu'
     backend = dict(dtype=dtype, device=device)
     shape = py.make_tuple(shape)
     dim = len(shape)
@@ -106,7 +112,10 @@ def greens(shape, absolute=_default_absolute, membrane=_default_membrane,
     # fourier transform
     #   symmetric kernel -> real coefficients
 
-    dtype = kernel.dtype
+    dtype, device = kernel.dtype, kernel.device
+    if device.type == 'mps':
+        # mps has no float64: compute the transform on the CPU
+        kernel = kernel.cpu()
     kernel = kernel.double()
     kernel = fft.real(fft.fftn(kernel, dim=list(range(dim)), real=True))
 
@@ -128,12 +137,14 @@ def greens(shape, absolute=_default_absolute, membrane=_default_membrane,
     #     kernel = kernel[..., 0]  # should be real
     #     kernel = utils.movedim(kernel, [0, 1], [-2, -1])
 
-    kernel = kernel.to(dtype=dtype)
+    kernel = kernel.to(dtype=dtype, device=device)
 
     if lame1 or lame2:
         kernel = _inv(kernel)  #kernel.inverse()
     else:
         kernel = kernel[..., 0, 0].reciprocal_()
+    if out_device is not None:
+        kernel = kernel.to(out_device)
     return kernel
 
 

@@ -1,5 +1,6 @@
 """Object-oriented representation of images, losses, transforms, etc."""
 from nitorch import spatial, io
+from nitorch.spatial import _metal_jac, _metal_affine
 from nitorch.core import py, utils, linalg
 import torch
 from . import losses, utils as regutils
@@ -334,6 +335,25 @@ class SpatialTensor:
         return self.to_('cpu')
 
     voxel_size = property(lambda self: spatial.voxel_size(self.affine))
+
+    def voxel_size_list(self):
+        """Voxel size as Python floats, read back once per affine.
+
+        On mps, reading a GPU tensor back waits until all queued GPU work
+        is done, so the value is kept until the affine is replaced or
+        changed in place.
+        """
+        affine = self.affine
+        cached = getattr(self, '_voxel_size_cache', None)
+        if (cached is None or cached[0] is not affine
+                or cached[1] != affine._version):
+            values = spatial.voxel_size(affine).tolist()
+            # Keeping the affine itself (not its id) means a new tensor can
+            # never be mistaken for the old one.
+            self._voxel_size_cache = (affine, affine._version, values)
+            cached = self._voxel_size_cache
+        return list(cached[2])
+
     shape = property(lambda self: self.dat.shape[-self.dim:])
     ndim = property(lambda self: len(self.shape))
     dtype = property(lambda self: self.dat.dtype)
@@ -1154,7 +1174,7 @@ class LogAffine(AffineTransform):
         if grad:
             recompute = True
         if recompute or getattr(self, '_cache') is None:
-            aff = linalg._expm(q.double(), self.basis, grad_X=grad)
+            aff = linalg._expm(regutils.wide(q), self.basis, grad_X=grad)
             if grad:
                 aff = list(aff)
                 aff[1] = self._optim_grad(aff[1])
@@ -1176,7 +1196,7 @@ class LogAffine(AffineTransform):
         if grad:
             recompute = True
         if recompute or self._icache is None:
-            iaff = linalg._expm(-q.double(), self.basis, grad_X=grad)
+            iaff = linalg._expm(-regutils.wide(q),self.basis, grad_X=grad)
             if grad:
                 iaff = list(iaff)
                 iaff[1] = self._optim_grad(iaff[1])
@@ -1275,11 +1295,11 @@ class LogAffine2d(LogAffine):
         if grad:
             aff, gaff = aff
         dtype = aff.dtype
-        aff = aff.double()
+        aff = regutils.wide(aff)
         rot = self.rotation.to(aff)
         aff = (rot @ aff @ rot.T).to(dtype)
         if grad:
-            gaff = gaff.double()
+            gaff = regutils.wide(gaff)
             gaff = rot.matmul(gaff).matmul(rot.T).to(dtype)
             return aff, gaff
         return aff
@@ -1289,11 +1309,11 @@ class LogAffine2d(LogAffine):
         if grad:
             aff, gaff = aff
         dtype = aff.dtype
-        aff = aff.double()
+        aff = regutils.wide(aff)
         rot = self.rotation.to(aff)
         aff = (rot @ aff @ rot.T).to(dtype)
         if grad:
-            gaff = gaff.double()
+            gaff = regutils.wide(gaff)
             gaff = rot.matmul(gaff).matmul(rot.T).to(dtype)
             return aff, gaff
         return aff
@@ -1305,14 +1325,14 @@ class LogAffine2d(LogAffine):
         else:
             aff, iaff = aff
         dtype = aff.dtype
-        aff = aff.double()
-        iaff = iaff.double()
+        aff = regutils.wide(aff)
+        iaff = regutils.wide(iaff)
         rot = self.rotation.to(aff)
         aff = (rot @ aff @ rot.T).to(dtype)
         iaff = (rot @ iaff @ rot.T).to(dtype)
         if grad:
-            gaff = gaff.double()
-            giaff = giaff.double()
+            gaff = regutils.wide(gaff)
+            giaff = regutils.wide(giaff)
             gaff = rot.matmul(gaff).matmul(rot.T).to(dtype)
             giaff = rot.matmul(giaff).matmul(rot.T).to(dtype)
             return aff, iaff, gaff, giaff
@@ -1340,6 +1360,14 @@ def _rotate_grad(grad, aff=None, dense=None):
             jac = torch.matmul(aff[:dim, :dim], jac)
     else:
         jac = aff[:dim, :dim]
+        # On mps one kernel does the per-voxel 3x3 times 3-vector product
+        # (the torch matmul of a 3x3 with a 176x256x256x3 grid takes
+        # about 24 ms); the affine kernel with a zero translation.
+        if dim == 3 and tuple(jac.shape) == (3, 3):
+            rows = torch.cat([jac.transpose(-1, -2),
+                              jac.new_zeros(3, 1)], dim=-1)
+            if _metal_affine.can_use_matvec(rows, grad):
+                return _metal_affine.affine_matvec_metal(rows, grad)
     grad = linalg.matvec(jac.transpose(-1, -2), grad)
     return grad
 
@@ -1516,6 +1544,10 @@ class NonLinModel(TransformationModel):
     dim = property(lambda self: self.dat.dim if self.dat is not None else None)
     voxel_size = property(lambda self: self.dat.voxel_size if self.dat is not None else None)
 
+    def voxel_size_list(self):
+        """Voxel size of the field as Python floats (see SpatialTensor)."""
+        return self.dat.voxel_size_list() if self.dat is not None else None
+
     def to(self, *args, **kwargs):
         return copy.copy(self).to_(*args, **kwargs)
 
@@ -1580,7 +1612,7 @@ class NonLinModel(TransformationModel):
         factor = penalty.pop('factor')
         return spatial.regulariser_grid(v, **penalty,
                                         factor=factor / py.prod(self.shape),
-                                        voxel_size=self.voxel_size)
+                                        voxel_size=self.voxel_size_list())
 
     def greens_apply(self, m):
         return spatial.greens_apply(m, self.kernel, self.factor, self.voxel_size)
@@ -1964,6 +1996,10 @@ class SVFModel(NonLinModel):
             # Phi o (Id + δ) ~ Phi + Jac(Phi) δ, hence the rotation.
             g, h = _push_grad_fixed(g, h, moving, phi, left, right, self.shape,
                                     psi=psi)
+            if _metal_jac.can_use_disp(phi):
+                # on mps the caller's `jg_jhj` computes the Jacobian
+                # inside its kernel
+                return g, h, _metal_jac.DispJacobian(phi)
             jac = spatial.grid_jacobian(phi, type='disp')
             return g, h, utils.fast_movedim(jac, -2, 0)
 
@@ -2108,7 +2144,7 @@ class Nonlin2dModel(NonLinModel):
         if ref_affine is None:
             rot = None
         else:
-            rot = ref_affine.clone().double()
+            rot = regutils.wide(ref_affine.clone())
             rot[:-1, -1] = 0
             rot[:-1, :-1] /= rot[:-1, :-1].square().sum(0, keepdim=True).sqrt()
         self.rotation = rot
@@ -2172,9 +2208,9 @@ class Nonlin2dModel(NonLinModel):
             return phi, iphi
 
     def projection(self):
-        A = self.dat.affine[:-1, :-1].clone().double()
+        A = regutils.wide(self.dat.affine[:-1, :-1].clone())
         A /= A.square().sum(0, keepdim=True).sqrt()
-        R = self.rotation[:-1, :-1].double()
+        R = regutils.wide(self.rotation[:-1, :-1])
         R = R[:, list(range(self.plane)) + list(range(self.plane+1, len(R)))]
         P = A.T @ (R @ R.T) @ A
         # P.masked_fill_(P.abs() < 1e-3, 0)
@@ -2182,9 +2218,9 @@ class Nonlin2dModel(NonLinModel):
 
     def load(self, hess):
         dim = self.dim
-        A = self.dat.affine[:-1, :-1].clone().double()
+        A = regutils.wide(self.dat.affine[:-1, :-1].clone())
         A /= A.square().sum(0, keepdim=True).sqrt()
-        R = self.rotation[:-1, :-1].clone().double()
+        R = regutils.wide(self.rotation[:-1, :-1].clone())
         R = A.T @ R
         for d in range(dim):
             R = R.unsqueeze(-2)
@@ -2207,6 +2243,8 @@ class Nonlin2dModel(NonLinModel):
             dim = len(self.shape)
             P = P.T.to(g).reshape([dim] + [1] * dim + [dim])
             return g, h, P.expand([dim, *self.shape, dim])
+        if isinstance(mugrad, _metal_jac.DispJacobian):
+            mugrad = mugrad.dense()
         mugrad = linalg.matvec(P.to(mugrad), mugrad)
         return g, h, mugrad
 
@@ -2603,7 +2641,7 @@ class Affine2dModel(AffineModel):
         if ref_affine is None:
             rot = None
         else:
-            rot = ref_affine.clone().double()
+            rot = regutils.wide(ref_affine.clone())
             rot[:-1, -1] = 0
             rot[:-1, :-1] /= rot[:-1, :-1].square().sum(0, keepdim=True).sqrt()
             rot = rot.to(ref_affine)

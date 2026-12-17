@@ -380,7 +380,7 @@ def _sync_nonlin_optim(nonlin_optim, nonlin):
     the same normalised factor. This must be redone at each pyramid
     level, since the shape changes."""
     if hasattr(nonlin_optim, 'voxel_size'):
-        nonlin_optim.voxel_size = nonlin.voxel_size
+        nonlin_optim.voxel_size = nonlin.voxel_size_list()
     if hasattr(nonlin_optim, 'penalty'):
         penalty = dict(nonlin.penalty)
         if 'factor' in penalty:

@@ -61,7 +61,8 @@ usage:
          --log              Interpolate in log space (no)
          --logit [implicit] Interpolate in logit space (no)
          --clip             Clip values outside of the input range (no)
-    -cpu, -gpu              Device to use (cpu)
+    -cpu, -gpu              Device to use (cpu); -gpu is the Apple GPU
+                            on a Mac without CUDA
     -q,  --quiet            Suppress output messages (no)
 
    The output image is

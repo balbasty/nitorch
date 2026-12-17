@@ -12,6 +12,10 @@ from nitorch._C.grid import (
 )
 from ._affine import affine_resize, affine_lmdiv, _resize_shape_single
 from ._finite_differences import diff
+from . import _metal_grid
+from . import _metal_pull_cubic
+from . import _metal_affine
+from . import _metal_push
 
 
 __all__ = ['grid_pull', 'grid_push', 'grid_count', 'grid_grad',
@@ -210,7 +214,12 @@ def grid_pull(input, grid, interpolation='linear', bound='zero',
         if prefilter:
             input = spline_coeff_nd(input, interpolation=interpolation,
                                     bound=bound, dim=dim)
-        out = GridPull.apply(input, grid, interpolation, bound, extrapolate)
+        if _metal_grid.can_use(input, grid, interpolation, bound, extrapolate):
+            out = _metal_grid.pull(input, grid, bound, extrapolate)
+        elif _metal_pull_cubic.can_use(input, grid, interpolation, bound, extrapolate):
+            out = _metal_pull_cubic.pull_cubic_dft(input, grid)
+        else:
+            out = GridPull.apply(input, grid, interpolation, bound, extrapolate)
 
     return _postproc(out, shape_info, mode='pull')
 
@@ -254,7 +263,16 @@ def grid_push(input, grid, shape=None, interpolation='linear', bound='zero',
     if shape is None:
         shape = tuple(input.shape[2:])
 
-    out = GridPush.apply(input, grid, shape, interpolation, bound, extrapolate)
+    is_linear = all(i in ('linear', 1, InterpolationType.linear)
+                    for i in make_list(interpolation))
+    is_zero = all(b in ('zero', 'zeros', BoundType.zero, BoundType.zeros)
+                 for b in make_list(bound))
+    if (is_linear and is_zero and extrapolate is True
+            and _metal_push.can_use(input, grid, shape)):
+        out = _metal_push.push_linear_zero(input, grid, shape)
+    else:
+        out = GridPush.apply(input, grid, shape, interpolation, bound,
+                             extrapolate)
     if prefilter:
         out = spline_coeff_nd(out, interpolation=interpolation, bound=bound,
                               dim=dim, inplace=True)
@@ -334,7 +352,10 @@ def grid_grad(input, grid, interpolation='linear', bound='zero',
     dim = grid.shape[-1]
     if prefilter:
         input = spline_coeff_nd(input, interpolation, bound, dim)
-    out = GridGrad.apply(input, grid, interpolation, bound, extrapolate)
+    if _metal_grid.can_use(input, grid, interpolation, bound, extrapolate):
+        out = _metal_grid.grad(input, grid, bound, extrapolate)
+    else:
+        out = GridGrad.apply(input, grid, interpolation, bound, extrapolate)
     return _postproc(out, shape_info, mode='grad')
 
 
@@ -614,6 +635,8 @@ def affine_grid(mat, shape, jitter=False):
         raise ValueError('First argument should be matrces of shape '
                          '(..., {0}, {1}) or (..., {1], {1}) but got {2}.'
                          .format(nb_dim, nb_dim+1, mat.shape))
+    if _metal_affine.can_use_grid(mat, shape, jitter):
+        return _metal_affine.affine_grid_metal(mat, shape)
     batch_shape = mat.shape[:-2]
     grid = identity_grid(shape, mat.dtype, mat.device, jitter=jitter)
     if batch_shape:

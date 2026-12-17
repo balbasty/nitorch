@@ -1,7 +1,29 @@
 from .base import SecondOrder
 from nitorch.core import linalg
 from nitorch import spatial
+from nitorch.spatial import _metal_marquardt
 import torch
+import warnings
+
+
+def _zero_nonfinite(step):
+    """Set non-finite entries of a search direction to zero, in place.
+
+    Warns when it happens: a solver that returns NaN would otherwise turn
+    every step into a silent zero step.
+    """
+    if bool(torch.isfinite(step.sum())):
+        # a NaN or an infinity would make the sum non-finite: one pass
+        # instead of building the mask (a sum that overflows only sends
+        # us to the full test below)
+        return
+    nonfinite = torch.isfinite(step).bitwise_not_()
+    if bool(nonfinite.any()):
+        count = int(nonfinite.sum())
+        warnings.warn(f'Search direction has {count} non-finite values '
+                      f'out of {step.numel()}; they are set to zero.',
+                      RuntimeWarning)
+        step.masked_fill_(nonfinite, 0)
 
 
 class SymGaussNewton(SecondOrder):
@@ -19,6 +41,9 @@ class SymGaussNewton(SecondOrder):
             # maj = hess[..., :dim].abs()
             # if hess.shape[-1] > dim:
             #     maj.add_(hess[..., dim:].abs(), alpha=2)
+            if _metal_marquardt.can_use(hess, dim):
+                # one pass instead of three (27 ms -> 6 ms on 176x264x264)
+                return grad, _metal_marquardt.add_marquardt_(hess, tiny)
             maj = hess[..., :dim].abs().max(-1, True).values
             hess[..., :dim].add_(maj, alpha=tiny)
             # hess[..., :dim] += tiny
@@ -120,6 +145,9 @@ class GridGaussNewton(SecondOrder):
             # maj = hess[..., :dim].abs()
             # if hess.shape[-1] > dim:
             #     maj.add_(hess[..., dim:].abs(), alpha=2)
+            if _metal_marquardt.can_use(hess, dim):
+                # one pass instead of three (27 ms -> 6 ms on 176x264x264)
+                return grad, _metal_marquardt.add_marquardt_(hess, tiny)
             maj = hess[..., :dim].abs().max(-1, True).values
             hess[..., :dim].add_(maj, alpha=tiny)
             # hess[..., :dim] += tiny
@@ -139,7 +167,7 @@ class GridCG(GridGaussNewton):
         prm = self._get_prm()
         solver = spatial.solve_grid_fmg if self.fmg else spatial.solve_grid_sym
         step = solver(hess, grad, optim='cg', **prm)
-        step.masked_fill_(torch.isfinite(step).bitwise_not_(), 0)
+        _zero_nonfinite(step)
         step.mul_(-self.lr)
         return step
 
@@ -152,7 +180,7 @@ class GridRelax(GridGaussNewton):
         prm = self._get_prm()
         solver = spatial.solve_grid_fmg if self.fmg else spatial.solve_grid_sym
         step = solver(hess, grad, optim='relax', **prm)
-        step.masked_fill_(torch.isfinite(step).bitwise_not_(), 0)
+        _zero_nonfinite(step)
         step.mul_(-self.lr)
         return step
 
@@ -270,7 +298,7 @@ class FieldCG(FieldGaussNewton):
         prm = self._get_prm(grad)
         solver = spatial.solve_field_fmg if self.fmg else spatial.solve_field_sym
         step = solver(hess, grad, optim='cg', **prm)
-        step.masked_fill_(torch.isfinite(step).bitwise_not_(), 0)
+        _zero_nonfinite(step)
         step.mul_(-self.lr)
         return step
 
@@ -283,6 +311,6 @@ class FieldRelax(FieldGaussNewton):
         prm = self._get_prm(grad)
         solver = spatial.solve_field_fmg if self.fmg else spatial.solve_field_sym
         step = solver(hess, grad, optim='relax', **prm)
-        step.masked_fill_(torch.isfinite(step).bitwise_not_(), 0)
+        _zero_nonfinite(step)
         step.mul_(-self.lr)
         return step

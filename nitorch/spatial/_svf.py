@@ -1,6 +1,7 @@
 """Integrate stationary velocity fields."""
 
 from ._grid import grid_pull, grid_push, identity_grid, grid_jacobian
+from . import _metal_svf
 from nitorch.core import utils, py, linalg
 from nitorch.core.jit_policy import maybe_jit
 import torch
@@ -74,12 +75,18 @@ def exp_forward(vel, inverse=False, steps=8, interpolation='linear',
 
     """
     backend = utils.backend(vel)
-    vel = -vel if inverse else vel.clone()
+    # one pass: negate or copy and divide by 2**steps at once (a power of two
+    # divides exactly, so this equals the two-step version bit for bit)
+    vel = (-vel if inverse else vel) / (2**steps)
 
     # Precompute identity + aliases
     dim = vel.shape[-1]
     spatial = vel.shape[-1-dim:-1]
-    id = identity_grid(spatial, **backend)
+    # the Metal squaring needs no identity and a displacement is returned as is
+    metal_steps = (not jacobian
+                   and _metal_svf.can_square(vel, bound, interpolation))
+    id = (None if metal_steps and displacement
+          else identity_grid(spatial, **backend))
     jac = torch.eye(dim, **backend).expand([*vel.shape[:-1], dim, dim])
     opt = {'interpolation': interpolation, 'bound': bound}
 
@@ -88,8 +95,10 @@ def exp_forward(vel, inverse=False, steps=8, interpolation='linear',
     else:
         iadd = lambda x, y: x.add_(y)
 
-    vel /= (2**steps)
-    for i in range(steps):
+    # On mps, each squaring step is one fused Metal kernel (same operations)
+    for i in range(steps if metal_steps else 0):
+        vel = _metal_svf.square_step(vel)
+    for i in range(0 if metal_steps else steps):
         if jacobian:
             jac = _composition_jac(jac, vel, type='displacement', identity=id)
         vel = iadd(vel, _pull_vel(vel, id + vel, **opt))
@@ -264,14 +273,12 @@ def exp_backward(vel, *gradhess, inverse=False, steps=8,
     opt = dict(bound=bound, interpolation=interpolation)
     dim = vel.shape[-1]
     shape = vel.shape[-dim-1:-1]
-    id = identity_grid(shape, **utils.backend(vel))
-    vel = vel.clone()
 
     if rotate_grad:
         # It forces us to perform a forward exponentiation, which
         # is a bit annoying...
         # Maybe save the Jacobian after the forward pass? But it take space
-        _, jac = exp_forward(vel, jacobian=True, steps=steps,
+        _, jac = exp_forward(vel.clone(), jacobian=True, steps=steps,
                              displacement=True, **opt, _anagrad=True)
         jac = jac.transpose(-1, -2)
         grad = linalg.matvec(jac, grad)
@@ -279,17 +286,29 @@ def exp_backward(vel, *gradhess, inverse=False, steps=8,
             hess = _jhj(jac, hess)
         del jac
 
-    vel /= (-1 if not inverse else 1) * (2**steps)
-    jacbuf = _disp_jacobian(vel, bound)
-    jac = jacbuf
+    scale = 1 / ((-1 if not inverse else 1) * (2**steps))
+    # On mps, the setup (scaling, Jacobian, rotation of the gradient) and
+    # each step below are fused Metal kernels (same operations)
+    metal_steps = _metal_svf.can_use(vel, grad, hess, bound, interpolation)
+    if metal_steps and _metal_svf.SETUP_ENABLED:
+        vel, grad = _metal_svf.backward_setup(vel, grad, scale)
+    else:
+        id = identity_grid(shape, **utils.backend(vel))
+        vel = vel.clone()
+        vel /= (-1 if not inverse else 1) * (2**steps)
+        jacbuf = _disp_jacobian(vel, bound)
+        jac = jacbuf
 
-    # rotate gradient a bit so that when steps == 0, we get the same
-    # gradients as the smalldef case
-    ijac = 2 * torch.eye(dim, dtype=jac.dtype, device=jac.device) - jac
-    grad = linalg.small_solve(ijac.transpose(-1, -2), grad)
-    del ijac
+        # rotate gradient a bit so that when steps == 0, we get the same
+        # gradients as the smalldef case
+        ijac = 2 * torch.eye(dim, dtype=jac.dtype, device=jac.device) - jac
+        grad = linalg.small_solve(ijac.transpose(-1, -2), grad)
+        del ijac
 
-    for step in range(steps):
+    for step in range(steps if metal_steps else 0):
+        vel, grad, hess = _metal_svf.backward_step(vel, grad, hess)
+
+    for step in range(0 if metal_steps else steps):
         if step:
             # Jacobian of the squared displacement, by finite differences
             # (rather than composing the Jacobians, which requires pulling

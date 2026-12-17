@@ -41,9 +41,11 @@ All functions are implemented in a "field" (for vector fields) or "grid"
 import torch
 import math
 import gc
+from functools import partial
 from nitorch import compiled_backend
 from nitorch.core import utils, py, optim as optimizers
 from nitorch.core.linalg import sym_matvec, sym_solve
+from . import _metal_cg, _metal_pull, _metal_restrict, _metal_stencil
 from ._grid import grid_pull, grid_push
 from ._regularisers import (absolute, membrane, bending,
                             absolute_grid, membrane_grid, bending_grid,
@@ -56,6 +58,137 @@ if compiled_backend == 'C':
     import nitorch._C.solve as c_solvers
 else:
     c_solvers = None
+
+# Grid solver: apply the unweighted, periodic regulariser as a stencil
+# (see `_periodic_stencil`). Tests switch it off to compare both paths.
+_USE_PERIODIC_STENCIL = True
+_STENCIL_RADIUS = 2   # farthest neighbour the grid energies reach (bending)
+_STENCIL_PROBE = 9    # side of the probe grid; > 2 * (2 * radius) so that
+                      # periodic copies of the impulse response do not overlap
+
+
+class _PeriodicStencil:
+    """A periodic convolution of a (..., *spatial, dim) displacement field:
+    one 3**dim convolution (`inner`) plus taps at distance 2 along the
+    axes (`taps`: (axis, shift, (dim, dim, 1, ...) weight)).
+
+    This is how the grid energies (absolute, membrane, bending, linear
+    elastic) look as a kernel. Few operations instead of the hundreds of
+    finite differences, which matters on a GPU, where each operation has a
+    fixed cost."""
+
+    def __init__(self, inner, taps, dim):
+        self.inner = inner
+        self.taps = taps
+        self.dim = dim
+
+    def __call__(self, x):
+        if _metal_stencil.can_use(self, x):
+            return _metal_stencil.apply(self, x)
+        dim = self.dim
+        spatial = x.shape[-dim-1:-1]
+        conv = torch.nn.functional.conv3d if dim == 3 else torch.nn.functional.conv2d
+        v = x.reshape((-1, *spatial, dim)).movedim(-1, 1)
+        padded = torch.nn.functional.pad(v, [1] * (2 * dim), mode='circular')
+        y = conv(padded, self.inner)
+        for axis, shift, weight in self.taps:
+            # value at p + shift along `axis`, mixed across channels
+            shifted = torch.roll(v, shifts=-shift, dims=2 + axis)
+            y.add_(conv(shifted, weight))
+        return y.movedim(1, -1).reshape(x.shape)
+
+
+def _periodic_stencil(operator, dim, dtype, device):
+    """Read the kernel of a periodic, shift-invariant grid operator off its
+    impulse responses, as a `_PeriodicStencil` on (dtype, device).
+
+    `operator` maps a (1, *spatial, dim) float64 CPU tensor to one of the
+    same shape. Being read off the operator, the stencil is the same
+    operator (up to rounding), whatever the energies and voxel size.
+    Returns None for a kernel with weights the stencil has no place for
+    (non-axis offsets at distance 2, or anything farther)."""
+    if dim not in (2, 3):
+        return None
+    radius, probe = _STENCIL_RADIUS, _STENCIL_PROBE
+    centre = probe // 2
+    window = (slice(centre - radius, centre + radius + 1),) * dim
+    width = 2 * radius + 1
+    kernel = torch.zeros((dim, dim) + (width,) * dim, dtype=torch.double)
+    for channel in range(dim):
+        impulse = torch.zeros((1,) + (probe,) * dim + (dim,), dtype=torch.double)
+        impulse[(0,) + (centre,) * dim + (channel,)] = 1
+        response = operator(impulse)[0]
+        # cross-correlation: y[p] = sum_k kernel[k] x[p + k], so the
+        # response of an impulse at c, read at c + k, is kernel[-k];
+        # the grid energies are symmetric, flip anyway to be exact
+        response = response[window].flip(list(range(dim)))
+        kernel[:, channel] = response.movedim(-1, 0)
+    # everything outside the inner 3**dim block must be an axis tap
+    rest = kernel.clone()
+    rest[(Ellipsis,) + (slice(1, 4),) * dim] = 0
+    taps = []
+    for axis in range(dim):
+        for shift in (-2, 2):
+            index = [radius] * dim
+            index[axis] = radius + shift
+            weight = kernel[(Ellipsis, *index)]
+            rest[(Ellipsis, *index)] = 0
+            if weight.abs().max().item() != 0:
+                weight = weight.reshape((dim, dim) + (1,) * dim)
+                taps.append((axis, shift, weight.to(dtype=dtype, device=device)))
+    if rest.abs().max().item() != 0:
+        return None
+    inner = kernel[(Ellipsis,) + (slice(1, 4),) * dim]
+    inner = inner.to(dtype=dtype, device=device)
+    return _PeriodicStencil(inner, taps, dim)
+
+
+# Stencils already built, by everything the kernel depends on (see
+# `_cached_periodic_stencil`). A registration solves many times with the
+# same few (penalties, voxel size) pairs; building one costs about 10 ms.
+_STENCIL_CACHE = {}
+_STENCIL_CACHE_SIZE = 256   # entries; the cache is emptied when full
+
+
+def _cached_periodic_stencil(key, operator, dim, dtype, device):
+    """`_periodic_stencil`, built once per `key`, dtype and device.
+
+    `key` must hold every parameter of `operator` (penalties, boundary,
+    voxel size as Python floats): two operators with the same key must be
+    the same operator. The spatial shape does not matter."""
+    key = (key, dim, dtype, torch.device(device))
+    if key not in _STENCIL_CACHE:
+        if len(_STENCIL_CACHE) >= _STENCIL_CACHE_SIZE:
+            _STENCIL_CACHE.clear()
+        _STENCIL_CACHE[key] = _periodic_stencil(operator, dim, dtype, device)
+    return _STENCIL_CACHE[key]
+
+
+# Diagonals of the unweighted regulariser, by everything they depend on
+# (see `_cached_grid_diag`). On mps one `regulariser_grid_diag` call costs
+# 7-11 ms of small GPU jobs (under 1 ms on the CPU), once per level and solve.
+_DIAG_CACHE = {}
+_DIAG_CACHE_SIZE = 256      # entries; the cache is emptied when full
+
+
+def _cached_grid_diag(dim, absolute, membrane, bending, lame, voxel_size,
+                      bound, dtype, device):
+    """`regulariser_grid_diag` without weights, computed once per argument set.
+
+    `voxel_size` is a list of Python floats. The returned (dim,) tensor is
+    shared between callers: never change it in place."""
+    key = (dim, float(absolute), float(membrane), float(bending),
+           tuple(float(x) for x in py.ensure_list(lame, 2)),
+           tuple(float(x) for x in voxel_size),
+           tuple(py.ensure_list(bound)), dtype, torch.device(device))
+    if key not in _DIAG_CACHE:
+        if len(_DIAG_CACHE) >= _DIAG_CACHE_SIZE:
+            _DIAG_CACHE.clear()
+        _DIAG_CACHE[key] = regulariser_grid_diag(
+            dim, absolute=absolute, membrane=membrane, bending=bending,
+            lame=lame, voxel_size=voxel_size, bound=bound,
+            dtype=dtype, device=device)
+    return _DIAG_CACHE[key]
 
 
 def _c_supports(weights=None, bending=0, lame=0):
@@ -188,7 +321,14 @@ def prolong(x, shape=None, bound='dct2', order=2, dim=None, grid=None):
                 for inshp, outshp, shift in zip(in_spatial, out_spatial, shifts)]
         grid = torch.stack(utils.meshgrid_ij(*grid), dim=-1)
     x = utils.fast_movedim(x, -1, -dim-1)
-    x = grid_pull(x, grid, bound=bound, interpolation=order, extrapolate=True)
+    if _metal_pull.can_use(x, grid, bound, order, dim):
+        # The Metal kernel takes one batch axis, so the leading axes are folded into it.
+        lead_shape = x.shape[:-dim-1]
+        x_flat = x.reshape(-1, *x.shape[-dim-1:])
+        y = _metal_pull.pull_quadratic_dft(x_flat, grid)
+        x = y.reshape(*lead_shape, *y.shape[1:])
+    else:
+        x = grid_pull(x, grid, bound=bound, interpolation=order, extrapolate=True)
     x = utils.fast_movedim(x, -dim-1, -1)
     return x
 
@@ -217,6 +357,8 @@ def restrict(x, shape=None, bound='dct2', order=1, dim=None, grid=None):
     dim = dim or (x.dim() - 1)
     out_spatial = x.shape[-dim-1:-1]
     in_spatial = shape or [math.ceil(s/2) for s in out_spatial]
+    if grid is None and order == 1:
+        return _restrict_separable(x, in_spatial, bound, dim)
     if grid is None:
         backend = utils.backend(x)
         shifts = [0.5 * (inshp / outshp - 1)
@@ -232,6 +374,80 @@ def restrict(x, shape=None, bound='dct2', order=1, dim=None, grid=None):
     # normalize by change or resolution
     x = x.mul_(py.prod(in_spatial)/py.prod(out_spatial))
     return x
+
+
+_RESTRICT_MATRIX_CACHE = {}
+
+
+_RESTRICT_BANDS_CACHE = {}
+
+
+def _restrict_bands(fine, coarse, bound, device):
+    """Nonzero taps of the 1D restriction matrix, one row per coarse voxel.
+
+    Returns (index, weight) on device: index int32 and weight float32, both
+    of shape (coarse, width), where width is the largest number of nonzero
+    taps in a row. Shorter rows are padded with index 0 and weight 0.
+    Built from the float64 matrix once per key and cached.
+    """
+    key = (fine, coarse, bound, torch.device(device))
+    if key not in _RESTRICT_BANDS_CACHE:
+        if len(_RESTRICT_BANDS_CACHE) >= _STENCIL_CACHE_SIZE:
+            _RESTRICT_BANDS_CACHE.clear()
+        matrix = _restrict_matrix(fine, coarse, bound, torch.float64, 'cpu')
+        taps_per_row = [torch.nonzero(row).flatten().tolist() for row in matrix]
+        width = max(len(taps) for taps in taps_per_row)
+        index = torch.zeros((coarse, width), dtype=torch.int32)
+        weight = torch.zeros((coarse, width), dtype=torch.float32)
+        for row_number, taps in enumerate(taps_per_row):
+            for slot, fine_index in enumerate(taps):
+                index[row_number, slot] = fine_index
+                weight[row_number, slot] = matrix[row_number, fine_index]
+        _RESTRICT_BANDS_CACHE[key] = (index.to(device), weight.to(device))
+    return _RESTRICT_BANDS_CACHE[key]
+
+
+def _restrict_separable(x, coarse_shape, bound, dim):
+    """Linear restriction on the regular grid, one 1D matrix product per axis.
+
+    A linear push on a meshgrid is the tensor product of 1D pushes (weights
+    and boundaries are per axis), and the normalisation factor is a product
+    of per-axis factors. On mps this replaces many small grid_push kernels;
+    for 3D float32 mps fields one Metal kernel does all three axes at once.
+    x: (..., *spatial, K); returns (..., *coarse_shape, K).
+    """
+    bounds = py.ensure_list(bound, dim)
+    fine_shape = x.shape[-dim-1:-1]
+    if _metal_restrict.can_use(x, dim):
+        bands = [_restrict_bands(fine_shape[axis], coarse_shape[axis],
+                                 bounds[axis], x.device)
+                 for axis in range(dim)]
+        return _metal_restrict.apply(x, bands, coarse_shape)
+    for axis in range(dim):
+        matrix = _restrict_matrix(fine_shape[axis], coarse_shape[axis], bounds[axis],
+                                  x.dtype, x.device)
+        position = x.dim() - dim - 1 + axis
+        x = torch.tensordot(matrix, x, dims=([1], [position]))
+        x = torch.movedim(x, 0, position)
+    return x.contiguous()
+
+
+def _restrict_matrix(fine, coarse, bound, dtype, device):
+    """(coarse, fine) matrix of the 1D linear restriction, cached per key.
+
+    Built in float64 on the CPU from the impulse responses of the grid_push
+    restriction, normalisation included.
+    """
+    key = (fine, coarse, bound, dtype, torch.device(device))
+    if key not in _RESTRICT_MATRIX_CACHE:
+        if len(_RESTRICT_MATRIX_CACHE) >= _STENCIL_CACHE_SIZE:
+            _RESTRICT_MATRIX_CACHE.clear()
+        impulses = torch.eye(fine, dtype=torch.float64)[:, :, None]   # (fine batch, fine, 1 channel)
+        grid = make_grid([fine], [coarse], dtype=torch.float64)
+        responses = restrict(impulses, [coarse], bound=bound, dim=1, grid=grid)
+        matrix = responses[:, :, 0].T.contiguous()
+        _RESTRICT_MATRIX_CACHE[key] = matrix.to(dtype=dtype, device=device)
+    return _RESTRICT_MATRIX_CACHE[key]
 
 
 def make_grid(highshape=None, lowshape=None, **backend):
@@ -250,6 +466,10 @@ def make_grid(highshape=None, lowshape=None, **backend):
 
 class _FMG:
     """Base class for multi-grid solvers"""
+
+    # On mps, no coarser level whose largest side is below this (voxels);
+    # None: coarsen down to one voxel, as on the CPU.
+    mps_min_coarse_side = None
 
     def __init__(self, bound='dct2', nb_cycles=2, nb_iter=2, max_levels=16,
                  pool=2, optim='cg', tolerance=0, stop='max_gain', verbose=False,
@@ -271,7 +491,7 @@ class _FMG:
         # (e.g., Hessians with a single off-diagonal element per row, as
         #  is the case in multi-exponential fitting).
         self.matvec = matvec or sym_matvec
-        self.matsolve = matsolve or sym_solve
+        self.matsolve = matsolve or partial(sym_solve, fallback=True)
         self.matdiag = matdiag or (lambda x, dim: x[..., :dim])
 
         self.hessian = self.gradient = self.weights = self.init = None
@@ -294,7 +514,7 @@ class _FMG:
         return prolong(x, shape, bound=self.bound, dim=self.dim, grid=grid)
 
     def restrict(self, x, grid, shape):
-        return restrict(x, shape, bound=self.bound, dim=self.dim, grid=grid)
+        return restrict(x, shape, bound=self.bound, dim=self.dim, grid=None)  # regular grid: separable path
 
     prolong_h = prolong
     prolong_g = prolong
@@ -326,6 +546,10 @@ class _FMG:
 
             spatial1 = [math.ceil(s/self.pool) for s in pyrn[-1]]
             if all(s == 1 for s in spatial1):
+                break
+            if (self.gradient.device.type == 'mps'
+                    and self.mps_min_coarse_side is not None
+                    and max(spatial1) < self.mps_min_coarse_side):
                 break
             pyrt.append(make_grid(pyrn[-1], spatial1, **backend))
             pyrn.append(spatial1)
@@ -406,6 +630,10 @@ class _FMG:
         self.pyrh = self.pyrg = self.pyrx = self.pyrw = []
         self.pyrn = self.pyrv = self.pyrt = []
         self.hessian = self.gradient = self.weights = self.init = None
+        # The per-level solver closures refer back to self: dropping them
+        # breaks that cycle, so the pyramid tensors are freed as soon as the
+        # last reference to the solver goes, without a gc.collect().
+        self.solvers = self.forward = []
         if hasattr(self, '_optim'):
             self.optim = self._optim
             del self._optim
@@ -662,7 +890,7 @@ class _FieldFMG(_FMG):
                     x = sym_matvec(h[s2h(s)], x[s]) + regulariser(x, s)
                     return x
                 def precond(x, s=Ellipsis):
-                    x = sym_solve(hessian_smo[s2h(s)], x[s])
+                    x = sym_solve(hessian_smo[s2h(s)], x[s], fallback=True)
                     return x
 
             prm = dict(max_iter=self.nb_iter, verbose=self.verbose > 1,
@@ -699,6 +927,12 @@ class _FieldFMG(_FMG):
 class _GridFMG(_FMG):
     """Specialized class for displacement fields"""
 
+    # Levels smaller than 4 voxels (2x3x2, 1x2x1, ...) cost about 10 ms of
+    # fixed GPU overhead each per solve and changed register's captured
+    # 3 mm solves by less than 2e-9 (relative, float64): see
+    # tests/test_fmg_coarsest_mps.py.
+    mps_min_coarse_side = 4
+
     def __init__(self, absolute=0, membrane=0, bending=0, lame=0, factor=1,
                  voxel_size=1, bound='dft', **kwargs):
         super().__init__(**kwargs, bound=bound)
@@ -710,41 +944,44 @@ class _GridFMG(_FMG):
         self.factor = factor
         self.voxel_size = voxel_size
 
+    # The scales below stay Python floats: making a GPU tensor from them
+    # waits until all queued GPU work is done.
+
     def prolong_g(self, x, grid, shape):
         shape0 = x.shape[-self.dim-1:-1]
         scale = [s/s0 for s0, s in zip(shape0, shape)]
-        scale = torch.as_tensor(scale, **utils.backend(x))
         x = prolong(x, shape, bound=self.bound, dim=self.dim, grid=grid)
-        x = x.mul_(scale)
-        return x
+        return self._scale_gradient_(x, scale)
 
     def prolong_h(self, x, grid, shape):
         shape0 = x.shape[-self.dim-1:-1]
         scale = [s/s0 for s0, s in zip(shape0, shape)]
-        scale = torch.as_tensor(scale, **utils.backend(x))
         x = prolong(x, shape, bound=self.bound, dim=self.dim, grid=grid)
-        x[..., :self.dim].mul_(scale.square())
-        c = 0
-        for i in range(self.dim):
-            for j in range(i+1, self.dim):
-                x[..., self.dim+c].mul_(scale[i]*scale[j])
-                c = c + 1
-        return x
+        return self._scale_hessian_(x, scale)
 
     def restrict_g(self, x, grid, shape):
         shape0 = x.shape[-self.dim-1:-1]
         scale = [s0/s for s0, s in zip(shape0, shape)]
-        scale = torch.as_tensor(scale, **utils.backend(x))
-        x = restrict(x, shape, bound=self.bound, dim=self.dim, grid=grid)
-        x = x.mul_(scale)
-        return x
+        x = restrict(x, shape, bound=self.bound, dim=self.dim, grid=None)  # regular grid: separable path
+        return self._scale_gradient_(x, scale)
 
     def restrict_h(self, x, grid, shape):
         shape0 = x.shape[-self.dim-1:-1]
         scale = [s0/s for s0, s in zip(shape0, shape)]
-        scale = torch.as_tensor(scale, **utils.backend(x))
-        x = restrict(x, shape, bound=self.bound, dim=self.dim, grid=grid)
-        x[..., :self.dim].mul_(scale.square())
+        x = restrict(x, shape, bound=self.bound, dim=self.dim, grid=None)  # regular grid: separable path
+        return self._scale_hessian_(x, scale)
+
+    def _scale_gradient_(self, x, scale):
+        """Multiply displacement channel i by scale[i] (floats), in place."""
+        for i in range(self.dim):
+            x[..., i].mul_(scale[i])
+        return x
+
+    def _scale_hessian_(self, x, scale):
+        """Scale a (D*(D+1)//2)-channel Hessian in place: diagonal i by
+        scale[i]**2, off-diagonal (i, j) by scale[i]*scale[j]."""
+        for i in range(self.dim):
+            x[..., i].mul_(scale[i] * scale[i])
         c = 0
         for i in range(self.dim):
             for j in range(i+1, self.dim):
@@ -800,7 +1037,12 @@ class _GridFMG(_FMG):
         # create solvers at each pyramid level
 
         vx0 = utils.make_vector(self.voxel_size, self.dim).tolist()
-        factor = utils.make_vector(self.factor, **utils.backend(self.gradient))
+        # A single number stays a Python float: building a device tensor
+        # from it waits, on mps, until all queued GPU work is done.
+        if isinstance(self.factor, (int, float)):
+            factor = float(self.factor)
+        else:
+            factor = utils.make_vector(self.factor, **utils.backend(self.gradient))
         batch = self.gradient.shape[:-self.dim-1]
         optim = getattr(optimizers, self.optim)
 
@@ -829,7 +1071,7 @@ class _GridFMG(_FMG):
             opt = dict(bound=self.bound, voxel_size=vx)
             spatial = h.shape[-self.dim-1:-1]
 
-            def regulariser(x):
+            def energies(x):
                 y = torch.zeros_like(x)
                 if self.absolute:
                     y.add_(absolute_grid(x, weights=wa, voxel_size=vx),
@@ -846,17 +1088,45 @@ class _GridFMG(_FMG):
                 if self.lame[1]:
                     y.add_(lame_div(x, weights=wl[1], **opt),
                            alpha=self.lame[1])
+                return y
+
+            # Without weights and with a periodic boundary, the energies
+            # are a convolution: apply them as a stencil (same operator,
+            # far fewer operations). Only for cg: relax works on slices.
+            periodic = all(b.lower() == 'dft'
+                           for b in py.ensure_list(self.bound))
+            stencil = None
+            if (_USE_PERIODIC_STENCIL and periodic and not has_weights
+                    and self.optim == 'cg'):
+                key = (float(self.absolute), float(self.membrane),
+                       float(self.bending),
+                       tuple(float(x) for x in py.ensure_list(self.lame, 2)),
+                       tuple(float(x) for x in vx))
+                stencil = _cached_periodic_stencil(key, energies, self.dim,
+                                                   h.dtype, h.device)
+
+            def regulariser(x):
+                if stencil is not None:
+                    y = stencil(x)
+                else:
+                    y = energies(x)
                 y = y.mul_(factor)
                 return y
 
-            # diagonal of the regulariser
-            smo = regulariser_grid_diag(
-                self.dim, absolute=self.absolute, membrane=self.membrane,
-                bending=self.bending, lame=self.lame, voxel_size=vx,
-                bound=self.bound, **utils.backend(h),
-                weights=(dict(absolute=wa, membrane=wm, bending=wb, lame=wl)
-                         if has_weights else None))
-            smo *= factor
+            # diagonal of the regulariser (not scaled in place: the
+            # unweighted one is shared through a cache)
+            if has_weights:
+                smo = regulariser_grid_diag(
+                    self.dim, absolute=self.absolute, membrane=self.membrane,
+                    bending=self.bending, lame=self.lame, voxel_size=vx,
+                    bound=self.bound, **utils.backend(h),
+                    weights=dict(absolute=wa, membrane=wm, bending=wb,
+                                 lame=wl))
+            else:
+                smo = _cached_grid_diag(
+                    self.dim, self.absolute, self.membrane, self.bending,
+                    self.lame, vx, self.bound, h.dtype, h.device)
+            smo = smo * factor
 
             h_smo = h.clone()
             self.matdiag(h_smo, self.dim).add_(smo)
@@ -871,7 +1141,13 @@ class _GridFMG(_FMG):
                     s = tuple(s)
                 return s
 
+            # With the default matvec, H x is added inside the stencil
+            # kernel on mps: one pass instead of three.
+            fusable = stencil is not None and self.matvec is sym_matvec
+
             def forward(x):
+                if fusable and _metal_stencil.can_use_fused(stencil, h, x, factor):
+                    return _metal_stencil.apply_plus_symmatvec(stencil, h, x, factor)
                 return regulariser(x).add_(self.matvec(h, x))
 
             def precond(x, s=Ellipsis):
@@ -883,7 +1159,24 @@ class _GridFMG(_FMG):
                 prm['scheme'] = (3 if self.bending else 'checkerboard')
                 prm['dim'] = self.dim
 
+            # cg with the fused kernels of _metal_cg: only for the plain
+            # periodic problem with the default forward and preconditioner
+            # and without early stopping (cg then runs max_iter steps).
+            # matsolve defaults to partial(sym_solve, fallback=True): a
+            # fresh object each time, so check its func/keywords, not `is`.
+            default_matsolve = (isinstance(self.matsolve, partial)
+                                 and self.matsolve.func is sym_solve
+                                 and not self.matsolve.args
+                                 and self.matsolve.keywords == {'fallback': True})
+            fused_cg = (fusable and default_matsolve
+                        and self.optim == 'cg' and not self.tolerance
+                        and not prm['verbose'])
+
             def solve(b, x0=None):
+                if fused_cg and _metal_cg.can_use(stencil, h, h_smo, factor,
+                                                  b, x0, self.nb_iter):
+                    return _metal_cg.cg_fused(stencil, h, h_smo, factor, b,
+                                              x0, self.nb_iter)
                 return optim(forward, b, x=x0, precond=precond, **prm)
 
             return solve, forward
@@ -1027,11 +1320,10 @@ def solve_grid_fmg(hessian, gradient, absolute=0, membrane=0, bending=0,
                    lame=lame, factor=factor, voxel_size=voxel_size,
                    bound=bound, optim=optim, nb_cycles=nb_cycles, nb_iter=nb_iter)
     FMG.set_data(hessian, gradient, weights=weights)
-    result = FMG.solve()
-    # FMG allocates a lot of objects: better to force garbage collection
-    del FMG, gradient, hessian, weights
-    gc.collect()
-    return result
+    # solve() ends with clear_data(), which breaks the reference cycles, so
+    # no gc.collect() is needed here (a full collection cost 26-45 ms per
+    # call, a third of a coarse-level solve).
+    return FMG.solve()
 
 
 def solve_field_fmg(hessian, gradient, weights=None, voxel_size=1, bound='dct2',
@@ -1209,7 +1501,7 @@ def solve_field(hessian, gradient, weights=None, dim=None,
         matsolve = estatics_solve
     else:
         matvec = sym_matvec
-        matsolve = sym_solve
+        matsolve = partial(sym_solve, fallback=True)
     matdiag = lambda x, d: x[..., :d]
 
     voxel_size = utils.make_vector(voxel_size, dim, **backend)
@@ -1457,7 +1749,7 @@ def solve_grid(hessian, gradient, absolute=0, membrane=0, bending=0,
     forward = ((lambda x: x * hessian + regulariser(x)) if is_diag else
                (lambda x: sym_matvec(hessian, x) + regulariser(x)))
     precond = ((lambda x, s=Ellipsis: x[s] / hessian_smo[s]) if is_diag else
-               (lambda x, s=Ellipsis: sym_solve(hessian_smo[s], x[s])))
+               (lambda x, s=Ellipsis: sym_solve(hessian_smo[s], x[s], fallback=True)))
 
     if no_reg:
         # no spatial regularisation: we can use a closed-form
@@ -1570,7 +1862,7 @@ def solve_grid_kernel(hessian, gradient, absolute=0, membrane=0, bending=0,
     forward = ((lambda x, s=Ellipsis: (x[s] * hessian[s]).add_(regulariser(x, s))) if is_diag else
                (lambda x, s=Ellipsis: sym_matvec(hessian[s], x[s]).add_(regulariser(x, s))))
     precond = ((lambda x, s=Ellipsis: x[s] / hessian_smo[s]) if is_diag else
-               (lambda x, s=Ellipsis: sym_solve(hessian_smo[s], x[s])))
+               (lambda x, s=Ellipsis: sym_solve(hessian_smo[s], x[s], fallback=True)))
 
     if no_reg:
         # no spatial regularisation: we can use a closed-form
@@ -1700,7 +1992,7 @@ def solve_field_kernel(hessian, gradient, dim=None,
             x = sym_matvec(hessian[s2h(s)], x[s]) + regulariser(x, s)
             return x
         def precond(x, s=Ellipsis):
-            x = sym_solve(hessian_smo[s2h(s)], x[s])
+            x = sym_solve(hessian_smo[s2h(s)], x[s], fallback=True)
             return x
     if precond is False:
         precond = lambda x, s=Ellipsis: x
@@ -1781,7 +2073,7 @@ def solve_field_closedform(hessian, gradient, weights=None, dim=None,
     if CC == 2*C - 1:
         matsolve = estatics_solve
     else:
-        matsolve = sym_solve
+        matsolve = partial(sym_solve, fallback=True)
     matdiag = lambda x, d: x[..., :d]
 
     factor = utils.make_vector(factor, nb_prm, **backend)

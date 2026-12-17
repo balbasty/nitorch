@@ -13,6 +13,7 @@ The command line function `nitorch register` calls this model under the hood.
 from threading import Thread, Lock
 from nitorch import spatial
 from nitorch.core import utils, linalg, py
+from nitorch.core.optim import mps_dot
 import torch
 from . import optim as optm, utils as regutils
 from .objects import (SVFModel, ShootModel, MeanSpace, Nonlin2dModel,
@@ -40,6 +41,14 @@ from .objects import (SVFModel, ShootModel, MeanSpace, Nonlin2dModel,
 #      fields encoded with dft/dct is US). If the number of nodes is not
 #      too large, it would allow us to use Gauss-Newton directly.
 
+
+
+def _scaled_(x, factor):
+    """x *= factor in place, and nothing at all for the usual factor of 1
+    (each skipped multiplication saves a full pass over the field)."""
+    if isinstance(factor, (int, float)) and factor == 1:
+        return x
+    return x.mul_(factor)
 
 
 def _new_figure():
@@ -312,11 +321,11 @@ def _image_weights(image):
     """Weights of an image's voxels: its mask if any, else ones."""
     dat = image.dat
     if image.masked:
-        w = image.mask.to(device=dat.device, dtype=torch.double)
+        w = image.mask.to(device=dat.device, dtype=torch.float32)
         while w.dim() > image.dim:      # channels: valid in any channel
             w = w.amax(0)
-        return (w > 0).double()
-    return torch.ones(image.shape, dtype=torch.double, device=dat.device)
+        return (w > 0).float()
+    return torch.ones(image.shape, dtype=torch.float32, device=dat.device)
 
 
 def _step_targets(losses):
@@ -349,10 +358,13 @@ def _affine_step_size(affine, targets):
         w = _image_weights(image)
         dim = w.dim()
         total = w.sum()
-        coords = [torch.arange(n, dtype=torch.double, device=w.device).reshape(
+        # moments need more precision than the (float32) mask weights:
+        # compute them widest the device allows (double, or float32 on mps)
+        dtype = regutils.wide_dtype(w.device)
+        coords = [torch.arange(n, dtype=dtype, device=w.device).reshape(
                   [n if d == i else 1 for i in range(dim)])
                   for d, n in enumerate(w.shape)]
-        mom = torch.zeros([dim + 1, dim + 1], dtype=torch.double,
+        mom = torch.zeros([dim + 1, dim + 1], dtype=dtype,
                           device=w.device)
         mom[-1, -1] = 1
         for d in range(dim):
@@ -400,13 +412,16 @@ def _nonlin_step_size(nonlin, targets):
     if not isinstance(targets, (list, tuple)):
         targets = [(targets, False)]
     lattice = list(nonlin.shape)
-    lat2world = nonlin.affine.double()
+    lat2world = regutils.wide(nonlin.affine)
     dim = len(lattice)
     stats = []
     for image, _ in targets:
         w = _image_weights(image)
-        vox2world = image.affine.double().to(w.device)
-        lat2world = lat2world.to(w.device)
+        # moments need more precision than the (float32) mask weights:
+        # compute them widest the device allows (double, or float32 on mps)
+        dtype = regutils.wide_dtype(w.device)
+        vox2world = image.affine.to(device=w.device, dtype=dtype)
+        lat2world = lat2world.to(device=w.device, dtype=dtype)
         if list(w.shape) == lattice and torch.allclose(vox2world, lat2world):
             weights = w
         else:
@@ -435,6 +450,8 @@ def _nonlin_step_size(nonlin, targets):
 
 
 def _almost_identity(aff):
+    # on the host: `allclose` on the device waits for the GPU twice
+    aff = aff.detach().cpu()
     return torch.allclose(aff, torch.eye(*aff.shape, **utils.backend(aff)))
 
 
@@ -1011,19 +1028,32 @@ class PairwiseRegisterStep:
             # build full transform
             # ----------------------------------------------------------
             right = None
+            composed = False
             if _almost_identity(aff_right) and fixed.shape == self.nonlin.shape:
                 aff_right = None
                 psi = spatial.add_identity_grid(phi00)
                 disp = phi00
             else:
                 right = spatial.affine_grid(aff_right, fixed.shape)
-                psi = regutils.smart_pull_grid(phi00, right, bound='zero')
-                if do_print:
-                    disp = psi.clone()
-                psi += right
+                psi = None
+                if not do_print:
+                    # pull, add the right grid and apply the left affine in
+                    # one kernel (None where it does not apply)
+                    left_identity = (_almost_identity(aff_left)
+                                     and moving.shape == self.nonlin.shape)
+                    psi = regutils.smart_pull_grid_composed(
+                        phi00, right, None if left_identity else aff_left,
+                        bound='zero')
+                if psi is None:
+                    psi = regutils.smart_pull_grid(phi00, right, bound='zero')
+                    if do_print:
+                        disp = psi.clone()
+                    psi += right
+                else:
+                    composed = True
             if _almost_identity(aff_left) and moving.shape == self.nonlin.shape:
                 aff_left = None
-            else:
+            elif not composed:
                 psi = spatial.affine_matvec(aff_left, psi)
 
             # ----------------------------------------------------------
@@ -1097,8 +1127,7 @@ class PairwiseRegisterStep:
                     inv=loss.backward, psi=psi)
                 del psi, right
                 if mugrad is not None:
-                    g = regutils.jg(mugrad, g)
-                    h = regutils.jhj(mugrad, h)
+                    g, h = regutils.jg_jhj(mugrad, g, h)
                 else:
                     # already wrt the displacement: channels last
                     g = utils.fast_movedim(g, 0, -1)
@@ -1111,12 +1140,12 @@ class PairwiseRegisterStep:
                     g, h = spatial.exp_backward(vel00, g, h,
                                                 steps=self.nonlin.steps)
 
-                sumgrad = (g.mul_(factor) if sumgrad is None else
+                sumgrad = (_scaled_(g, factor) if sumgrad is None else
                            sumgrad.add_(g, alpha=factor))
                 if hess:
-                    sumhess = (h.mul_(factor) if sumhess is None else
+                    sumhess = (_scaled_(h, factor) if sumhess is None else
                                sumhess.add_(h, alpha=factor))
-            sumloss = (llx.mul_(factor) if sumloss is None else
+            sumloss = (_scaled_(llx, factor) if sumloss is None else
                        sumloss.add_(llx, alpha=factor))
 
         # ==============================================================
@@ -1155,7 +1184,12 @@ class PairwiseRegisterStep:
         vgrad = self.nonlin.regulariser(vel)
         if grad is not None:
             grad += vgrad
-        return 0.5 * vel.flatten().dot(vgrad.flatten())
+        vel = vel.flatten()
+        vgrad = vgrad.flatten()
+        if vel.device.type == 'mps':
+            # torch.dot is sometimes wrong for long vectors on mps
+            return 0.5 * mps_dot(vel, vgrad)
+        return 0.5 * vel.dot(vgrad)
 
     def _affine_penalty(self, logaff, grad=None, hess=None):
         """Gaussian prior N(0, P^-1) on the model-basis log-parameters.
@@ -1331,8 +1365,7 @@ class PairwiseRegisterStep:
                 # Note that `h` can be `None`, but the functions I
                 # use deal with this case correctly.
                 dim = g_mu.shape[-1]
-                g = regutils.jg(g_mu, g)
-                h = regutils.jhj(g_mu, h)
+                g, h = regutils.jg_jhj(g_mu, g, h)
                 g, h = regutils.affine_grid_backward(g, h, grid=grid)
                 dim2 = dim * (dim + 1)
                 g = g.reshape([*g.shape[:-2], dim2])
@@ -1367,8 +1400,8 @@ class PairwiseRegisterStep:
                     g_right, h_right = g0, h0
                     jac = spatial.grid_jacobian(phi00, right, type='disp',
                                               bound='zero', extrapolate=True)
-                    jac = torch.matmul(aff_left[:-1, :-1], jac)
-                    mugrad = linalg.matvec(jac.transpose(-1, -2), mugrad)
+                    mugrad = regutils.jacobian_chain(aff_left[:-1, :-1], jac,
+                                                     mugrad)
                     g_right, h_right = compose_grad(g_right, h_right, mugrad, gaff_right)
                     g = g_right if g is None else g.add_(g_right)
                     h = h_right if h is None else h.add_(h_right)
@@ -1384,12 +1417,12 @@ class PairwiseRegisterStep:
 
                 if loss.backward:
                     g = g.neg_()
-                sumgrad = (g.mul_(factor) if sumgrad is None else
+                sumgrad = (_scaled_(g, factor) if sumgrad is None else
                            sumgrad.add_(g, alpha=factor))
                 if hess:
-                    sumhess = (h.mul_(factor) if sumhess is None else
+                    sumhess = (_scaled_(h, factor) if sumhess is None else
                                sumhess.add_(h, alpha=factor))
-            sumloss = (llx.mul_(factor) if sumloss is None else
+            sumloss = (_scaled_(llx, factor) if sumloss is None else
                        sumloss.add_(llx, alpha=factor))
 
         if self.affine.penalty is not None:
@@ -1576,8 +1609,7 @@ class PairwiseRegisterStep:
                 # Note that `h` can be `None`, but the functions I
                 # use deal with this case correctly.
                 dim = g_mu.shape[-1]
-                g = regutils.jg(g_mu, g)
-                h = regutils.jhj(g_mu, h)
+                g, h = regutils.jg_jhj(g_mu, g, h)
                 g, h = regutils.affine_grid_backward(g, h, grid=grid)
                 dim2 = dim * (dim + 1)
                 g = g.reshape([*g.shape[:-2], dim2])
@@ -1597,12 +1629,12 @@ class PairwiseRegisterStep:
 
                 if loss.backward:
                     g = g.neg_()
-                sumgrad = (g.mul_(factor) if sumgrad is None else
+                sumgrad = (_scaled_(g, factor) if sumgrad is None else
                            sumgrad.add_(g, alpha=factor))
                 if hess:
-                    sumhess = (h.mul_(factor) if sumhess is None else
+                    sumhess = (_scaled_(h, factor) if sumhess is None else
                                sumhess.add_(h, alpha=factor))
-            sumloss = (llx.mul_(factor) if sumloss is None else
+            sumloss = (_scaled_(llx, factor) if sumloss is None else
                        sumloss.add_(llx, alpha=factor))
 
         if self.affine.penalty is not None:
