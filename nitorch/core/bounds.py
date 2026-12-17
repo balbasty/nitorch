@@ -405,38 +405,24 @@ def dst1(i, n):
     s : {1, -1}             Sign of the transformation (always 1 for dct1)
 
     """
+    # The DST-I extension has period 2(n+1): j = i mod 2(n+1) maps to
+    #   x[j]          (sign  1) if 0 <= j < n
+    #   0             (sign  0) if j == n or j == 2n+1
+    #   -x[2n - j]    (sign -1) if n < j < 2n+1
     n2 = 2 * (n + 1)
     if isinstance(i, int):
-        # sign
-        ii = n - 1 - i if i < 0 else i
-        ii = ii % n2
-        x = 0 if ii == 0 else 1
-        x = 0 if ii % (n + 1) == n else x
-        x = -x if (ii / (n + 1)) % 2 > 0 else x
-        # index
-        i = -i - 2 if i < 0 else i
-        i = i % n2
-        i = n2 - 2 - i if i > n else i
-        i = min(max(i, 0), n-1)
-        return i, x
-
+        j = i % n2
+        if j < n:
+            return j, 1
+        if j == n or j == n2 - 1:
+            return min(j, n - 1), 0
+        return 2 * n - j, -1
+    j = i.remainder(n2)
     one = torch.ones([1], dtype=torch.int8, device=i.device)
-    zero = torch.zeros([1], dtype=torch.int8, device=i.device)
-    first = torch.full([1], 0, dtype=i.dtype, device=i.device)
-    last = torch.full([1], n - 1, dtype=i.dtype, device=i.device)
-
-    i = torch.where(i < 0, -i - 2, i)
-    i = i.remainder(n2)
-
-    # sign
-    x = torch.where(i.remainder(n + 1) == n, zero, one)
-    x = torch.where((i / (n + 1)).remainder(2) > 0, -x, x)
-
-    # index
-    i = torch.where(i > n, -i + (n2 - 2), i)
-    i = torch.where(i == -1, first, i)
-    i = torch.where(i == n, last, i)
-    return i, x
+    x = torch.where(j < n, one, -one)
+    x = torch.where((j == n) | (j == n2 - 1), torch.zeros_like(x), x)
+    j = torch.where(j > n, 2 * n - j, j).clamp_(0, n - 1)
+    return j, x
 
 
 def dst1_(i, n):
@@ -455,28 +441,17 @@ def dst1_(i, n):
     """
     if isinstance(i, int):
         return dst1(i, n)
-
-    one = torch.ones([1], dtype=torch.int8, device=i.device)
-    zero = torch.zeros([1], dtype=torch.int8, device=i.device)
-
+    # (see `dst1`)
     n2 = 2 * (n + 1)
-
-    mask = i < 0
-    i[mask] += 2
-    i[mask] *= -1
-    i = i.remainder_(n2)
-
-    # sign
-    x = torch.where(i.remainder(n + 1) == n, zero, one)
-    mask = (i / (n + 1)).remainder(2) > 0
-    x *= 1 - 2 * mask
-
-    # index
-    mask = i > n
-    i[mask] *= -1
-    i[mask] += n2 - 2
-    i.clamp_(0, n-1)
-    return i, x
+    j = i.remainder_(n2)
+    one = torch.ones([1], dtype=torch.int8, device=i.device)
+    x = torch.where(j < n, one, -one)
+    x = torch.where((j == n) | (j == n2 - 1), torch.zeros_like(x), x)
+    mask = j > n
+    j[mask] *= -1
+    j[mask] += 2 * n
+    j.clamp_(0, n - 1)
+    return j, x
 
 
 def dst2(i, n):
@@ -495,10 +470,15 @@ def dst2(i, n):
     """
     if n == 1:
         return dct2(i, n)
+    elif isinstance(i, int):
+        ii = n - 1 - i if i < 0 else i
+        x = -1 if (ii // n) % 2 > 0 else 1
+        return dct2(i, n)[0], x
     else:
         ii = torch.where(i < 0, n - 1 - i, i)
         x = torch.ones([1], dtype=torch.int8, device=i.device)
-        x = torch.where((ii / n).remainder(2) > 0, -x, x)
+        from .math import floor_div  # (not at the top: circular import)
+        x = torch.where(floor_div(ii, n).remainder(2) > 0, -x, x)
         return dct2(i, n)[0], x
 
 
@@ -521,7 +501,8 @@ def dst2_(i, n):
     else:
         ii = torch.where(i < 0, n - 1 - i, i)
         x = torch.ones([1], dtype=torch.int8, device=i.device)
-        x = torch.where((ii / n).remainder(2) > 0, -x, x)
+        from .math import floor_div  # (not at the top: circular import)
+        x = torch.where(floor_div(ii, n).remainder(2) > 0, -x, x)
         return dct2_(i, n)[0], x
 
 
