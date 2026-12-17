@@ -129,14 +129,8 @@ class MINDFeatures:
         return new
 
     def _smooth(self, x, fwhm, dim):
-        """Gaussian smoothing of the last `dim` dimensions, one volume
-        at a time (`spatial.smooth` is several times slower per volume
-        on batches, on CPU)."""
-        shape = x.shape
-        flat = x.reshape([-1, *shape[-dim:]])
-        out = torch.stack([spatial.smooth(v, fwhm=[fwhm] * dim, dim=dim,
-                                          bound=self.bound) for v in flat])
-        return out.reshape(shape)
+        """Gaussian smoothing of the last `dim` dimensions"""
+        return spatial.smooth(x, fwhm=[fwhm] * dim, dim=dim, bound=self.bound)
 
     # ------------------------------------------------------------------
     #   Analytic JVP (mirrors `spatial.mind`, with `robust=3, norm='max'`)
