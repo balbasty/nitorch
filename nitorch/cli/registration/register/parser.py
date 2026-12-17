@@ -155,9 +155,8 @@ usage:
         --jitter [MODE=auto]            Sample the fixed image off its lattice, so that both
                                         images are interpolated [none]. random: per-voxel
                                         offsets in [-0.5, 0.5]; half: half-voxel shift
-                                        (a regular lattice); auto: random, unless the loss
-                                        compares neighbouring voxels (lcc, local losses,
-                                        feature images) or the image is discretized (none)
+                                        (a regular lattice); auto: half for feature images
+                                        (--mind), none otherwise
 
 @@fix/mov options:
     *FILES must be one or several filenames, which will be concatenated

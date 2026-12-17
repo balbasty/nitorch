@@ -144,15 +144,14 @@ def test_resolved_jitter():
     sim = lambda loss, j, f=fix: objects.Similarity(loss, mov, f, jitter=j)
     assert sim(MSE(), None).resolved_jitter() is None
     assert sim(MSE(), 'none').resolved_jitter() is None
-    assert sim(MSE(), 'auto').resolved_jitter() == 'random'
-    assert sim(MSE(), ('auto', 0.3)).resolved_jitter() == ('random', 0.3)
-    assert sim(LCC(), 'auto').resolved_jitter() is None       # spatial loss
-    assert sim(LCC(), 'half').resolved_jitter() == 'half'     # explicit
-    ifix = objects.Image((fix.dat * 10).long(), affine=fix.affine)
-    assert sim(MSE(), 'auto', ifix).resolved_jitter() is None  # discretized
-    spatial_fix = copy.copy(fix)
-    spatial_fix.spatial = True                                 # e.g. features
-    assert sim(MSE(), 'auto', spatial_fix).resolved_jitter() is None
+    assert sim(MSE(), 'auto').resolved_jitter() is None        # intensities
+    assert sim(LCC(), 'auto').resolved_jitter() is None
+    assert sim(MSE(), 'random').resolved_jitter() == 'random'  # explicit
+    assert sim(LCC(), 'half').resolved_jitter() == 'half'
+    feat = copy.copy(fix)
+    feat.spatial = True                                        # e.g. MIND
+    assert sim(MSE(), 'auto', feat).resolved_jitter() == 'half'
+    assert sim(MSE(), ('auto', 0.3), feat).resolved_jitter() == ('half', 0.3)
     with pytest.raises(ValueError):
         sim(MSE(), 'nope').resolved_jitter()
 

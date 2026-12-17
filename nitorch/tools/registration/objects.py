@@ -55,11 +55,9 @@ class Similarity(BaseSimilarity):
         jitter : {'none', 'auto', 'random', 'half'} or (str, float), optional
             Evaluate the loss at points jittered off the lattice of the
             fixed image (see `Image.jittered`), with an amplitude of
-            0.5 voxel unless specified. 'auto': 'random' for losses that
-            compare voxels independently, none for those that compare
-            neighbouring voxels (`loss.spatial`, or images of spatial
-            features) and for non-floating point (e.g., discretized)
-            images. Default: none.
+            0.5 voxel unless specified. 'auto': 'half' for images of
+            spatial features (`image.spatial`, e.g., MIND), none
+            otherwise. Default: none.
         """
         self.moving = moving
         self.fixed = fixed
@@ -76,13 +74,16 @@ class Similarity(BaseSimilarity):
         if mode in (None, False, 'none'):
             return None
         if mode == 'auto':
-            spatial_loss = getattr(self.loss, 'spatial', False)
+            # Images of features that compare neighbouring voxels (e.g.,
+            # MIND): half-voxel shift. On a coinciding lattice, the
+            # identity is a kink of the objective, where registration
+            # used to stall. Otherwise, none: random jitter did not
+            # help (it often hurt) mutual information on phantoms.
             spatial_images = (getattr(self.fixed, 'spatial', False) or
                               getattr(self.moving, 'spatial', False))
-            floating = self.fixed.dtype.is_floating_point
-            if spatial_loss or spatial_images or not floating:
+            if not spatial_images:
                 return None
-            mode = 'random'
+            mode = 'half'
             if isinstance(jitter, (list, tuple)):
                 return (mode, *jitter[1:])
             return mode
