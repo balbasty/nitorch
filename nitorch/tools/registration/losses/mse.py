@@ -1,5 +1,6 @@
 from nitorch.core import utils, py
 from .base import OptimizationLoss
+import math
 import torch
 
 
@@ -35,6 +36,44 @@ PRIOR_FRACTION = 1e-3
 #: weight nu0/(nu0+N)) on any realistic image.
 PRIOR_DOF = 4
 
+#: -log of the Gaussian normaliser 1/sqrt(2 pi) (without the precision)
+NORMAL_CONST = 0.5 * math.log(2 * math.pi)
+#: -log of the half-normal normaliser 2/sqrt(2 pi) (without the precision)
+HALFNORMAL_CONST = 0.5 * math.log(math.pi / 2)
+
+
+def halft_const(nu):
+    """-log of the half-Student-t normaliser (without the precision)"""
+    return (-math.log(2) - math.lgamma((nu + 1) / 2) + math.lgamma(nu / 2)
+            + 0.5 * math.log(nu * math.pi))
+
+
+def gamma_prm(k, nu0, s0):
+    """Gamma(shape, rate) prior of a precision shared by k components,
+    with mode 1/s0 and nu0 pseudo-observations"""
+    return k * nu0 / 2 + 1, k * nu0 * s0 / 2
+
+
+def gamma_nlp(lam, k, nu0, s0):
+    """-log Gamma(lam; k nu0/2 + 1, k nu0 s0/2) (0 if nu0 = 0: flat).
+    `s0` may be a tensor (broadcastable to `lam`)."""
+    lam = torch.as_tensor(lam)
+    if not nu0:
+        return torch.zeros_like(lam)
+    alpha, beta = gamma_prm(k, nu0, s0)
+    beta = torch.as_tensor(beta, dtype=lam.dtype, device=lam.device)
+    return (beta * lam - (alpha - 1) * lam.log()
+            - alpha * beta.log() + math.lgamma(alpha))
+
+
+def map_precision(S, n, k, nu0, s0):
+    """MAP precision from the weighted sum of squares S of n observations
+    with k components each:
+    argmin 1/2 lam S - k n/2 log lam + gamma_nlp(lam, k, nu0, s0)"""
+    nu0 = nu0 or 0
+    den = S + k * nu0 * s0
+    return k * (n + nu0) / den.clamp_min(torch.finfo(den.dtype).tiny)
+
 
 def weighted_precision(moving, fixed, weights=None, dim=None, keepdim=False,
                        prior_fraction=PRIOR_FRACTION, prior_dof=PRIOR_DOF,
@@ -44,14 +83,14 @@ def weighted_precision(moving, fixed, weights=None, dim=None, keepdim=False,
     A conjugate Gamma prior is placed on the precision, parameterised by
     the prior expected variance s0^2 and the prior degrees of freedom nu0::
 
-        lam ~ Gamma(shape = nu0/2, rate = nu0*s0^2/2)
-        posterior: Gamma(nu0/2 + N/2, nu0*s0^2/2 + S/2),
+        lam ~ Gamma(shape = nu0/2 + 1, rate = nu0*s0^2/2)   (mode 1/s0^2)
+        posterior: Gamma(nu0/2 + N/2 + 1, nu0*s0^2/2 + S/2),
                    with S = sum(w * r^2) and N = sum(w)
-        estimate:  lam = (nu0 + N) / (nu0*s0^2 + S),
+        estimate:  lam = (nu0 + N) / (nu0*s0^2 + S)   (posterior mode),
                    i.e. 1/lam = (nu0*s0^2 + N*sigma^2) / (nu0 + N)
                    with sigma^2 = S/N
 
-    i.e. the (posterior-mean) estimate's inverse is a weighted average of
+    i.e. the (MAP) estimate's inverse is a weighted average of
     the prior variance and the sample variance, with weights nu0 and N.
     All quantities are per channel. Unless given, s0^2 is estimated from
     the intensities: `s0^2 = prior_fraction * var(fixed)`, with `var` the
@@ -93,17 +132,22 @@ def weighted_precision(moving, fixed, weights=None, dim=None, keepdim=False,
         nvox = py.prod(residuals.shape[-dim:])
     ssq = residuals.sum(dim=dims, keepdim=True)
     if prior_dof:
-        if prior_variance is None:
-            s0 = _prior_variance(fixed, weights, dim, prior_fraction)
-        else:
-            s0 = utils.unsqueeze(torch.as_tensor(
-                prior_variance, dtype=ssq.dtype, device=ssq.device), -1, dim)
-        lam = (prior_dof + nvox) / (ssq + prior_dof * s0)
+        s0 = prior_s0(fixed, weights, dim, prior_fraction, prior_variance)
+        lam = map_precision(ssq, nvox, 1, prior_dof, s0)
     else:
         lam = nvox / ssq
     if not keepdim:
         lam = lam.reshape(lam.shape[:-dim])
     return lam
+
+
+def prior_s0(fixed, weights, dim, prior_fraction=PRIOR_FRACTION,
+             prior_variance=None):
+    """Prior expected variance s0^2, spatial dims kept as ones"""
+    if prior_variance is None:
+        return _prior_variance(fixed, weights, dim, prior_fraction)
+    return utils.unsqueeze(torch.as_tensor(
+        prior_variance, dtype=fixed.dtype, device=fixed.device), -1, dim)
 
 
 def _prior_variance(fixed, weights, dim, fraction):
@@ -181,7 +225,20 @@ def mse(moving, fixed, lam=1, dim=None, grad=True, hess=True, mask=None):
 
 
 class MSE(OptimizationLoss):
-    """Mean-squared error"""
+    """Gaussian negative log-likelihood (mean-squared error)
+
+    The returned value is, per channel (and batch element) `k`, and then
+    summed across channels::
+
+        F_k = [ 1/2 lam_k S_k + N_k (1/2 log(2 pi) - 1/2 log lam_k)
+                + [-log Gamma(lam_k; nu0/2 + 1, nu0 s0/2)] ] / N_k
+
+    with `S_k = sum(w r^2)` and `N_k = sum(w)`. The log-prior term is only
+    present when `lam=None`, in which case `lam_k` is its MAP estimate
+    (`weighted_precision`), i.e. the stationary point of `F_k`: the
+    value is the profiled MAP objective, and the gradient computed with
+    `lam` held fixed is exact (envelope theorem).
+    """
 
     order = 2  # Hessian defined
 
@@ -213,18 +270,31 @@ class MSE(OptimizationLoss):
         self.prior_variance = prior_variance
 
     def compute_lam(self, lam, moving, fixed, mask, dim):
+        """Return the precision and the normalising (+ log-prior) terms"""
         dim = dim or fixed.dim() - 1
-        lll = 0
+        fixed, moving = utils.to_max_backend(fixed, moving)
+        if mask is not None:
+            mask = mask.to(fixed)
+        nvox = sumweights(mask, fixed.shape[-dim:], keepdim=True)
+        w = mask if mask is not None else 1
+        w = torch.ones_like(fixed) * w / nvox
         if lam is None:
-            nvox = sumweights(mask, fixed.shape[-dim:], keepdim=True)
-            nvoxsum = nvox.sum() if torch.is_tensor(nvox) else nvox
-            lam = weighted_precision(moving, fixed, dim=dim, weights=mask, keepdim=True,
+            lam = weighted_precision(moving, fixed, dim=dim, weights=mask,
+                                     keepdim=True,
                                      prior_fraction=self.prior_fraction,
                                      prior_dof=self.prior_dof,
                                      prior_variance=self.prior_variance)
-            lll = -0.5 * lam.log().mul(nvox).sum().div(nvoxsum)
+            lll = (w * (NORMAL_CONST - 0.5 * lam.log())).sum()
+            if self.prior_dof:
+                s0 = prior_s0(fixed, mask, dim, self.prior_fraction,
+                              self.prior_variance)
+                lll = lll + (gamma_nlp(lam, 1, self.prior_dof, s0)
+                             / nvox).sum()
             for _ in range(dim):
                 lam = lam.squeeze(-1)
+        else:
+            lam0 = torch.as_tensor(lam, dtype=fixed.dtype, device=fixed.device)
+            lll = (w * (NORMAL_CONST - 0.5 * preproc_lam(lam0, dim).log())).sum()
         return lam, lll
 
     def loss(self, moving, fixed, **kwargs):

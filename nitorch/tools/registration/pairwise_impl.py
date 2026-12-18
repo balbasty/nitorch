@@ -15,6 +15,7 @@ from nitorch import spatial
 from nitorch.core import utils, linalg, py
 import torch
 from . import optim as optm, utils as regutils
+from . import modulation as modul
 from .objects import (SVFModel, ShootModel, MeanSpace, Nonlin2dModel,
                       SumSimilarity, AffineModel)
 
@@ -432,6 +433,46 @@ def _nonlin_step_size(nonlin, targets):
             rms2 += (d * weights.to(d)).sum() / len(d)
         return (rms2 / total).clamp_min(0).sqrt().item()
     return step_size
+
+
+def _modulation(moving, fixed, jac, psi, mugrad=None, need_grad=False):
+    """Jacobian modulation of the warped moving image (see `modulation`).
+
+    Parameters
+    ----------
+    moving, fixed : Image
+    jac : (D, D) tensor
+        Linear part of the (affine) voxel-to-voxel transformation.
+    psi : (*spatial, D) tensor
+        Warp (fixed voxels -> moving voxels)
+    mugrad : (C, *spatial, D) tensor, optional
+        Gradients of the moving image at `psi`, if already computed
+    need_grad : bool
+        Compute the gradients of the moving image even if the
+        modulation does not need them
+
+    Returns
+    -------
+    mod : Modulation or None
+        None if the moving image is not modulated
+    mugrad : (C, *spatial, D) tensor or None
+    """
+    kinds = modul.kinds_per_channel(moving.modulation, len(moving.dat))
+    if kinds is None:
+        return None, mugrad
+    if mugrad is None and (need_grad or modul.needs_gradient(kinds)):
+        mugrad = moving.pull_grad(psi, rotate=False)
+    mod = modul.Modulation(kinds, jac, moving.affine, fixed.affine, mugrad)
+    return mod, mugrad
+
+
+def _diagonal_hessian(h, nc):
+    """Check that a loss Hessian wrt a modulated image is diagonal"""
+    if h is not None and h.dim() and h.shape[0] not in (1, nc):
+        raise NotImplementedError(
+            'Jacobian modulation is only implemented for losses with a '
+            'diagonal Hessian across channels')
+    return h
 
 
 def _almost_identity(aff):
@@ -1007,6 +1048,9 @@ class PairwiseRegisterStep:
                 aff_left = aff00 @ aff_left
             aff_left = linalg.lmdiv(aff_mov, aff_left)
 
+            # linear part of the affine component (for the modulation)
+            jac_affine = (aff_left @ aff_right)[:-1, :-1]
+
             # ----------------------------------------------------------
             # build full transform
             # ----------------------------------------------------------
@@ -1037,6 +1081,16 @@ class PairwiseRegisterStep:
                     mask = warped_mask * fixed.mask
             else:
                 mask = warped_mask
+            # Jacobian modulation, by the affine part of the transformation
+            # only: it does not depend on the nonlinear parameters, and
+            # the derivatives wrt the warped image are simply rescaled.
+            mod, _ = _modulation(moving, fixed, jac_affine, psi)
+            if mod is not None:
+                cmod = mod.factor(warped.shape)
+                warped_loss = warped * cmod
+            else:
+                warped_loss = warped
+            del mod
 
             if do_print:
                 has_printed = True
@@ -1073,7 +1127,7 @@ class PairwiseRegisterStep:
             # derivatives wrt moving
             # ----------------------------------------------------------
             g = h = None
-            loss_args = (warped, fixed.dat)
+            loss_args = (warped_loss, fixed.dat)
             loss_kwargs = dict(dim=fixed.dim, mask=mask)
             state = loss.loss.get_state()
             if not grad and not hess:
@@ -1085,6 +1139,10 @@ class PairwiseRegisterStep:
             del loss_args, loss_kwargs
             if in_line_search:
                 loss.loss.set_state(state)
+            if warped_loss is not warped:
+                h = _diagonal_hessian(h, len(warped))
+                g = g * cmod if g is not None else g
+                h = h * cmod.square() if h is not None else h
 
             # ----------------------------------------------------------
             # chain rule -> derivatives wrt the displacement
@@ -1264,6 +1322,15 @@ class PairwiseRegisterStep:
             # forward pass
             # ----------------------------------------------------------
             warped, warped_mask = moving.pull(psi, mask=True)
+            # Jacobian modulation (affine part of the transformation)
+            mod, mugrad = _modulation(moving, fixed,
+                                      (aff_left @ aff_right)[:-1, :-1], psi,
+                                      need_grad=grad or hess)
+            if mod is not None:
+                cmod = mod.factor(warped.shape)
+                warped_loss = warped * cmod
+            else:
+                warped_loss = warped
             if fixed.masked:
                 if warped_mask is None:
                     mask = fixed.mask
@@ -1302,7 +1369,7 @@ class PairwiseRegisterStep:
             # derivatives wrt moving
             # ----------------------------------------------------------
             g = h = None
-            loss_args = (warped, fixed.dat)
+            loss_args = (warped_loss, fixed.dat)
             loss_kwargs = dict(dim=fixed.dim, mask=mask)
             state = loss.loss.get_state()
             if not grad and not hess:
@@ -1345,7 +1412,37 @@ class PairwiseRegisterStep:
                     # h = h.abs().sum(-1).diag_embed()
                 return g, h
 
-            if grad or hess:
+            if (grad or hess) and mod is not None:
+                # The modulation depends on the affine parameters:
+                # exact Gauss-Newton over both halves (no majoriser
+                # needed in the symmetric position).
+                h = _diagonal_hessian(h, len(warped))
+                lin = lambda a: a[..., :-1, :-1]
+                djac = 0
+                terms = []
+                if pos in 'ms':
+                    djac = djac + lin(gaff_left) @ lin(aff_right)
+                    terms.append((mugrad, gaff_left, phi_right))
+                if pos in 'fs':
+                    djac = djac + lin(aff_left) @ lin(gaff_right)
+                    jac = spatial.grid_jacobian(phi00, right, type='disp',
+                                                bound='zero', extrapolate=True)
+                    jac = torch.matmul(aff_left[:-1, :-1], jac)
+                    terms.append((linalg.matvec(jac.transpose(-1, -2), mugrad),
+                                  gaff_right, None))
+                    del jac
+                dc = mod.dfactor(djac, warped.shape)
+                g = modul.affine_derivatives(g, h, warped, cmod, dc, terms)
+                g, h = g if h is not None else (g, None)
+                del terms, phi_right, mugrad, dc
+                if loss.backward:
+                    g = g.neg_()
+                sumgrad = (g.mul_(factor) if sumgrad is None else
+                           sumgrad.add_(g, alpha=factor))
+                if hess:
+                    sumhess = (h.mul_(factor) if sumhess is None else
+                               sumhess.add_(h, alpha=factor))
+            elif grad or hess:
                 g0, g = g, None
                 h0, h = h, None
                 # spatial gradients of the moving image, at the warped
@@ -1507,6 +1604,14 @@ class PairwiseRegisterStep:
             voxels = self._sampled_voxels(loss)
             psi, warped, warped_mask, mask = forward(voxels)
             grid = voxels.coords(aff)
+            # Jacobian modulation of the warped image
+            mod, mugrad = _modulation(moving, fixed, aff[:-1, :-1], psi,
+                                      need_grad=grad or hess)
+            if mod is not None:
+                cmod = mod.factor(warped.shape)
+                warped_loss = warped * cmod
+            else:
+                warped_loss = warped
 
             if do_print:
                 has_printed = True
@@ -1546,7 +1651,7 @@ class PairwiseRegisterStep:
             # derivatives wrt moving
             # ----------------------------------------------------------
             g = h = None
-            loss_args = (warped, voxels.dat)
+            loss_args = (warped_loss, voxels.dat)
             loss_kwargs = dict(dim=fixed.dim, mask=mask,
                                **voxels.loss_kwargs(loss.loss))
             state = loss.loss.get_state()
@@ -1592,8 +1697,17 @@ class PairwiseRegisterStep:
 
             # compose with spatial gradients
             if grad or hess:
-                mugrad = moving.pull_grad(psi, rotate=False)
-                g, h = compose_grad(g, h, mugrad, gaff, grid=grid)
+                if mod is None:
+                    mugrad = moving.pull_grad(psi, rotate=False)
+                    g, h = compose_grad(g, h, mugrad, gaff, grid=grid)
+                else:
+                    # the modulation depends on the affine parameters
+                    h = _diagonal_hessian(h, len(warped))
+                    dc = mod.dfactor(gaff[:, :-1, :-1], warped.shape)
+                    g = modul.affine_derivatives(
+                        g, h, warped, cmod, dc, [(mugrad, gaff, grid)])
+                    g, h = g if h is not None else (g, None)
+                del mugrad
 
                 if loss.backward:
                     g = g.neg_()
