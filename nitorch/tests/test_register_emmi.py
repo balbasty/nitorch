@@ -165,6 +165,7 @@ def shifted_pair(odir, shape=(24, 24, 24)):
 
     affine = spatial.affine_default(shape, voxel_size=1.)
     fix, mov = os.path.join(odir, 'fix.nii.gz'), os.path.join(odir, 'mov.nii.gz')
+    pytest.importorskip('nibabel')  # writes nifti
     io.savef(blobs([0, 0, 0]), fix, affine=affine)
     io.savef(blobs(SHIFT), mov, affine=affine)
     return fix, mov

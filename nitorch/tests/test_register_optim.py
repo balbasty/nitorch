@@ -32,6 +32,7 @@ def make_pair(tmp_path, shift=(0., 0., 0.), rot=(0., 0., 0.), shape=[24]*3):
     mov = phantom(spatial.affine_matvec(T, x))
     fnames = dict(fix=str(tmp_path / 'fix.nii.gz'), mov=str(tmp_path / 'mov.nii.gz'),
                   out=str(tmp_path / 'out.lta'))
+    pytest.importorskip('nibabel')  # writes nifti
     io.savef(fix.float(), fnames['fix'], affine=aff)
     io.savef(mov.float(), fnames['mov'], affine=aff)
     return fnames, T.inverse()

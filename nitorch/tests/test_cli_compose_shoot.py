@@ -25,6 +25,7 @@ def make_velocity(tmp_path, with_json=True, name='vel'):
     vel = spatial.smooth(vel.movedim(-1, 0), fwhm=3, dim=3).movedim(0, -1)
     vel = vel * (1.5 / vel.abs().max())
     fvel = str(tmp_path / f'{name}.nii.gz')
+    pytest.importorskip('nibabel')  # writes nifti
     io.volumes.savef(vel, fvel, affine=AFFINE)
     fjson = None
     if with_json:

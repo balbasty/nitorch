@@ -38,6 +38,7 @@ def test_factor_reaches_model(tmp_path, monkeypatch, factor, expected):
     shape = [8, 8, 8]
     aff = spatial.affine_default(shape)
     fix, mov = str(tmp_path / 'f.nii.gz'), str(tmp_path / 'm.nii.gz')
+    pytest.importorskip('nibabel')  # writes nifti
     io.savef(torch.rand(shape), fix, affine=aff)
     io.savef(torch.rand(shape), mov, affine=aff)
     seen = {}
@@ -80,6 +81,7 @@ def _cli_affine(tmp_path, monkeypatch, affine_args):
     shape = [8, 8, 8]
     aff = spatial.affine_default(shape)
     fix, mov = str(tmp_path / 'f.nii.gz'), str(tmp_path / 'm.nii.gz')
+    pytest.importorskip('nibabel')  # writes nifti
     io.savef(torch.rand(shape), fix, affine=aff)
     io.savef(torch.rand(shape), mov, affine=aff)
     seen = {}
@@ -231,6 +233,7 @@ def test_large_prior_shrinks_estimate(tmp_path):
         return x.square().sum(-1).neg().exp().float()
     aff = spatial.affine_default(shape, voxel_size=1.)
     fix, mov = str(tmp_path / 'fix.nii.gz'), str(tmp_path / 'mov.nii.gz')
+    pytest.importorskip('nibabel')  # writes nifti
     io.savef(blob([0, 0, 0]), fix, affine=aff)
     io.savef(blob(SHIFT), mov, affine=aff)
 

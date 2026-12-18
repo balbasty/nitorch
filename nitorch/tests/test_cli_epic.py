@@ -62,6 +62,7 @@ def test_fieldmap_optional_in_parser():
 
 def _run_main(monkeypatch, tmp_path, args):
     monkeypatch.chdir(tmp_path)
+    pytest.importorskip('nibabel')  # writes nifti
     io.savef(torch.rand(4, 5, 6), 'x.nii', affine=torch.eye(4))
     captured = {}
 
@@ -151,6 +152,7 @@ def _run_outputs(monkeypatch, tmp_path, inputs, outputs, called=None):
     for i, ne in enumerate(inputs):
         shape = (4, 5, 6) if ne == 1 else (4, 5, 6, ne)
         names.append(f'in{i}.nii')
+        pytest.importorskip('nibabel')  # writes nifti
         io.savef(torch.rand(shape), names[-1], affine=torch.eye(4))
     called = [] if called is None else called
 
@@ -187,6 +189,7 @@ def test_bad_output_count_is_parse_error(monkeypatch, tmp_path,
 
 def test_bad_output_count_cli_message(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
+    pytest.importorskip('nibabel')  # writes nifti
     io.savef(torch.rand(4, 5, 6), 'x.nii', affine=torch.eye(4))
     monkeypatch.setattr(epic_main, 'epic',
                         lambda *a, **k: torch.zeros(1, 4, 5, 6))
@@ -229,6 +232,7 @@ def _run_synth(monkeypatch, tmp_path, inputs, args=()):
     for i, ne in enumerate(inputs):
         shape = (4, 5, 6) if ne == 1 else (4, 5, 6, ne)
         names.append(f'in{i}.nii')
+        pytest.importorskip('nibabel')  # writes nifti
         io.savef(torch.rand(shape) + 1, names[-1], affine=torch.eye(4))
     called = []
 
@@ -268,6 +272,7 @@ def test_synth_enough_echoes_or_no_synth(monkeypatch, tmp_path, inputs, args):
 
 def test_synth_too_few_echoes_cli_message(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
+    pytest.importorskip('nibabel')  # writes nifti
     io.savef(torch.rand(4, 5, 6), 'a.nii', affine=torch.eye(4))
     io.savef(torch.rand(4, 5, 6), 'b.nii', affine=torch.eye(4))
     assert epic_main.cli(['a.nii', 'b.nii', '-q']) == 1
@@ -310,6 +315,7 @@ def test_tools_reversed_fit_has_forward_echoes_only():
 def test_map_files_shapes(tmp_path, shape):
     from nitorch.tools.denoising.epic import map_files
     fname = str(tmp_path / 'x.nii')
+    pytest.importorskip('nibabel')  # writes nifti
     io.savef(torch.rand(shape), fname, affine=torch.eye(4))
     ne = 1 if len(shape) == 3 else max(shape[3:])
     assert tuple(map_files(fname).shape) == (ne, 4, 5, 6)

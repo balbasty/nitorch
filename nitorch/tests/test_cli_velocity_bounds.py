@@ -45,6 +45,7 @@ def smooth_velocity(amplitude=6., seed=0):
 def velocity(tmp_path):
     """Velocity file (unit voxels) + its shooting sidecar `<vel>.json`"""
     fvel = str(tmp_path / 'vel.nii.gz')
+    pytest.importorskip('nibabel')  # writes nifti
     io.volumes.savef(smooth_velocity(), fvel, affine=torch.eye(4))
     fjson = str(tmp_path / 'vel.json')
     with open(fjson, 'w') as f:
@@ -348,6 +349,7 @@ def test_shoot_midpoint(velocity, tmp_path):
     mov = torch.randn([1, *SHAPE], generator=g)
     mov = spatial.smooth(mov, fwhm=8, dim=3, bound='dct2')[0]
     fmov = str(tmp_path / 'mov.nii.gz')
+    pytest.importorskip('nibabel')  # writes nifti
     io.volumes.savef(mov, fmov, affine=torch.eye(4))
 
     def reslice(fname, *trf, out):

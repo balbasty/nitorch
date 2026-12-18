@@ -36,6 +36,7 @@ def test_savef_volume_to_lta_raises_clear_error(tmp_path):
 def test_savef_nifti_still_works(tmp_path):
     vol = torch.rand(5, 6, 7)
     fname = str(tmp_path / 'vol.nii.gz')
+    pytest.importorskip('nibabel')  # writes nifti
     io.savef(vol, fname)
     out = io.loadf(fname)
     assert tuple(out.shape) == (5, 6, 7)
