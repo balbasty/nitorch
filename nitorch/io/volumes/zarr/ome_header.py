@@ -131,6 +131,16 @@ def transform_matrix(transform, ndim, root=None):
             mat[i, j] = 1
         mat[-1, -1] = 1
         return mat
+    if kind == 'projectAxis':
+        dropped = set(transform.get('droppedInputs', []) or [])
+        created = set(transform.get('createdOutputs', []) or [])
+        kept = [i for i in range(ndim) if i not in dropped]
+        nout = len(kept) + len(created)
+        rows = [i for i in range(nout) if i not in created]
+        mat = np.zeros([nout + 1, ndim + 1])
+        mat[rows, kept] = 1
+        mat[-1, -1] = 1
+        return mat
     if kind == 'sequence':
         mat = None
         for sub in transform['transformations']:
@@ -205,7 +215,16 @@ def dataset_matrix(ome, level=0, root=None):
 
 def general_transform(ome, root=None):
     """The multiscale-level transformation from the intrinsic coordinate
-    system to another named coordinate system (OME-Zarr 0.6 only).
+    system to the preferred "world" coordinate system (OME-Zarr 0.6 only).
+
+    By convention, the preferred world coordinate system is the *last*
+    entry of `coordinateSystems`. If it is the intrinsic coordinate
+    system itself, there is no general transformation. Otherwise, the
+    transformation (listed under `multiscales > coordinateTransformations`)
+    that links it to the intrinsic coordinate system is used, in either
+    direction. It must be reducible to a matrix (and be invertible if it
+    is stored in the world -> intrinsic direction); otherwise, a warning
+    is raised and the intrinsic coordinate system is used.
 
     Returns
     -------
@@ -218,35 +237,94 @@ def general_transform(ome, root=None):
         return None, None
     ms = ome[0]
     intrinsic = ms.get('_intrinsic')
-    systems = {cs['name']: cs for cs in ms['coordinateSystems']}
+    systems = ms['coordinateSystems']
+    if not systems:
+        return None, None
+    world = systems[-1]['name']
+    if world == intrinsic:
+        return None, None
+    axes = systems[-1]['axes']
     ndim = len(ms['axes'])
-    candidates = []
-    for transform in ms.get('coordinateTransformations', []) or []:
-        inp = transform.get('input') or {}
-        out = transform.get('output') or {}
+
+    def fallback(reason):
+        warnings.warn(f'Cannot map OME-Zarr coordinate system {intrinsic!r} '
+                      f'to {world!r} ({reason}); using {intrinsic!r} as '
+                      f'world space.')
+        return None, None
+
+    if sum(t == 'space' for t in _axis_types(axes)) < 2:
+        return fallback('it has fewer than two spatial axes')
+
+    transform = inverse = None
+    for candidate in ms.get('coordinateTransformations', []) or []:
+        inp = candidate.get('input') or {}
+        out = candidate.get('output') or {}
         if inp.get('path') or out.get('path'):
             # links to a child (labels) group: not a world space
             continue
-        if inp.get('name') == intrinsic and out.get('name') in systems:
-            candidates.append((transform, out['name'], False))
-        elif out.get('name') == intrinsic and inp.get('name') in systems:
-            candidates.append((transform, inp['name'], True))
-    for transform, name, inverse in candidates:
-        axes = systems[name]['axes']
-        if sum(t == 'space' for t in _axis_types(axes)) < 2:
-            continue
-        try:
-            mat = transform_matrix(transform, len(axes) if inverse else ndim, root)
-            if inverse:
-                mat = np.linalg.inv(mat)
-        except (NotImplementedError, np.linalg.LinAlgError) as e:
-            warnings.warn(f'Ignoring OME-Zarr transformation to {name!r}: {e}')
-            continue
-        if len(candidates) > 1:
-            warnings.warn(f'Several OME-Zarr coordinate systems are linked '
-                          f'to {intrinsic!r}; using {name!r}.')
-        return mat, axes
-    return None, None
+        if (inp.get('name'), out.get('name')) == (intrinsic, world):
+            transform, inverse = candidate, False
+            break
+        if (inp.get('name'), out.get('name')) == (world, intrinsic):
+            transform, inverse = candidate, True
+            break
+    if transform is None:
+        return fallback('no transformation links them')
+    try:
+        if inverse:
+            mat = transform_matrix(transform, len(axes), root)
+            if mat.shape[0] != mat.shape[1]:
+                raise ValueError('non-square matrix cannot be inverted')
+            mat = np.linalg.inv(mat)
+        else:
+            mat = transform_matrix(transform, ndim, root)
+    except (NotImplementedError, ValueError, np.linalg.LinAlgError) as e:
+        return fallback(str(e))
+    return mat, axes
+
+
+def vox2world_matrix(ome, level=0, root=None):
+    """N-D matrix mapping array coordinates of `level` to world coordinates.
+
+    Returns
+    -------
+    matrix : (M+1, N+1) np.ndarray
+        Composition of the dataset (array -> intrinsic) and general
+        (intrinsic -> world) transformations, in the store's own axis order.
+    out_axes : list[dict]
+        Axes of the world coordinate system.
+    """
+    mat = dataset_matrix(ome, level, root)
+    out_axes = ome[0]['axes']
+    general, general_axes = general_transform(ome, root)
+    if general is not None:
+        mat = general @ mat
+        out_axes = general_axes
+    return mat, out_axes
+
+
+def _time_index(axes):
+    names, types = _axis_names(axes), _axis_types(axes)
+    for i, (n, t) in enumerate(zip(names, types)):
+        if t == 'time':
+            return i
+    return names.index('t') if 't' in names else None
+
+
+def ome_time(ome, level=0, root=None):
+    """Time step and offset (in seconds) of an OME-Zarr image.
+
+    Read from the time row of the array -> world transformation.
+    Returns `(None, None)` if there is no time axis.
+    """
+    mat, out_axes = vox2world_matrix(ome, level, root)
+    i, o = _time_index(ome[0]['axes']), _time_index(out_axes)
+    if i is None or o is None:
+        return None, None
+    unit = _axis_units(out_axes)[o]
+    step = _convert_unit(float(mat[o, i]), unit)
+    offset = _convert_unit(float(mat[o, -1]), unit)
+    return step, offset
 
 
 def _spatial_rows_cols(names, types=None):
@@ -293,18 +371,13 @@ def _ome2affine(ome, level=0, root=None):
     `x`/`y`/`z` axes contribute to the affine (channel/time axes are
     ignored here, matching the reference implementation).
 
-    For 0.6, the multiscale-level ("general") transformation from the
-    intrinsic coordinate system to another named coordinate system, when
-    there is one, is composed after the dataset's own transformation, so
-    that it defines the voxel-to-world matrix.
+    For 0.6, the dataset's own transformation (array -> intrinsic) is
+    composed with the transformation from the intrinsic coordinate system
+    to the preferred world coordinate system (the last one, see
+    `general_transform`). Only the spatial part of the result is kept.
     """
     axes = ome[0]['axes']
-    mat = dataset_matrix(ome, level, root)
-    out_axes = axes
-    general, general_axes = general_transform(ome, root)
-    if general is not None:
-        mat = general @ mat
-        out_axes = general_axes
+    mat, out_axes = vox2world_matrix(ome, level, root)
     affine = _extract_xyz(mat, out_axes, axes)
     # convert to mm, row by row (= per output axis)
     rows = _spatial_rows_cols(_axis_names(out_axes), _axis_types(out_axes))
@@ -396,4 +469,12 @@ def derive_header(array, ome, level=0, root=None):
     header.set_qform(affine)
     header.set_sform(affine)
     header.set_xyzt_units('mm', 'sec')
+    if ome:
+        step, offset = ome_time(ome, level, root)
+        if step is not None:
+            zooms = list(header.get_zooms())
+            if len(zooms) > 3:
+                zooms[3] = abs(step)
+                header.set_zooms(zooms)
+            header['toffset'] = offset
     return header

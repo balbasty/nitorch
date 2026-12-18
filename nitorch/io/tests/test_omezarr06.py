@@ -1,5 +1,7 @@
 """OME-Zarr 0.6 coordinate transformations, and per-level voxel-to-world
 matrices of non-standard pyramids (any factors, any offsets)."""
+import warnings
+
 import numpy as np
 import pytest
 import torch
@@ -145,10 +147,12 @@ def test_niftizarr_header_is_global_transform(tmp_path):
     hdr.set_data_dtype('float32')
     hdr.set_qform(header_affine)
     hdr.set_sform(header_affine)
-    # the general transform must be ignored when a header is present
+    # the general transform must be ignored when a header is present,
+    # with a warning since they differ
     path, _ = _write_store(tmp_path / 'a.nii.zarr', general=GENERAL,
                            header=hdr.binaryblock)
-    vol = nio.map(path)
+    with pytest.warns(UserWarning, match='using the NIfTI header'):
+        vol = nio.map(path)
     assert np.allclose(vol.affine.numpy(), header_affine)
     for i in range(3):
         lvl2lvl0 = np.linalg.solve(_dataset_matrix(0), _dataset_matrix(i))
@@ -206,3 +210,111 @@ def test_transform_matrix_types():
     # non-linear types are refused
     with pytest.raises(NotImplementedError):
         tm({'type': 'displacements', 'path': 'x'}, 2)
+
+
+# ----------------------------------------------------------------------
+#   Preferred world space: the last coordinate system
+# ----------------------------------------------------------------------
+
+SCANNER = np.eye(4)
+SCANNER[:3, -1] = [-1.0, 2.0, -3.0]
+
+
+def _set_systems(path, names, transforms):
+    """Replace the coordinate systems and multiscale-level transformations
+    of a store written by `_write_store`."""
+    root = zarr.open_group(store=str(path), mode='r+')
+    ome = dict(root.attrs['ome'])
+    ms = dict(ome['multiscales'][0])
+    ms['coordinateSystems'] = [{'name': n, 'axes': _axes()} for n in names]
+    ms['coordinateTransformations'] = transforms
+    ome['multiscales'] = [ms]
+    root.attrs['ome'] = ome
+
+
+def _affine_link(mat, inp, out):
+    return {'type': 'affine', 'affine': mat[:3].tolist(),
+            'input': {'name': inp}, 'output': {'name': out}}
+
+
+def test_v06_last_coordinate_system_is_world(tmp_path):
+    path, _ = _write_store(tmp_path / 'a.ome.zarr')
+    _set_systems(path, ['intrinsic', 'scanner', 'world'], [
+        _affine_link(SCANNER, 'intrinsic', 'scanner'),
+        _affine_link(GENERAL, 'intrinsic', 'world'),
+    ])
+    vol = nio.map(path)
+    for i in range(3):
+        expected = P @ GENERAL @ _dataset_matrix(i) @ P
+        assert np.allclose(vol.level(i).affine.numpy(), expected)
+
+
+def test_v06_intrinsic_last_is_world(tmp_path):
+    path, _ = _write_store(tmp_path / 'a.ome.zarr')
+    _set_systems(path, ['world', 'intrinsic'], [
+        _affine_link(GENERAL, 'intrinsic', 'world'),
+    ])
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        vol = nio.map(path)
+    assert np.allclose(vol.affine.numpy(), P @ _dataset_matrix(0) @ P)
+
+
+@pytest.mark.parametrize('transforms', [
+    [],                                               # not linked
+    [_affine_link(GENERAL, 'intrinsic', 'other')],    # linked elsewhere
+    [{'type': 'displacements', 'path': 'field',       # not linear
+      'input': {'name': 'intrinsic'}, 'output': {'name': 'world'}}],
+])
+def test_v06_unusable_world_falls_back_to_intrinsic(tmp_path, transforms):
+    path, _ = _write_store(tmp_path / 'a.ome.zarr')
+    names = ['intrinsic', 'other', 'world']
+    _set_systems(path, names, transforms)
+    with pytest.warns(UserWarning, match="using 'intrinsic'"):
+        vol = nio.map(path)
+    assert np.allclose(vol.affine.numpy(), P @ _dataset_matrix(0) @ P)
+
+
+def test_niftizarr_header_matching_ome_does_not_warn(tmp_path):
+    affine = P @ GENERAL @ _dataset_matrix(0) @ P
+    hdr = Nifti1Header()
+    hdr.set_data_shape(SHAPES[0][::-1])
+    hdr.set_data_dtype('float32')
+    hdr.set_qform(affine)
+    hdr.set_sform(affine)
+    path, _ = _write_store(tmp_path / 'a.nii.zarr', general=GENERAL,
+                           header=hdr.binaryblock)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        vol = nio.map(path)
+    assert np.allclose(vol.affine.numpy(), affine, atol=1e-5)
+
+
+def test_v06_time_step_and_offset(tmp_path):
+    # (t, z, y, x) store, time in milliseconds
+    root = zarr.open_group(store=str(tmp_path / 't.ome.zarr'), mode='w')
+    root.create_array('s0', shape=(5, 4, 3, 2), dtype='float32')
+    axes = [{'name': 't', 'type': 'time', 'unit': 'millisecond'}, *_axes()]
+    root.attrs['ome'] = {'version': '0.6', 'multiscales': [{
+        'coordinateSystems': [{'name': 'intrinsic', 'axes': axes}],
+        'datasets': [{'path': 's0', 'coordinateTransformations': [{
+            'type': 'sequence',
+            'input': {'path': 's0'}, 'output': {'name': 'intrinsic'},
+            'transformations': [
+                {'type': 'scale', 'scale': [250., 1., 1., 1.]},
+                {'type': 'translation', 'translation': [1500., 0., 0., 0.]},
+            ]}]}],
+    }]}
+    vol = nio.map(str(tmp_path / 't.ome.zarr'))
+    assert tuple(vol.shape) == (2, 3, 4, 5)
+    hdr = vol._header
+    assert np.isclose(hdr.get_zooms()[3], 0.25)
+    assert np.isclose(float(hdr['toffset']), 1.5)
+
+
+def test_transform_matrix_project_axis():
+    # (c, y, x) -> (z, y, x): drop c, create z
+    mat = ome_header.transform_matrix(
+        {'type': 'projectAxis', 'droppedInputs': [0], 'createdOutputs': [0]},
+        3)
+    assert np.allclose(mat @ [7, 2, 3, 1], [0, 2, 3, 1])

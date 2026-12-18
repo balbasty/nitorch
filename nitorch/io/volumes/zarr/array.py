@@ -7,6 +7,8 @@ the reference `nifti-zarr-py` implementation; see
 `specs/003-nifti-zarr-support/research.md`).
 """
 
+import warnings
+
 import numpy as np
 import torch
 
@@ -48,6 +50,24 @@ def _get_level_paths(root, ome, is_group):
         keys = sorted((k for k in root.array_keys() if k.isdigit()), key=int)
         return keys
     return []
+
+
+def _check_header_vs_ome(header, ome, root, filename):
+    """Warn if the vox2world of an embedded NIfTI header and that of the
+    OME-Zarr 0.6 metadata differ. The NIfTI header always wins."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        try:
+            ome_affine = niizarr_ome._ome2affine(ome, 0, root)
+        except Exception:
+            return
+    nii_affine = header.get_best_affine()
+    if not np.allclose(nii_affine, ome_affine, rtol=1e-4, atol=1e-3):
+        warnings.warn(
+            f"{filename!r}: the voxel-to-world matrix of the embedded "
+            f"NIfTI header differs from the one encoded by the OME-Zarr "
+            f"metadata; using the NIfTI header.\n"
+            f"NIfTI:\n{nii_affine}\nOME-Zarr:\n{ome_affine}")
 
 
 class NiftiZarrArray(MappedArray):
@@ -123,6 +143,10 @@ class NiftiZarrArray(MappedArray):
             self._level_paths = _get_level_paths(root, self._ome, is_group)
 
             header = niizarr_metadata.read_embedded_header(root)
+            if header is not None and niizarr_ome.is_v06(self._ome):
+                _check_header_vs_ome(
+                    header, self._ome, root if is_group else None,
+                    self.filename)
             if header is None:
                 if self._ome is None:
                     raise self.FailedReadError(
