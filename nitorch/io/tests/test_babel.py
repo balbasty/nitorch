@@ -1,9 +1,12 @@
 from .. import map, load, loadf, save, savef
 import os
-import wget
 import tempfile
-import nibabel
 import numpy as np
+import pytest
+
+# optional dependencies
+wget = pytest.importorskip('wget')
+nibabel = pytest.importorskip('nibabel')
 
 test_data = {
     'nifti': [],

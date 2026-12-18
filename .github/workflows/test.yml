@@ -52,8 +52,6 @@ jobs:
         python -m pip install --upgrade pip setuptools wheel
         if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
         pip install "numpy${{ matrix.numpy-version }}"
-        pip install nibabel
-        pip install tifffile
 
     - name: Install PyTorch ${{ matrix.pytorch-version }}
       env:
@@ -74,8 +72,6 @@ jobs:
       run: |
         # install scipy ourselves because setuptools does a poor job
         pip install scipy
-        # wget needed for io test
-        pip install wget
         # TorchScript backend only: compiling the C++ backend takes too long
         NI_USE_CUDA=0 NI_COMPILED_BACKEND="TS" pip install --no-build-isolation -e .
         NI_SHOW_COMPILED_BACKEND=1 python -c "from nitorch._C import grid"
@@ -87,5 +83,6 @@ jobs:
 
     - name: Tests
       run: |
-        pip install pytest pytest-timeout
+        # optional dependencies used by tests (keep numpy pinned)
+        pip install "numpy${{ matrix.numpy-version }}" -r tests/requirements.txt
         pytest --timeout=600 --durations=20 --ignore nitorch/tests/test_gradcheck_spatial.py

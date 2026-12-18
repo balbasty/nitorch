@@ -8,11 +8,12 @@ import os
 import pytest
 import torch
 import numpy as np
-import nibabel as nib
 
 from nitorch.core.cli import ParseError
 from nitorch.cli.segmentation.uniseg.parser import parser
 from nitorch.cli.segmentation.uniseg import cli as uniseg_cli
+
+nib = pytest.importorskip('nibabel')
 
 SHAPE = (6, 6, 6)
 K = 3

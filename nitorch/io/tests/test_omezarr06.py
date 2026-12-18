@@ -3,8 +3,12 @@ matrices of non-standard pyramids (any factors, any offsets)."""
 import numpy as np
 import pytest
 import torch
-import zarr
-from nibabel.nifti1 import Nifti1Header
+
+# optional dependencies (zarr>=3 for the `create_array` API)
+zarr = pytest.importorskip('zarr', minversion='3')
+pytest.importorskip('dask')
+pytest.importorskip('nibabel')
+from nibabel.nifti1 import Nifti1Header  # noqa: E402
 
 import nitorch.io as nio
 from nitorch.io.volumes.zarr import ome_header

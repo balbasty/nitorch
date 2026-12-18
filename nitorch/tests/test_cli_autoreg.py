@@ -4,13 +4,14 @@ import signal
 import numpy as np
 import pytest
 import torch
-import nibabel as nib
 import nitorch.cli  # noqa: F401  (imports and registers all commands)
 from nitorch.cli.cli import commands
 from nitorch import io
 from nitorch.cli.registration.autoreg import struct
 from nitorch.cli.registration.autoreg.parser import parse, ParseError, help
 from nitorch.cli.registration.autoreg.main import _autoreg
+
+nib = pytest.importorskip('nibabel')
 
 
 SMOKE_TIMEOUT = 120  # seconds

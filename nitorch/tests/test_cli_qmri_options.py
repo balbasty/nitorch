@@ -4,12 +4,13 @@ The fitting functions are monkeypatched so that no model is fitted:
 we only check that the command line is turned into the right arguments.
 """
 import numpy as np
-import nibabel as nib
 import pytest
 
 from nitorch.cli.qmri.estatics import main as estatics_main
 from nitorch.cli.qmri.greeq import main as greeq_main
 from nitorch.cli.qmri.greeq.parser import parser as greeq_parser
+
+nib = pytest.importorskip('nibabel')
 
 
 class _Called(Exception):

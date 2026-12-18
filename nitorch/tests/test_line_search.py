@@ -88,7 +88,7 @@ def test_register_progress_output_clean(tmp_path, capsys, monkeypatch, verbose):
     import sys
     import types
     import numpy as np
-    import nibabel as nib
+    nib = pytest.importorskip('nibabel')
     from nitorch.cli.registration.register.cli import _cli
     if verbose > 1:  # -v >= 2 selects an interactive matplotlib backend
         mpl = pytest.importorskip('matplotlib')
@@ -125,7 +125,7 @@ def test_stepsize_line_search_applies_lr_once():
 
 def _blobs(tmp_path, shift=1):
     import numpy as np
-    import nibabel as nib
+    nib = pytest.importorskip('nibabel')
     x = np.stack(np.meshgrid(*[np.arange(16.)] * 3, indexing='ij'))
     for name, sh in [('fix', 0), ('mov', shift)]:
         c = np.array([8., 8., 8. + sh])

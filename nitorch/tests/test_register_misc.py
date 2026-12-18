@@ -2,7 +2,6 @@
 import os
 import torch
 import pytest
-import nibabel as nib
 import numpy as np
 from nitorch import io
 from nitorch.cli.registration.register import parser
@@ -10,6 +9,8 @@ from nitorch.cli.registration.register.cli import _cli
 from nitorch.tools.registration import objects, pairwise_makeobj
 from nitorch.tools.registration import optim as opt
 from nitorch.tools.registration.pairwise_postproc import warp_one_image
+
+nib = pytest.importorskip('nibabel')
 
 
 def _save(path, shape, shift=(0, 0, 0), seed=0):

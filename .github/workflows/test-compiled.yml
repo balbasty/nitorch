@@ -54,7 +54,7 @@ jobs:
       run: |
         python -m pip install --upgrade pip setuptools wheel
         if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-        pip install numpy nibabel tifffile scipy wget
+        pip install numpy scipy
 
     - name: Install PyTorch
       env:
@@ -77,5 +77,6 @@ jobs:
 
     - name: Tests
       run: |
-        pip install pytest pytest-timeout
+        # optional dependencies used by tests
+        pip install -r tests/requirements.txt
         pytest --timeout=600 --durations=20 --ignore nitorch/tests/test_gradcheck_spatial.py

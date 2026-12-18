@@ -2,7 +2,6 @@ import math
 import os
 import time
 import numpy as np
-import nibabel as nib
 import torch
 from nitorch.tools.registration.losses.mse import (
     MSE, weighted_precision, PRIOR_FRACTION, PRIOR_DOF)
@@ -10,6 +9,9 @@ from nitorch.tools.registration.optim.wolfe import StrongWolfe
 from nitorch.tools.registration.optim.base import Optim
 from nitorch.cli.registration.register.cli import _cli
 from nitorch import io
+import pytest
+
+nib = pytest.importorskip('nibabel')
 
 
 def _rand(shape=(1, 16, 16, 16), seed=0):

@@ -1,7 +1,11 @@
 import numpy as np
 import pytest
 import torch
-import zarr
+
+# optional dependencies (zarr>=3 for the `create_array` API)
+zarr = pytest.importorskip('zarr', minversion='3')
+pytest.importorskip('dask')
+pytest.importorskip('nibabel')
 
 from nitorch.tools.registration.objects import ImagePyramid
 

@@ -15,5 +15,5 @@ if optionals.nibabel:
 if optionals.tifffile:
     from .tiff import TiffArray
 
-if optionals.zarr and optionals.dask:
+if optionals.zarr and optionals.dask and optionals.nibabel:
     from .zarr import NiftiZarrArray

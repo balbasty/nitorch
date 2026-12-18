@@ -1,9 +1,12 @@
 import numpy as np
 import pytest
 import torch
-import zarr
-import nibabel as nib
-from nibabel.nifti1 import Nifti1Header
+
+# optional dependencies (zarr>=3 for the `create_array` API)
+zarr = pytest.importorskip('zarr', minversion='3')
+pytest.importorskip('dask')
+nib = pytest.importorskip('nibabel')
+from nibabel.nifti1 import Nifti1Header  # noqa: E402
 
 import nitorch.io as nio
 from nitorch.io.volumes.zarr.array import NiftiZarrArray

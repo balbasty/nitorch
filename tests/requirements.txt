@@ -1,0 +1,20 @@
+# Dependencies needed to run the full test suite.
+# Tests that need one of the optional dependencies are skipped when it is
+# missing, so this list is what CI installs to run (almost) everything.
+#
+#   pip install -r tests/requirements.txt
+
+# test runner
+pytest
+pytest-timeout
+
+# optional io dependencies (extras: io)
+nibabel
+tifffile
+# zarr>=3 requires python>=3.11: on older pythons, zarr 2 gets installed
+# and the zarr tests are skipped
+zarr
+dask
+
+# downloads of test data (extras: data)
+wget
