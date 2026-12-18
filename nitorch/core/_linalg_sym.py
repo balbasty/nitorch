@@ -194,12 +194,10 @@ def _sym_det2(diag, uppr):
 
 
 @torch.jit.script
-def _sym_solve2(diag, uppr, vec, shape: List[int]):
-    det = _sym_det2(diag, uppr)
+def _sym_adjugate_solve2(diag, uppr, vec, shape: List[int]):
     res = vec.new_empty(shape)
     res[0] = diag[1] * vec[0] - uppr[0] * vec[1]
     res[1] = diag[0] * vec[1] - uppr[0] * vec[0]
-    res /= det
     return res
 
 
@@ -213,8 +211,7 @@ def _sym_det3(diag, uppr):
 
 
 @torch.jit.script
-def _sym_solve3(diag, uppr, vec, shape: List[int]):
-    det = _sym_det3(diag, uppr)
+def _sym_adjugate_solve3(diag, uppr, vec, shape: List[int]):
     res = vec.new_empty(shape)
     res[0] = (diag[1] * diag[2] - _square(uppr[2])) * vec[0] \
            + (uppr[1] * uppr[2] - diag[2] * uppr[0]) * vec[1] \
@@ -225,7 +222,6 @@ def _sym_solve3(diag, uppr, vec, shape: List[int]):
     res[2] = (uppr[0] * uppr[2] - diag[1] * uppr[1]) * vec[0] \
            + (uppr[0] * uppr[1] - diag[0] * uppr[2]) * vec[1] \
            + (diag[0] * diag[1] - _square(uppr[0])) * vec[2]
-    res /= det
     return res
 
 
@@ -252,8 +248,7 @@ def _sym_det4(diag, uppr):
 
 
 @torch.jit.script
-def _sym_solve4(diag, uppr, vec, shape: List[int]):
-    det = _sym_det4(diag, uppr)
+def _sym_adjugate_solve4(diag, uppr, vec, shape: List[int]):
     inv01 = (- diag[2] * diag[3] * uppr[0]
              + diag[2] * uppr[2] * uppr[4]
              + diag[3] * uppr[1] * uppr[3]
@@ -323,11 +318,18 @@ def _sym_solve4(diag, uppr, vec, shape: List[int]):
     res[3] += inv03 * vec[0]
     res[3] += inv13 * vec[1]
     res[3] += inv23 * vec[2]
-    res /= det
     return res
 
 
-def sym_solve(mat, vec, eps=None):
+# Order -> (determinant, unnormalized adjugate * vec) closed-form functions.
+_SYM_DET_ADJUGATE_SOLVE = {
+    2: (_sym_det2, _sym_adjugate_solve2),
+    3: (_sym_det3, _sym_adjugate_solve3),
+    4: (_sym_det4, _sym_adjugate_solve4),
+}
+
+
+def sym_solve(mat, vec, eps=None, fallback=False):
     r"""Left matrix division for sparse symmetric matrices.
 
     `>>> mat \ vec`
@@ -356,6 +358,18 @@ def sym_solve(mat, vec, eps=None):
         A vector
     eps : float or (M,) sequence[float], optional
         Smoothing term added to the diagonal of `mat`
+    fallback : bool, default=False
+        A voxel's determinant decides whether its closed-form solve is
+        used, or `vec / diag` instead. Without `fallback`, this applies
+        only where the determinant is exactly 0 (a rank-deficient block,
+        e.g. from a float32 Gauss-Newton Hessian), since the closed-form
+        solve would otherwise divide by zero and spread inf/NaN through
+        a whole CG solve; a nonzero but negative determinant (indefinite)
+        still gets its exact solution. With `fallback=True`, a
+        non-positive determinant (`<= 0`, singular or indefinite) always
+        falls back to `vec / diag`. Use this for a block-Jacobi
+        preconditioner in conjugate gradients, which needs every block
+        to be positive definite.
 
     Returns
     -------
@@ -380,17 +394,21 @@ def sym_solve(mat, vec, eps=None):
         eps = torch.as_tensor(eps, **backend).flatten()
         eps = torch.cat([eps, eps[-1].expand(nb_prm - len(eps))])
         eps = eps.reshape([len(eps)] + [1] * (mat.dim() - 1))
-        diag = diag + eps[:-1]
+        diag = diag + eps
 
     if nb_prm == 1:
         res = vec / diag
-    elif nb_prm == 2:
-        res = _sym_solve2(diag, uppr, vec, shape)
-    elif nb_prm == 3:
-        res = _sym_solve3(diag, uppr, vec, shape)
-    elif nb_prm == 4:
-        res = _sym_solve4(diag, uppr, vec, shape)
+    elif nb_prm in _SYM_DET_ADJUGATE_SOLVE:
+        det_fn, adjugate_solve_fn = _SYM_DET_ADJUGATE_SOLVE[nb_prm]
+        det = det_fn(diag, uppr)
+        res = adjugate_solve_fn(diag, uppr, vec, shape)
+        res /= det
+        bad = det <= 0 if fallback else det == 0
+        if bool(bad.any()):
+            res = torch.where(bad, vec / diag, res)
     else:
+        # Rebuild from diag so that the smoothing term eps is included.
+        mat = torch.cat([diag, uppr])
         vec = utils.fast_movedim(vec, 0, -1)
         mat = utils.fast_movedim(mat, 0, -1)
         mat = sym_to_full(mat)
